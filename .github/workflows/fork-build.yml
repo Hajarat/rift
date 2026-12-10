@@ -5,6 +5,9 @@ name: fork-build
 #   fix/*  one fix each, branched off main, offered upstream as is
 #   fork   main + every fix + this file; each push checks, builds and signs it
 #
+# Intel runners, because GitHub's arm64 macOS runners were not picking up jobs
+# (2026-12-10). The app is still built for Apple silicon.
+#
 # The signing certificate is the fork's own self-signed one and must stay the
 # same: macOS ties the Accessibility permission to bundle id + certificate.
 
@@ -27,7 +30,7 @@ env:
 jobs:
   # The same checks as rust.yml, which only runs for main.
   format:
-    runs-on: macos-latest
+    runs-on: macos-26-intel
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@nightly
@@ -36,7 +39,7 @@ jobs:
       - run: cargo +nightly fmt --all --check --verbose
 
   test:
-    runs-on: macos-latest
+    runs-on: macos-26-intel
     env:
       RUSTFLAGS: "-C debuginfo=0"
     steps:
@@ -48,7 +51,7 @@ jobs:
       - run: cargo nextest run -E 'not binary(settings_native)'
 
   build:
-    runs-on: macos-26
+    runs-on: macos-26-intel
     env:
       DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
     steps:
@@ -115,8 +118,12 @@ jobs:
       - name: Package
         run: |
           set -euo pipefail
-          dist/Rift.app/Contents/MacOS/rift --version
-          dist/rift-cli --version
+          # An Intel runner cannot start these, so check what they were built for.
+          test "$(lipo -archs dist/Rift.app/Contents/MacOS/rift)" = arm64
+          test "$(lipo -archs dist/rift-cli)" = arm64
+          version="$(awk -F'"' '/^version = /{print $2; exit}' Cargo.toml)+$(git rev-parse --short=12 HEAD)"
+          grep -aqF "$version" dist/Rift.app/Contents/MacOS/rift
+          echo "rift $version"
           tar -C dist -czf rift-fork-arm64.tar.gz Rift.app rift-cli
           shasum -a 256 rift-fork-arm64.tar.gz
 
