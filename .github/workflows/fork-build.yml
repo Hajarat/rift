@@ -1,9 +1,9 @@
 name: fork-build
 
-# Fork-only. Branch layout of this fork:
-#   main   exact mirror of upstream, never committed to
-#   fix/*  one fix each, branched off main, offered upstream as is
-#   fork   main + every fix + this file; each push checks, builds and signs it
+# Fork-only. main is this fork's own version: upstream plus our fixes. Each push
+# to it checks, builds and signs the app. To take upstream's work, merge
+# upstream/main into main. Branch a fix meant for upstream off upstream/main.
+# Upstream's own workflows are disabled in this fork's Actions settings.
 #
 # Intel runners, because GitHub's arm64 macOS runners were not picking up jobs
 # (2026-12-10). The app is still built for Apple silicon.
@@ -13,7 +13,7 @@ name: fork-build
 
 on:
   push:
-    branches: [fork]
+    branches: [main]
   workflow_dispatch:
 
 permissions:
@@ -28,7 +28,7 @@ env:
   CARGO_INCREMENTAL: 0
 
 jobs:
-  # The same checks as rust.yml, which only runs for main.
+  # The same checks as rust.yml, which is disabled here.
   format:
     runs-on: macos-26-intel
     steps:
