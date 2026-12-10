@@ -892,6 +892,7 @@ fn reconcile_frame(
         target.origin = constrain(CGRect::new(target.origin, hint.size)).origin;
     }
     let planned = FrameWrites::between(hint, target, mode);
+    let mut written = planned;
     let mut failed = FrameWrites::default();
     if planned.any() {
         before_write();
@@ -905,7 +906,7 @@ fn reconcile_frame(
     // A dimension the hint skipped is wrong, so the hint was stale. Correct it as
     // a full write from the observed frame would, rewriting position with any
     // size correction because some apps move the origin while resizing. A size
-    // that was already attempted and a rejected position are not retried.
+    // that was already attempted and a rejected position are not retried here.
     let missed = FrameWrites::between(frame, target, mode).without(planned);
     if missed.any() {
         let fix = FrameWrites {
@@ -914,8 +915,22 @@ fn reconcile_frame(
         };
         before_write();
         let fix_failed = write_frame(elem, frame, target, fix)?;
+        written.position |= fix.position;
+        written.size |= fix.size;
         failed.position |= fix_failed.position;
         failed.size |= fix_failed.size;
+        frame = elem.frame()?;
+    }
+    // The first resize after a move to another display can still be cut off at
+    // the edge of the display the window left, and no later event corrects it.
+    // The same size is accepted when written again. Ask only once more: an app
+    // that limits its own size (Terminal character cells) gives the same answer.
+    let cut_off =
+        frame.size.width < target.size.width - 0.5 || frame.size.height < target.size.height - 0.5;
+    if written.position && written.size && !failed.any() && cut_off {
+        let resize = FrameWrites { position: false, size: true };
+        before_write();
+        failed = write_frame(elem, frame, target, resize)?;
         frame = elem.frame()?;
     }
     // The accepted size may differ (Terminal character cells, app minima).
@@ -2646,6 +2661,9 @@ mod frame_tests {
         // Like WindowServer, keeps the bottom edge on this display by moving
         // the window up, but never above the display's top.
         display: Option<CGRect>,
+        // The display a move just left: the first resize after the move is
+        // still cut off at this display's right edge.
+        left_display: Cell<Option<CGRect>>,
         rejects_position: bool,
         unresponsive: bool,
         calls: RefCell<Vec<&'static str>>,
@@ -2686,7 +2704,12 @@ mod frame_tests {
                 .max(self.min_size.width),
                 size.height.max(self.min_size.height),
             );
-            self.place(CGRect::new(self.frame.get().origin, size));
+            let origin = self.frame.get().origin;
+            let size = match self.left_display.take() {
+                Some(left) => CGSize::new(size.width.min(left.max().x - origin.x), size.height),
+                None => size,
+            };
+            self.place(CGRect::new(origin, size));
             Ok(())
         }
     }
@@ -2925,6 +2948,34 @@ mod frame_tests {
         let target = rect(1475.0, 171.0, 1170.0, 780.0);
         assert_eq!(reconcile(&window, target).unwrap(), target);
         assert_eq!(*window.calls.borrow(), ["size", "position", "size", "frame"]);
+    }
+
+    #[test]
+    fn size_cut_off_at_the_previous_display_is_written_again() {
+        let window = FakeWindow {
+            frame: Cell::new(rect(8.0, 41.0, 744.0, 933.0)),
+            left_display: Cell::new(Some(rect(0.0, 0.0, 1512.0, 982.0))),
+            ..Default::default()
+        };
+        let target = rect(751.0, -1042.0, 948.0, 1034.0);
+        assert_eq!(reconcile(&window, target).unwrap(), target);
+        assert_eq!(*window.calls.borrow(), [
+            "position", "size", "frame", "size", "frame"
+        ]);
+    }
+
+    #[test]
+    fn size_the_app_refuses_after_a_move_is_retried_only_once() {
+        let window = FakeWindow {
+            frame: Cell::new(rect(0.0, 0.0, 300.0, 200.0)),
+            size_step: 10.0,
+            ..Default::default()
+        };
+        let frame = reconcile(&window, rect(50.0, 50.0, 407.0, 300.0)).unwrap();
+        assert_eq!(frame, rect(50.0, 50.0, 400.0, 300.0));
+        assert_eq!(*window.calls.borrow(), [
+            "position", "size", "frame", "size", "frame"
+        ]);
     }
 
     #[test]
