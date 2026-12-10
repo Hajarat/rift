@@ -15,6 +15,8 @@ name: fork-build
 on:
   push:
     branches: [main]
+    # setup/ is config and scripts around Rift; none of it is in the app.
+    paths-ignore: ['setup/**']
   workflow_dispatch:
 
 permissions:

@@ -1,0 +1,10 @@
+#!/bin/bash
+# Focus border for Rift: cyan -> magenta to match the Studio Color wallpaper; nothing on inactive windows.
+options=(
+  style=round
+  width=6.0
+  hidpi=on
+  active_color="gradient(top_left=0xff14a9de,bottom_right=0xffdc41e3)"
+  inactive_color=0x00000000
+)
+borders "${options[@]}"
