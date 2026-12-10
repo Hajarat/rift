@@ -3,7 +3,8 @@ name: fork-build
 # Fork-only. main is this fork's own version: upstream plus our fixes. Each push
 # to it checks, builds and signs the app. To take upstream's work, merge
 # upstream/main into main. Branch a fix meant for upstream off upstream/main.
-# Upstream's own workflows are disabled in this fork's Actions settings.
+# Upstream's own workflows (checks, tags, releases, docs) are removed from main:
+# they publish to upstream's places. Keep them removed when merging.
 #
 # Intel runners, because GitHub's arm64 macOS runners were not picking up jobs
 # (2026-12-10). The app is still built for Apple silicon.
@@ -28,7 +29,7 @@ env:
   CARGO_INCREMENTAL: 0
 
 jobs:
-  # The same checks as rust.yml, which is disabled here.
+  # The same checks as upstream's rust.yml.
   format:
     runs-on: macos-26-intel
     steps:
