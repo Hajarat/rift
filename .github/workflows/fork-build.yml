@@ -1,0 +1,128 @@
+name: fork-build
+
+# Fork-only. Branch layout of this fork:
+#   main   exact mirror of upstream, never committed to
+#   fix/*  one fix each, branched off main, offered upstream as is
+#   fork   main + every fix + this file; each push checks, builds and signs it
+#
+# The signing certificate is the fork's own self-signed one and must stay the
+# same: macOS ties the Accessibility permission to bundle id + certificate.
+
+on:
+  push:
+    branches: [fork]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fork-build-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  # The same checks as rust.yml, which only runs for main.
+  format:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: rustfmt
+      - run: cargo +nightly fmt --all --check --verbose
+
+  test:
+    runs-on: macos-latest
+    env:
+      RUSTFLAGS: "-C debuginfo=0"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: taiki-e/install-action@nextest
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo check --locked
+      - run: cargo nextest run -E 'not binary(settings_native)'
+
+  build:
+    runs-on: macos-26
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin
+
+      - name: Build
+        run: |
+          set -euo pipefail
+          cargo build --release --locked --package rift-wm \
+            --bin rift --bin rift-cli --target aarch64-apple-darwin
+
+      - name: Assemble app bundle
+        run: |
+          set -euo pipefail
+          version=$(awk '/^\[package\]/{package=1; next} /^\[/{package=0}
+            package && /^version[[:space:]]*=/{split($0, value, "\""); print value[2]; exit}' Cargo.toml)
+          test -n "$version"
+          out=target/aarch64-apple-darwin/release
+          mkdir -p dist/Rift.app/Contents/MacOS
+          cp "$out/rift" dist/Rift.app/Contents/MacOS/rift
+          cp "$out/rift-cli" dist/rift-cli
+          strip -x dist/Rift.app/Contents/MacOS/rift dist/rift-cli
+          sed "s/@VERSION@/$version/g" assets/Info.plist > dist/Rift.app/Contents/Info.plist
+          plutil -lint dist/Rift.app/Contents/Info.plist
+
+      - name: Sign
+        env:
+          P12: ${{ secrets.RIFT_SIGNING_P12 }}
+          P12_PASSWORD: ${{ secrets.RIFT_SIGNING_PASSWORD }}
+        run: |
+          set -euo pipefail
+          keychain="$RUNNER_TEMP/signing.keychain-db"
+          keychain_password=$(openssl rand -hex 16)
+          trap 'security delete-keychain "$keychain" || true; rm -f "$RUNNER_TEMP/signing.p12"' EXIT
+          printf '%s' "$P12" | base64 --decode > "$RUNNER_TEMP/signing.p12"
+          security create-keychain -p "$keychain_password" "$keychain"
+          security unlock-keychain -p "$keychain_password" "$keychain"
+          security import "$RUNNER_TEMP/signing.p12" -k "$keychain" -f pkcs12 \
+            -P "$P12_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple: \
+            -k "$keychain_password" "$keychain" > /dev/null
+          security list-keychains -d user -s "$keychain" login.keychain-db
+
+          security find-certificate -p "$keychain" > "$RUNNER_TEMP/signing.crt"
+          sudo security add-trusted-cert -d -r trustRoot -p codeSign \
+            -k /Library/Keychains/System.keychain "$RUNNER_TEMP/signing.crt"
+          signer=$(openssl x509 -in "$RUNNER_TEMP/signing.crt" -noout -fingerprint -sha1 |
+            cut -d= -f2 | tr -d ':')
+
+          codesign --force --timestamp=none --sign "$signer" --keychain "$keychain" \
+            --identifier git.acsandmann.rift dist/Rift.app
+          codesign --force --timestamp=none --sign "$signer" --keychain "$keychain" \
+            --identifier git.acsandmann.rift.cli dist/rift-cli
+          for item in dist/Rift.app dist/rift-cli; do
+            codesign --verify --strict --verbose=2 "$item"
+            codesign -d -r- "$item" 2>&1 | tee "$RUNNER_TEMP/requirement.txt"
+            # The permission survives an update only while this names our certificate.
+            grep -qi "H\"$signer\"" "$RUNNER_TEMP/requirement.txt"
+          done
+
+      - name: Package
+        run: |
+          set -euo pipefail
+          dist/Rift.app/Contents/MacOS/rift --version
+          dist/rift-cli --version
+          tar -C dist -czf rift-fork-arm64.tar.gz Rift.app rift-cli
+          shasum -a 256 rift-fork-arm64.tar.gz
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rift-fork-arm64
+          path: rift-fork-arm64.tar.gz
+          if-no-files-found: error
+          compression-level: 0
