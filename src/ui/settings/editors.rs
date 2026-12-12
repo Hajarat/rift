@@ -700,6 +700,7 @@ fn edit_workspace_rule<T>(
                 workspace: WorkspaceSelector::Name(name),
                 layout: None,
                 display: None,
+                from_floating_layout: false,
             };
             *property(&mut rule) = Some(value);
             rules.push(rule);
@@ -2457,5 +2458,55 @@ workspace_rules = [
         );
         assert_eq!(rules[0].floating, Some(true));
         assert_eq!(rules[0].display, None);
+    }
+
+    #[test]
+    fn clearing_a_layout_to_default_in_a_migrated_floating_config_removes_the_rule() {
+        // Case A: default mode = "floating" with a tiled override for workspace "one".
+        // Selecting Default for workspace "one"'s layout in Settings must remove the override
+        // so workspace "one" follows the default, not leave `{ workspace = "one", floating = false }`.
+        let mut default_floating = ConfigDocument::parse(
+            r#"[settings.layout]
+mode = "floating"
+[keys]
+[virtual_workspaces]
+default_workspace_count = 3
+workspace_names = ["one", "two", "three"]
+workspace_rules = [
+    { workspace = "one", layout = "bsp" },
+]
+"#,
+        )
+        .unwrap();
+        default_floating.update(|s| set_workspace_layout(s, 0, None)).unwrap();
+        assert!(
+            default_floating.source().unwrap().virtual_workspaces.workspace_rules.is_empty(),
+            "clearing layout to Default left a synthetic floating = false rule:\n{default_floating}"
+        );
+
+        // Case B: mode = "bsp" with a legacy floating rule for "three" and a tiled rule for "one".
+        // Clearing "one"'s layout to Default must delete "one"'s rule, leaving only "three".
+        let mut rule_floating = ConfigDocument::parse(
+            r#"[settings.layout]
+mode = "bsp"
+[keys]
+[virtual_workspaces]
+default_workspace_count = 3
+workspace_names = ["one", "two", "three"]
+workspace_rules = [
+    { workspace = "three", layout = "floating" },
+    { workspace = "one", layout = "scrolling" },
+]
+"#,
+        )
+        .unwrap();
+        rule_floating.update(|s| set_workspace_layout(s, 0, None)).unwrap();
+        let rules = rule_floating.source().unwrap().virtual_workspaces.workspace_rules;
+        assert_eq!(
+            rules.len(),
+            1,
+            "clearing workspace \"one\"'s layout to Default left a bogus floating = false rule:\n{rule_floating}"
+        );
+        assert_eq!(rules[0].workspace, WorkspaceSelector::Name("three".into()));
     }
 }

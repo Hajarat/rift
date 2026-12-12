@@ -562,10 +562,10 @@ fn find_removed_layouts(text: &str) -> Vec<RemovedLayout> {
 }
 
 /// Rewrite every removed layout the way `find_removed_layouts` reports it. Returns whether
-/// workspaces start floating.
-fn migrate_removed_layouts(text: &str, document: &mut toml::Value) -> bool {
+/// workspaces start floating, and the workspace rules that named the floating layout.
+fn migrate_removed_layouts(text: &str, document: &mut toml::Value) -> (bool, Vec<usize>) {
     let mut floating_default = false;
-    let mut floating_rule = false;
+    let mut floating_rules = Vec::new();
     for RemovedLayout { path, fix, .. } in find_removed_layouts(text) {
         let Some((last, parent)) = path.split_last() else {
             continue;
@@ -596,7 +596,9 @@ fn migrate_removed_layouts(text: &str, document: &mut toml::Value) -> bool {
                 if let Some(rule) = target.and_then(toml::Value::as_table_mut) {
                     rule.remove("layout");
                     rule.insert("floating".into(), toml::Value::Boolean(true));
-                    floating_rule = true;
+                    if let Segment::Index(index) = last {
+                        floating_rules.push(*index);
+                    }
                 }
             }
             LayoutFix::FloatingCommand => {
@@ -621,21 +623,7 @@ fn migrate_removed_layouts(text: &str, document: &mut toml::Value) -> bool {
             }
         }
     }
-    // A tiled layout used to replace "floating" for its workspace, as the default or an earlier
-    // rule did; it now has to say so, since the flag and the layout are separate.
-    if (floating_default || floating_rule)
-        && let Some(rules) = document
-            .get_mut("virtual_workspaces")
-            .and_then(|workspaces| workspaces.get_mut("workspace_rules"))
-            .and_then(toml::Value::as_array_mut)
-    {
-        for rule in rules.iter_mut().filter_map(toml::Value::as_table_mut) {
-            if rule.contains_key("layout") && !rule.contains_key("floating") {
-                rule.insert("floating".into(), toml::Value::Boolean(false));
-            }
-        }
-    }
-    floating_default
+    (floating_default, floating_rules)
 }
 
 pub(super) fn parse_config_file(buf: &str) -> Result<ConfigSource, toml::de::Error> {
@@ -643,13 +631,18 @@ pub(super) fn parse_config_file(buf: &str) -> Result<ConfigSource, toml::de::Err
     migrate_legacy_resize_bindings(&mut document);
     migrate_legacy_window_snapping(&mut document);
     migrate_legacy_stack_line(&mut document);
-    let floating_default = migrate_removed_layouts(buf, &mut document);
+    let (floating_default, floating_rules) = migrate_removed_layouts(buf, &mut document);
     let explicit_workspace_names = document
         .get("virtual_workspaces")
         .and_then(|workspaces| workspaces.get("workspace_names"))
         .is_some();
     let mut source: ConfigSource = document.try_into()?;
     source.settings.layout.floating = floating_default;
+    for index in floating_rules {
+        if let Some(rule) = source.virtual_workspaces.workspace_rules.get_mut(index) {
+            rule.from_floating_layout = true;
+        }
+    }
     // Built-in names follow the configured count. Explicit lists must still be
     // validated as written, including lists identical to the built-in defaults.
     if !explicit_workspace_names {

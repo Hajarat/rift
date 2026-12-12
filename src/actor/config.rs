@@ -480,6 +480,7 @@ mod tests {
                     workspace: WorkspaceSelector::Index(1),
                     layout: Some(LayoutMode::Scrolling),
                     display: None,
+                    from_floating_layout: false,
                 });
                 s.virtual_workspaces.app_rules.push(AppWorkspaceRule {
                     app_id: Some("com.apple.Safari".into()),

@@ -1091,10 +1091,19 @@ impl WorkspaceStore {
             .unwrap_or(self.layout_settings.mode)
     }
 
+    /// The last matching rule that sets floating decides. A rule loaded from
+    /// `layout = "floating"` still acts as a layout, as does an old `mode = "floating"`: a later
+    /// matching rule that names a tiled layout replaces it.
     pub(crate) fn resolve_floating_for_workspace(&self, index: usize, name: &str) -> bool {
-        self.matching_rules(index, name)
-            .find_map(|rule| rule.floating)
-            .unwrap_or(self.layout_settings.floating)
+        let mut tiled_later = false;
+        for rule in self.matching_rules(index, name) {
+            match rule.floating {
+                Some(floating) if !(rule.from_floating_layout && tiled_later) => return floating,
+                Some(_) => {}
+                None => tiled_later |= rule.layout.is_some(),
+            }
+        }
+        self.layout_settings.floating && !tiled_later
     }
 
     fn resolve_layout_for_workspace(&self, index: usize, name: &str) -> (LayoutMode, bool) {
@@ -2043,6 +2052,7 @@ mod tests {
                             workspace: WorkspaceSelector::Index(index),
                             layout: None,
                             display: Some(vec!["a".into()]),
+                            from_floating_layout: false,
                         })
                         .collect()
                 } else {
@@ -3034,5 +3044,36 @@ workspace_rules = [
             !store_b[ws_b[2].0].floating,
             "a later layout = \"bsp\" rule overrides an earlier layout = \"floating\""
         );
+    }
+
+    #[test]
+    fn a_migrated_floating_rule_leaves_another_workspaces_floating_rule_alone() {
+        // Workspace "two" uses the new schema: floating = true and layout = "scrolling"
+        // as independent rules. Workspace "three" still has a legacy layout = "floating" rule.
+        // Migration must not inject floating = false onto "two"'s layout rule and turn "two" tiled.
+        let config = crate::common::config::Config::parse(
+            r#"[settings.layout]
+mode = "bsp"
+[virtual_workspaces]
+default_workspace_count = 3
+workspace_names = ["one", "two", "three"]
+workspace_rules = [
+    { workspace = "two", floating = true },
+    { workspace = "two", layout = "scrolling" },
+    { workspace = "three", layout = "floating" },
+]
+[keys]
+"#,
+        )
+        .unwrap();
+        let mut store =
+            WorkspaceStore::new_with_config(&config.virtual_workspaces, &config.settings.layout);
+        let ws = store.list_workspaces(SpaceId::new(1));
+        assert!(
+            store[ws[1].0].floating,
+            "workspace \"two\" had explicit floating = true, but an unrelated legacy layout = \"floating\" rule on \"three\" injected floating = false into \"two\"'s layout rule"
+        );
+        assert_eq!(store[ws[1].0].layout_mode, LayoutMode::Scrolling);
+        assert!(store[ws[2].0].floating);
     }
 }

@@ -144,6 +144,10 @@ pub struct WorkspaceLayoutRule {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[serde_as(as = "Option<serde_with::OneOrMany<_>>")]
     pub display: Option<Vec<String>>,
+    /// Loaded from `layout = "floating"`: a later rule naming a tiled layout replaces it, as it
+    /// did when floating was a layout. Never written to the file.
+    #[serde(skip)]
+    pub from_floating_layout: bool,
 }
 
 // Allow specifying a workspace by numeric index or by name in the config.

@@ -158,6 +158,7 @@ fn pinning_a_dormant_workspace_publishes_the_source_replacement() {
             workspace: WorkspaceSelector::Name(workspaces[moved].name.clone()),
             layout: None,
             display: Some(vec!["test-display-0".into()]),
+            from_floating_layout: false,
         });
     let (tx, mut broadcasts) = actor::channel();
     reactor.channels.event_broadcaster = tx;
@@ -12164,6 +12165,7 @@ fn shared_destroyed_desktop_evacuates_even_when_its_display_stays_connected() {
         workspace: WorkspaceSelector::Index(2),
         layout: None,
         display: Some(vec!["test-display-1".into()]),
+        from_floating_layout: false,
     }];
     reactor.handle_event(Event::ConfigUpdated(Box::new(config)));
     let balanced = reactor.layout_manager.layout_engine.workspaces();
@@ -12384,6 +12386,7 @@ fn shared_fullscreen_exit_needs_native_evidence_and_follows_its_workspace() {
         workspace: WorkspaceSelector::Index(0),
         layout: None,
         display: Some(vec!["test-display-0".into()]),
+        from_floating_layout: false,
     }];
     reactor.handle_event(Event::ConfigUpdated(Box::new(config)));
     apps.simulate_until_quiet(&mut reactor);
@@ -13113,6 +13116,7 @@ fn shared_move_workspace_to_display_moves_a_rule_bound_workspace_and_suspends_th
         workspace: WorkspaceSelector::Index(0),
         layout: None,
         display: Some(vec!["test-display-0".into(), "right".into()]),
+        from_floating_layout: false,
     }];
     let (_apps, mut reactor, a, b) = two_displays(settings);
     let pinned = reactor.test_workspace_ids(a)[0];
@@ -13185,6 +13189,7 @@ fn shared_explicit_move_overrides_an_unavailable_pin_across_reload_and_return() 
         workspace: WorkspaceSelector::Index(0),
         layout: None,
         display: Some(vec!["offline-pin".into()]),
+        from_floating_layout: false,
     }];
     let (_, mut reactor, a, b) = two_displays(settings);
     let id = reactor.test_workspace_ids(a)[0];
@@ -13219,6 +13224,7 @@ fn shared_explicit_move_overrides_an_unavailable_pin_across_reload_and_return() 
         workspace: WorkspaceSelector::Name(workspace.name.clone()),
         layout: Some(LayoutMode::MasterStack),
         display: None,
+        from_floating_layout: false,
     };
     // Layout-only rules and reordering leave the effective pin unchanged.
     // Removing it keeps ownership; adding it back explicitly reactivates it.
@@ -13279,6 +13285,7 @@ fn connecting_displays_balances_the_existing_global_catalog() {
                     workspace: WorkspaceSelector::Index(index),
                     layout: None,
                     display: Some(vec![format!("test-display-{display}")]),
+                    from_floating_layout: false,
                 })
                 .collect();
         }
@@ -13375,6 +13382,7 @@ fn display_rules_balance_an_existing_eight_to_two_split() {
         workspace,
         layout: None,
         display: Some(vec![display.into()]),
+        from_floating_layout: false,
     };
     let mut initial = shared_settings();
     initial.default_workspace_count = names.len();
@@ -13427,6 +13435,7 @@ fn connecting_display_applies_named_pin_after_disambiguating_native_workspaces()
         workspace: WorkspaceSelector::Name("Code".into()),
         layout: None,
         display: Some(vec!["test-display-1".into()]),
+        from_floating_layout: false,
     }];
     let mut reactor = test_reactor_with_workspace_settings(&settings);
     reactor.config.virtual_workspaces = settings;
@@ -13487,6 +13496,7 @@ fn named_pin_reload_moves_immediately_without_creating_workspaces() {
             workspace: WorkspaceSelector::Name("d".into()),
             layout: Some(LayoutMode::Bsp),
             display: Some(vec!["test-display-1".into()]),
+            from_floating_layout: false,
         }];
         let (mut apps, mut reactor, a, b) = two_displays(settings);
         let window = WindowId::new(1, 1);

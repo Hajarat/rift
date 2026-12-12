@@ -718,6 +718,7 @@ fn typed_collections_keep_source_aliases_and_inline_commands() {
                 workspace: WorkspaceSelector::Index(1),
                 layout: Some(LayoutMode::Scrolling),
                 display: None,
+                from_floating_layout: false,
             });
             source.keys.insert("comb1 + Q".into(), source.keys["Alt + H"].clone());
             source.binding_modes.insert(
@@ -807,12 +808,14 @@ fn workspace_resize_cleans_removed_assignments_and_preserves_valid_rules() {
             workspace: WorkspaceSelector::Name("three".into()),
             layout: Some(LayoutMode::MasterStack),
             display: None,
+            from_floating_layout: false,
         },
         WorkspaceLayoutRule {
             floating: None,
             workspace: WorkspaceSelector::Index(0),
             layout: Some(LayoutMode::Bsp),
             display: None,
+            from_floating_layout: false,
         },
     ];
     settings.app_rules = vec![AppWorkspaceRule {
@@ -1384,10 +1387,11 @@ fn hassans_setup_config_loads_unchanged() {
     let (old, warnings) = layout_parts(&before);
     assert!(old.validate().is_empty(), "{:?}", old.validate());
     assert_eq!(warnings.len(), 2, "{warnings:?}");
-    assert_eq!(
-        old.virtual_workspaces.workspace_rules,
-        config.virtual_workspaces.workspace_rules
-    );
+    // The old rule only also records where it came from.
+    let mut migrated = old.virtual_workspaces.workspace_rules.clone();
+    assert!(migrated.iter().all(|rule| rule.from_floating_layout));
+    migrated.iter_mut().for_each(|rule| rule.from_floating_layout = false);
+    assert_eq!(migrated, config.virtual_workspaces.workspace_rules);
     assert_eq!(old.settings.layout, config.settings.layout);
 }
 
@@ -1440,5 +1444,50 @@ fn editing_a_migrated_floating_rule_keeps_it_floating() {
         updated.virtual_workspaces.workspace_rules[0].floating,
         Some(true),
         "floating = true was silently dropped; saved TOML:\n{doc}"
+    );
+}
+
+#[test]
+fn editing_a_tiled_rule_beside_a_migrated_floating_rule_writes_no_floating_flag() {
+    let old_toml = r#"[settings.layout]
+mode = "bsp"
+[keys]
+[virtual_workspaces]
+workspace_names = ["one", "two", "three"]
+workspace_rules = [
+  { workspace = "three", layout = "floating" },
+  { workspace = "one", layout = "scrolling" },
+]
+"#;
+    let (mut doc, _) = ConfigDocument::load(old_toml).unwrap();
+    doc.update(|source| {
+        source.virtual_workspaces.workspace_rules[1].display = Some(vec!["builtin".into()]);
+    })
+    .unwrap();
+    let saved = doc.to_string();
+    assert!(
+        !saved.contains("floating = false"),
+        "editing display on workspace \"one\" leaked synthetic floating = false into the saved file:\n{saved}"
+    );
+}
+
+#[test]
+fn editing_a_rule_keeps_its_single_display_array() {
+    let toml = r#"[settings]
+[keys]
+[virtual_workspaces]
+workspace_rules = [
+  { workspace = "one", layout = "bsp", display = ["builtin"] },
+]
+"#;
+    let (mut doc, _) = ConfigDocument::load(toml).unwrap();
+    doc.update(|source| {
+        source.virtual_workspaces.workspace_rules[0].layout = Some(LayoutMode::Scrolling);
+    })
+    .unwrap();
+    let saved = doc.to_string();
+    assert!(
+        saved.contains("display = [\"builtin\"]"),
+        "untouched display = [\"builtin\"] was rewritten to a scalar string:\n{saved}"
     );
 }

@@ -1228,11 +1228,11 @@ impl LayoutEngine {
                     Vec::new(),
                 );
             }
+            // With no tiles to return to, focus goes on to the display that way.
             let tiled = visible(self, window_store, current);
-            return match tiled.first().copied() {
-                Some(window) => commit(self, window_store, current, window, tiled),
-                None => EventResponse::default(),
-            };
+            if let Some(window) = tiled.first().copied() {
+                return commit(self, window_store, current, window, tiled);
+            }
         } else if !is_floating {
             let system = &mut self.workspaces[ws_id].layout_system;
             let focus = system.focus(layout, Focus::Direction(direction));
@@ -3039,6 +3039,19 @@ impl LayoutEngine {
                 })
         };
 
+        // Where a floating window with no remembered frame first goes: in a floating workspace
+        // where its app put it, over tiles centred; either way fitted to the screen.
+        let first_frame = |engine: &Self, wid: WindowId, floating_workspace: bool| {
+            let live = get_window_frame(wid);
+            let size = live.map_or(CGSize::new(500.0, 500.0), |frame| frame.size);
+            let preferred = live
+                .filter(|frame| !HiddenWindowPlacement::is_hidden(parking, *frame, all_screens))
+                .filter(|_| floating_workspace);
+            let limits =
+                engine.window_layout_constraints.windows.get(&wid).copied().unwrap_or_default();
+            crate::layout_engine::floating::initial_frame(screen, limits, preferred, size)
+        };
+
         if let Some(active_workspace_id) = self.workspaces.active_workspace(space) {
             self.retile_workspaces.remove(&active_workspace_id);
             if let Some(layout) = self.workspaces.active_layout(space, active_workspace_id) {
@@ -3102,18 +3115,7 @@ impl LayoutEngine {
 
             let floating_windows = self.active_floating_windows_in_workspace(window_store, space);
             let floating_workspace = self.workspaces[active_workspace_id].floating;
-            // Where a floating window with no remembered frame first goes: in a floating
-            // workspace where its app put it, over tiles centred; either way fitted to the screen.
-            let first_frame = |engine: &Self, wid: WindowId| {
-                let live = get_window_frame(wid);
-                let size = live.map_or(CGSize::new(500.0, 500.0), |frame| frame.size);
-                let preferred = live
-                    .filter(|frame| !HiddenWindowPlacement::is_hidden(parking, *frame, all_screens))
-                    .filter(|_| floating_workspace);
-                let limits =
-                    engine.window_layout_constraints.windows.get(&wid).copied().unwrap_or_default();
-                crate::layout_engine::floating::initial_frame(screen, limits, preferred, size)
-            };
+            let first_frame = |engine: &Self, wid| first_frame(engine, wid, floating_workspace);
             if self.spread_floating.remove(&active_workspace_id) {
                 let unplaced: Vec<_> =
                     floating_windows.iter().filter(|wid| !positions.contains_key(*wid)).collect();
@@ -3190,8 +3192,24 @@ impl LayoutEngine {
                 && !self.spread_floating.contains(&id)
                 && self.floating_positions.get(id, wid).is_none()
             {
-                let candidate = original_frame.or_else(|| positions.get(&wid).copied());
-                self.floating_positions.store_if_absent(id, wid, floating_frame(wid, candidate));
+                // A window sent to a hidden floating workspace is placed the way it would be on
+                // arrival there; over tiles it keeps the frame it had.
+                let frame = if self.workspaces[id].floating {
+                    let taken: Vec<_> = window_store
+                        .workspace_windows(id)
+                        .into_iter()
+                        .filter(|&other| other != wid)
+                        .filter_map(|other| self.floating_positions.get(id, other))
+                        .collect();
+                    crate::layout_engine::floating::step_past(
+                        first_frame(self, wid, true),
+                        screen,
+                        &taken,
+                    )
+                } else {
+                    floating_frame(wid, original_frame.or_else(|| positions.get(&wid).copied()))
+                };
+                self.floating_positions.store(id, wid, frame);
             }
 
             if window_store.is_temporarily_unavailable(wid) {
@@ -5039,5 +5057,243 @@ mod floating_workspace_tests {
         let right_workspace = engine.workspaces.active_workspace(right).unwrap();
         assert_eq!(response.transferred_windows, vec![w(2)]);
         assert_eq!(store.workspace_for_window(w(2)), Some(right_workspace));
+    }
+
+    #[test]
+    fn floating_window_without_tiles_crosses_back_to_the_other_display() {
+        let (mut engine, mut store, spaces, frames) = fixture(2);
+        let (left, right) = (spaces[0], spaces[1]);
+        // Left display (tiled BSP) has one tiled window w(1).
+        // Right display (tiled BSP, NOT a floating workspace) has one floating window w(2) and 0 tiles.
+        open(&mut engine, &mut store, left, w(1), rect(0., 0., 1440., 900.));
+        open(
+            &mut engine,
+            &mut store,
+            right,
+            w(2),
+            rect(1640., 150., 600., 500.),
+        );
+        let _ = engine.handle_event(&mut store, LayoutEvent::WindowFocused(right, w(2)));
+        let _ = engine.handle_command(
+            &mut store,
+            Some(right),
+            &[left, right],
+            &frames,
+            LayoutCommand::ToggleWindowFloating,
+        );
+        assert!(engine.is_window_floating(w(2)));
+        assert!(!engine.active_workspace_floating_at(right));
+
+        let _ = layout(&mut engine, &mut store, left);
+        let right_frames = engine.calculate_layout_with_virtual_workspaces(
+            &store,
+            right,
+            frames[&right],
+            &Default::default(),
+            Default::default(),
+            |window| store.window(window).map(|state| state.frame_monotonic),
+            &[frames[&left], frames[&right]],
+        );
+        for (window, frame) in right_frames {
+            store.window_mut(window).unwrap().frame_monotonic = frame;
+        }
+
+        // MoveFocus(Right) from left display's tiled window crosses into right display's floating window.
+        let _ = engine.handle_event(&mut store, LayoutEvent::WindowFocused(left, w(1)));
+        let entered = engine.handle_command(
+            &mut store,
+            Some(left),
+            &[left, right],
+            &frames,
+            LayoutCommand::MoveFocus(Direction::Right),
+        );
+        assert_eq!(entered.focus_window, Some(w(2)));
+
+        // MoveFocus(Left) from right display's floating window must cross back to left display's w(1).
+        let returned = engine.handle_command(
+            &mut store,
+            Some(right),
+            &[left, right],
+            &frames,
+            LayoutCommand::MoveFocus(Direction::Left),
+        );
+        assert_eq!(
+            returned.focus_window,
+            Some(w(1)),
+            "entered right display's floating window via MoveFocus(Right), but MoveFocus(Left) is trapped (returned {:?})",
+            returned.focus_window
+        );
+    }
+}
+
+// A window sent to a floating workspace that is not showing.
+#[cfg(test)]
+mod hidden_floating_workspace_tests {
+    use objc2_core_foundation::{CGPoint, CGRect, CGSize};
+
+    use super::*;
+    use crate::common::config::{
+        LayoutSettings, VirtualWorkspaceSettings, WorkspaceLayoutRule, WorkspaceSelector,
+    };
+    use crate::model::reactor::WindowState;
+
+    fn rect(x: f64, y: f64, w: f64, h: f64) -> CGRect {
+        CGRect::new(CGPoint::new(x, y), CGSize::new(w, h))
+    }
+
+    fn screen() -> CGRect { rect(0., 0., 1440., 900.) }
+
+    fn w(idx: u32) -> WindowId { WindowId::new(1, idx) }
+
+    /// One display whose second workspace floats by a workspace rule, as in
+    /// `{ workspace = 1, floating = true }`. The first workspace is showing.
+    fn fixture() -> (LayoutEngine, WindowStore, SpaceId) {
+        let settings = VirtualWorkspaceSettings {
+            workspace_rules: vec![WorkspaceLayoutRule {
+                workspace: WorkspaceSelector::Index(1),
+                layout: None,
+                floating: Some(true),
+                display: None,
+                from_floating_layout: false,
+            }],
+            ..VirtualWorkspaceSettings::default()
+        };
+        let mut engine = LayoutEngine::new(&settings, &LayoutSettings::default());
+        let mut store = WindowStore::default();
+        let space = SpaceId::new(1);
+        engine.workspaces.ensure_visible_spaces(&[space], 1, |_| None);
+        let _ = engine.handle_event(&mut store, LayoutEvent::SpaceExposed(space, screen().size));
+        let ids = engine.workspaces.workspace_ids(space);
+        assert!(!engine.workspaces[ids[0]].floating, "the first workspace tiles");
+        assert!(
+            engine.workspaces[ids[1]].floating,
+            "the rule floats the second workspace"
+        );
+        assert_eq!(engine.workspaces.active_workspace(space), Some(ids[0]));
+        (engine, store, space)
+    }
+
+    /// One layout pass, applied the way the reactor applies it: every window takes the frame
+    /// it is given (a window of a hidden workspace takes its parking frame).
+    fn layout(
+        engine: &mut LayoutEngine,
+        store: &mut WindowStore,
+        space: SpaceId,
+    ) -> HashMap<WindowId, CGRect> {
+        let frames: HashMap<WindowId, CGRect> = engine
+            .calculate_layout_with_virtual_workspaces(
+                store,
+                space,
+                screen(),
+                &Default::default(),
+                Default::default(),
+                |window| store.window(window).map(|state| state.frame_monotonic),
+                &[screen()],
+            )
+            .into_iter()
+            .collect();
+        for (window, frame) in &frames {
+            store.window_mut(*window).unwrap().frame_monotonic = *frame;
+        }
+        frames
+    }
+
+    /// A window opens on the showing (tiled) workspace, is laid out, and is then sent to the
+    /// second workspace with `move_window_to_workspace 1`, which stays hidden.
+    fn open_and_send_to_the_floating_workspace(
+        engine: &mut LayoutEngine,
+        store: &mut WindowStore,
+        space: SpaceId,
+        window: WindowId,
+    ) {
+        let frame = rect(50., 60., 700., 500.);
+        let mut state: WindowState =
+            crate::actor::reactor::testing::make_window_info(frame, None, "Window", None).into();
+        state.is_manageable = true;
+        store.insert_window(window, state);
+        let info = super::tests::window_layout_info(window, frame.size);
+        let _ = engine.handle_event(
+            store,
+            LayoutEvent::windows_observed(space, window.pid, vec![info], None),
+        );
+        let _ = layout(engine, store, space);
+        let response = engine.handle_virtual_workspace_command(
+            store,
+            space,
+            &LayoutCommand::MoveWindowToWorkspace {
+                workspace: WorkspaceSelector::Index(1),
+                follow: false,
+                window_id: Some(window.idx.get()),
+            },
+        );
+        assert!(response.changed, "{window:?} moves to the floating workspace");
+        assert!(engine.is_window_floating(window));
+        let _ = layout(engine, store, space);
+    }
+
+    fn show_the_floating_workspace(
+        engine: &mut LayoutEngine,
+        store: &mut WindowStore,
+        space: SpaceId,
+    ) -> HashMap<WindowId, CGRect> {
+        let _ = engine.handle_virtual_workspace_command(
+            store,
+            space,
+            &LayoutCommand::SwitchToWorkspace(1),
+        );
+        layout(engine, store, space)
+    }
+
+    /// A full-screen tile sent to a hidden floating workspace is fitted to 70% of the screen, as
+    /// the floating layout fitted it.
+    #[test]
+    fn window_sent_to_a_hidden_floating_workspace_is_fitted_to_the_screen() {
+        let (mut engine, mut store, space) = fixture();
+        open_and_send_to_the_floating_workspace(&mut engine, &mut store, space, w(1));
+        let frames = show_the_floating_workspace(&mut engine, &mut store, space);
+        let frame = frames[&w(1)];
+        assert!(
+            frame.size.width <= screen().size.width * 0.7 + 1.0
+                && frame.size.height <= screen().size.height * 0.7 + 1.0,
+            "the floating window is larger than 70% of the screen: {frame:?}"
+        );
+    }
+
+    /// Two windows sent there one after the other step past each other, so directional focus
+    /// reaches the second from the first.
+    #[test]
+    fn windows_sent_to_a_hidden_floating_workspace_step_past_each_other() {
+        let (mut engine, mut store, space) = fixture();
+        open_and_send_to_the_floating_workspace(&mut engine, &mut store, space, w(1));
+        open_and_send_to_the_floating_workspace(&mut engine, &mut store, space, w(2));
+        let frames = show_the_floating_workspace(&mut engine, &mut store, space);
+        let visible = HashMap::from_iter([(space, screen())]);
+        let reached: Vec<_> = [
+            Direction::Left,
+            Direction::Right,
+            Direction::Up,
+            Direction::Down,
+        ]
+        .into_iter()
+        .map(|direction| {
+            let _ = engine.handle_event(&mut store, LayoutEvent::WindowFocused(space, w(1)));
+            engine
+                .handle_command(
+                    &mut store,
+                    Some(space),
+                    &[space],
+                    &visible,
+                    LayoutCommand::MoveFocus(direction),
+                )
+                .focus_window
+        })
+        .collect();
+        assert!(
+            frames[&w(1)].origin != frames[&w(2)].origin && reached.contains(&Some(w(2))),
+            "the two windows sit at {:?} and {:?}; focus left, right, up, down from the first \
+             reaches {reached:?}",
+            frames[&w(1)],
+            frames[&w(2)]
+        );
     }
 }
