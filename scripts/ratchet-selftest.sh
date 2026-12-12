@@ -79,19 +79,13 @@ printf '%s\n' 'pub fn a(x: Option<i32>) -> i32 { if x.is_none() { todo!() } x.un
 sed -i.bak -e 's/^workspace = true$/unwrap_used = "allow"/' -e 's/^\[lints\]$/[lints.clippy]/' \
   -e 's/^todo = "deny"/todo = "allow" # level = "deny"/' "$repo/Cargo.toml"
 printf '%s\n' '[workspace.lints.clippy.restriction]' 'level = "allow"' 'priority = 1' >> "$repo/Cargo.toml"
-expect "a [lints] table, a priority group or a comment does not lower a lint" 1 \
-  'clippy::todo rose to 1.*|unwrap_used rose to 1'
-expect "both lints are counted" 1 'unwrap_used rose to 1'
+expect "a [lints] table or a priority group does not lower a lint" 1 'unwrap_used rose to 1'
+expect "a level hidden behind a comment does not lower a lint" 1 'clippy::todo rose to 1'
 mv "$repo/Cargo.toml.bak" "$repo/Cargo.toml"
 
 new_repo flags 'pub fn clean() -> i32 { 0 }'
 printf '%s\n' 'pub fn a(x: Option<i32>) -> i32 { x.unwrap() }' > "$repo/src/lib.rs"
-out=$(cd "$repo" && RUSTFLAGS="--cap-lints allow" RATCHET_BASE_REF=origin/main "$ratchet" 2>&1) || true
-if grep -q 'unwrap_used rose to 1' <<< "$out"; then
-  echo "ok   RUSTFLAGS cannot cap the lints"
-else
-  echo "FAIL RUSTFLAGS cannot cap the lints:"; sed 's/^/    /' <<< "$out"; failures=$((failures + 1))
-fi
+RUSTFLAGS="--cap-lints allow" expect "RUSTFLAGS cannot cap the lints" 1 'unwrap_used rose to 1'
 
 new_repo macros 'macro_rules! deref { ($x:expr) => { unsafe { let p = &raw const $x; *p } }; }
 pub fn f(x: i32) -> i32 { deref!(x) }'
@@ -149,7 +143,6 @@ new_repo toolchain 'pub fn f(x: Option<i32>) -> i32 { x.unwrap() }'
 sed -i.bak 's/^# clippy: .*/# clippy: clippy 0.0.0 (an older toolchain)/' "$repo/lint-baseline.toml"
 expect "a baseline from another clippy is refused" 1 'was written by clippy 0.0.0'
 mv "$repo/lint-baseline.toml.bak" "$repo/lint-baseline.toml"
-git -C "$repo" commit -qam "an older toolchain" --allow-empty
 sed -i.bak 's/^# clippy: .*/# clippy: clippy 0.0.0 (an older toolchain)/' "$repo/lint-baseline.toml"
 git -C "$repo" commit -qam "the base, on an older toolchain"
 git -C "$repo" update-ref refs/remotes/origin/main HEAD

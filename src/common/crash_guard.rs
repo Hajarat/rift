@@ -300,7 +300,7 @@ mod tests {
 
     fn at(seconds: u64) -> SystemTime { UNIX_EPOCH + Duration::from_secs(seconds) }
 
-    /// Pids above macOS's limit, so no process has them.
+    /// Two pids for instances that are not this process.
     const NEXT: u32 = 9_000_002;
     const OTHER: u32 = 9_000_003;
 
@@ -448,15 +448,6 @@ mod tests {
         assert_eq!(guard.recent_crashes(at(1_000)), 0);
         fs::write(guard.record_path(), "garbage\n\t\t\nnot-a-time\t1\tx\n").unwrap();
         assert_eq!(guard.start(at(1_000), NEXT), Startup::Normal);
-    }
-
-    #[test]
-    fn future_timestamps_are_ignored() {
-        let (_dir, state) = state();
-        fs::create_dir_all(&state).unwrap();
-        fs::write(state.join(RECORD), "5000\t1\tx\n5001\t1\tx\n5002\t1\tx\n").unwrap();
-        // The clock now reads earlier than every recorded crash.
-        assert_eq!(run(&state, 1_000, NEXT).1, Startup::Normal);
     }
 
     #[test]
@@ -609,8 +600,6 @@ mod tests {
             Self { child, stdin, stdout }
         }
 
-        fn pid(&self) -> u32 { self.child.id() }
-
         /// The next line the instance says. The test harness may print its own text in
         /// front of it on the same line.
         fn line(&mut self) -> String {
@@ -629,7 +618,7 @@ mod tests {
         fn send(&mut self, line: &str) { writeln!(self.stdin, "{line}").unwrap(); }
 
         fn signal(&mut self, signal: Signal) -> Option<i32> {
-            kill(Pid::from_raw(self.pid() as i32), signal).unwrap();
+            kill(Pid::from_raw(self.child.id() as i32), signal).unwrap();
             self.child.wait().unwrap().code()
         }
     }

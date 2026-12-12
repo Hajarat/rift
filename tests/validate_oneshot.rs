@@ -51,7 +51,6 @@ fn validate_leaves_no_marker_and_always_exits() {
         let code = validate(home.path(), &good);
         assert!(code.is_some(), "run {run} never exited");
     }
-    // No running marker, crash record or anything else of the crash guard's.
     let left: Vec<_> = std::fs::read_dir(&state)
         .map(|entries| {
             entries.filter_map(|entry| entry.ok()).map(|entry| entry.file_name()).collect()
