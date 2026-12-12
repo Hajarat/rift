@@ -1246,11 +1246,22 @@ fn replacing_shortcuts_is_atomic_and_scoped_to_the_reviewed_mode() {
 /// A config's runtime parts that removed layouts can reach, to compare a migrated config with
 /// one written the new way.
 fn layout_parts(text: &str) -> (Config, Vec<String>) {
-    (Config::parse(text).unwrap(), removed_layout_warnings(text))
+    (parse_with_keys(text), removed_layout_warnings(text))
+}
+
+/// Parses a fragment, adding the `[settings]` and `[keys]` tables every config file needs.
+fn parse_with_keys(text: &str) -> Config {
+    let mut text = text.to_string();
+    for table in ["settings", "keys"] {
+        if !text.contains(&format!("[{table}")) {
+            text.push_str(&format!("\n[{table}]\n"));
+        }
+    }
+    Config::parse(&text).unwrap()
 }
 
 fn assert_same_bindings(old: &Config, new: &str) {
-    let new = Config::parse(new).unwrap();
+    let new = parse_with_keys(new);
     assert_eq!(old.keys, new.keys);
     assert_eq!(old.binding_mode_specs, new.binding_mode_specs);
 }

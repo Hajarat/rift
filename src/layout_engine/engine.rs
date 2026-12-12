@@ -1177,27 +1177,47 @@ impl LayoutEngine {
                 )
             };
 
-        if is_floating {
-            // A floating window moves focus by geometry, to floating and tiled windows alike.
-            let tiled = visible(self, window_store, current);
+        if is_floating && self.active_workspace_floating_at(space) {
+            // Every window of a floating workspace sits where it was put, so focus moves by
+            // geometry, then on to the display that way.
             let frame = |window: WindowId| window_store.window(window).map(|w| w.frame_monotonic);
             let candidates: Vec<_> = self
                 .active_floating_windows_in_workspace(window_store, space)
                 .into_iter()
-                .chain(tiled.iter().copied())
                 .filter(|&window| Some(window) != previous)
                 .filter_map(|window| Some((window, frame(window)?)))
                 .collect();
             if let Some(window) = previous.and_then(frame).and_then(|source| {
                 crate::layout_engine::floating::directional_window(source, candidates, direction)
             }) {
-                let raise = if tiled.contains(&window) {
-                    tiled
-                } else {
-                    Vec::new()
-                };
-                return commit(self, window_store, current, window, raise);
+                return commit(self, window_store, current, window, Vec::new());
             }
+        } else if is_floating {
+            // A floating window over tiles cycles through the floating windows sideways, and
+            // otherwise returns to the tiles.
+            let windows = self.active_floating_windows_in_workspace(window_store, space);
+            if matches!(direction, Direction::Left | Direction::Right)
+                && windows.len() > 1
+                && let Some(index) = windows.iter().position(|&w| Some(w) == previous)
+            {
+                let step = if direction == Direction::Left {
+                    windows.len() - 1
+                } else {
+                    1
+                };
+                return commit(
+                    self,
+                    window_store,
+                    current,
+                    windows[(index + step) % windows.len()],
+                    Vec::new(),
+                );
+            }
+            let tiled = visible(self, window_store, current);
+            return match tiled.first().copied() {
+                Some(window) => commit(self, window_store, current, window, tiled),
+                None => EventResponse::default(),
+            };
         } else {
             let system = &mut self.workspaces[ws_id].layout_system;
             let focus = system.focus(layout, Focus::Direction(direction));
@@ -1233,6 +1253,12 @@ impl LayoutEngine {
             if let Some(window) = self
                 .filter_active_workspace_window(window_store, destination, directional)
                 .or_else(|| raise.first().copied())
+                .or_else(|| {
+                    // A floating workspace there has no tiles to enter.
+                    self.active_floating_windows_in_workspace(window_store, destination)
+                        .first()
+                        .copied()
+                })
             {
                 self.workspaces[ws].layout_system.focus(layout, Focus::Select(window));
                 return commit(self, window_store, target, window, raise);

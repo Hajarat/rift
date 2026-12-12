@@ -426,8 +426,10 @@ impl VirtualWorkspaceSettings {
         }
 
         for (index, rule) in self.workspace_rules.iter().enumerate() {
-            if rule.layout.is_none() && rule.display.is_none() {
-                issues.push(format!("Workspace rule {index} has no layout or display"));
+            if rule.layout.is_none() && rule.floating.is_none() && rule.display.is_none() {
+                issues.push(format!(
+                    "Workspace rule {index} has no layout, floating or display"
+                ));
             }
             if let Some(preferences) = &rule.display
                 && (preferences.is_empty()

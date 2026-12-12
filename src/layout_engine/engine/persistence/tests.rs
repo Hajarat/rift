@@ -620,8 +620,10 @@ fn a_file_with_a_removed_layout_is_dropped_and_a_fresh_bsp_layout_starts() {
     assert_ne!(titled, good);
     LayoutEngine::deserialize_from_str(&titled).unwrap();
 
-    let fresh = LayoutEngine::new(&settings, &LayoutSettings::default());
-    let workspace = fresh.workspaces.catalog().next().unwrap();
-    assert_eq!(fresh.workspaces[workspace].layout_mode, LayoutMode::Bsp);
-    assert!(!fresh.workspaces[workspace].floating);
+    // Without a file Rift starts the way it does on first launch: bsp, not floating.
+    let space = SpaceId::new(900);
+    let (engine, _) = fresh(&settings, &[(space, "x")]);
+    let (workspace, _) = engine.workspaces.active_layout_for_space(space).unwrap();
+    assert_eq!(engine.workspaces[workspace].layout_mode, LayoutMode::Bsp);
+    assert!(!engine.workspaces[workspace].floating);
 }

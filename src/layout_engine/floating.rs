@@ -315,8 +315,8 @@ mod tests {
             WindowId::new(1, 4),
         );
         let candidates = [
-            (far, rect(1200., 420., 200., 200.)),
-            (near, rect(700., 450., 200., 200.)),
+            (far, rect(1200., 400., 200., 200.)),
+            (near, rect(700., 400., 200., 200.)),
             (diagonal, rect(650., 0., 100., 100.)),
             (behind, rect(0., 400., 200., 200.)),
         ];

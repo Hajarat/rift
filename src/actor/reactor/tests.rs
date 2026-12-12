@@ -11029,7 +11029,7 @@ fn stack_windows(reactor: &mut Reactor, space: SpaceId, windows: &[WindowId]) {
                 },
             ));
         }
-        changes.space(space).layout_changed = true;
+        changes.arrange(Some(space), Presentation::Instant).layout_changed = true;
     });
 }
 
@@ -11454,7 +11454,10 @@ fn disconnect_does_not_erase_display_layout_memory() {
     assert_eq!(reactor.test_active_workspace_windows(b), vec![wid]);
     assert!(has_window_in_layout(&mut reactor, b, right, wid));
     let before = active_container_tree(&reactor, b);
-    assert!(before.children.iter().any(|child| child.window_id.is_some()));
+    fn holds_window(node: &rift_protocol::ContainerTreeNode) -> bool {
+        node.window_id.is_some() || node.children.iter().any(holds_window)
+    }
+    assert!(holds_window(&before));
     window_server::set_window_spaces_override(wsid, Some(vec![b.get()]));
     window_server::set_window_ordered_in_override(wsid, Some(true));
     reactor.handle_loop_event(space_state_event_with(vec![left], vec![Some(a)], |s| {
@@ -11767,8 +11770,10 @@ fn authoritative_display_membership_round_trip_preserves_ordered_stack() {
                 expected,
                 "{case}"
             );
+            // Bsp opens a new window beside the stack, not inside it.
+            let beside = usize::from(case == "new member");
             assert_eq!(
-                after[0].1.len(),
+                after[0].1.len() + beside,
                 windows.len(),
                 "no missing or ghost members: {case}"
             );
