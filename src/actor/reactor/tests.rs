@@ -11628,7 +11628,7 @@ fn authoritative_display_membership_round_trip_preserves_ordered_stack() {
             if returning && case == "user edit" {
                 reactor.handle_test_layout_command(LayoutCommand::SetWorkspaceLayout {
                     workspace: None,
-                    mode: LayoutMode::Bsp,
+                    mode: LayoutMode::MasterStack,
                 });
             }
             if returning && case == "new member" {
@@ -11685,12 +11685,14 @@ fn authoritative_display_membership_round_trip_preserves_ordered_stack() {
                     command_space: Some(origin),
                 });
                 reactor.handle_event(Event::WindowServerFocusChanged(windows[0], origin, None));
-                // A stack reveals only its selected member to Next/PrevWindow, so move
-                // along the stack's own axis to select the other survivor.
-                reactor.handle_test_layout_command(LayoutCommand::MoveFocus(match before[0].0 {
-                    rift_protocol::LayoutKind::HorizontalStack => Direction::Right,
-                    _ => Direction::Down,
-                }));
+                // Bsp moves focus between tiles, so select the other survivor in the stack
+                // the way a tab click does.
+                reactor.handle_event(Event::Command(Command::Reactor(
+                    ReactorCommand::FocusWindow {
+                        window_id: windows[1].into(),
+                        window_server_id: None,
+                    },
+                )));
                 apps.simulate_until_quiet(&mut reactor);
                 survivor_focus = reactor.layout_manager.layout_engine.selected_window(origin);
                 assert_eq!(
@@ -11744,7 +11746,7 @@ fn authoritative_display_membership_round_trip_preserves_ordered_stack() {
         if case == "user edit" {
             assert_eq!(
                 reactor.layout_manager.layout_engine.active_layout_mode_at(origin),
-                LayoutMode::Bsp
+                LayoutMode::MasterStack
             );
             assert!(
                 stack_members(&tree).is_empty(),
@@ -11754,12 +11756,18 @@ fn authoritative_display_membership_round_trip_preserves_ordered_stack() {
             let after = stack_members(&tree);
             assert_eq!(after.len(), 1, "{case}");
             assert_eq!(after[0].0, before[0].0, "{case}");
-            let expected: Vec<_> = before[0]
+            let mut expected: Vec<_> = before[0]
                 .1
                 .iter()
                 .copied()
                 .filter(|idx| case != "closed" || *idx != 4)
                 .collect();
+            if case == "survivor focus" {
+                // Bsp keeps a stack's selected member last, where it shows.
+                let selected = windows[1].idx.get();
+                expected.retain(|&idx| idx != selected);
+                expected.push(selected);
+            }
             assert_eq!(
                 after[0]
                     .1
