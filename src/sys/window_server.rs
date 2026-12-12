@@ -1,3 +1,4 @@
+// Modified in the Hajarat/rift fork, December 2026: reasons on its allow attributes, for the lint gates.
 #[cfg(test)]
 use std::cell::RefCell;
 use std::ffi::{CStr, c_int};
@@ -889,7 +890,10 @@ pub fn space_window_list_for_connection(
 }
 
 /// None means the native query failed, not that the Space contains no windows.
-#[cfg_attr(test, allow(unreachable_code, reason = "the tests replace the window server"))]
+#[cfg_attr(
+    test,
+    allow(unreachable_code, reason = "the tests replace the window server")
+)]
 pub fn try_space_window_list_for_connection(
     spaces: &[u64],
     owner: u32,

@@ -81,7 +81,37 @@ jobs:
       - uses: taiki-e/install-action@nextest
       - uses: Swatinem/rust-cache@v2
       - run: cargo check --locked
-      - run: cargo nextest run -E 'not binary(settings_native)'
+      # Includes the fixed-seed layout property test (fuzz target 4) and the crash guard.
+      - run: cargo nextest run --workspace -E 'not binary(settings_native)'
+
+  # Each fuzz target for 60 s. The nightly fuzz workflow runs them for 30 min each.
+  fuzz:
+    runs-on: macos-26-intel
+    env:
+      RUSTFLAGS: "-C debuginfo=0"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-fuzz
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: fuzz
+      - name: Fuzz each target for 60 s
+        run: |
+          set -euo pipefail
+          for target in $(cargo +nightly fuzz list); do
+            echo "::group::$target"
+            cargo +nightly fuzz run "$target" -- -max_total_time=60 -rss_limit_mb=4096
+            echo "::endgroup::"
+          done
+      - if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-crashes
+          path: fuzz/artifacts
+          if-no-files-found: ignore
 
   build:
     runs-on: macos-26-intel

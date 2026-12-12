@@ -1,3 +1,4 @@
+// Modified in the Hajarat/rift fork, December 2026: reasons on its allow attributes, for the lint gates.
 //! A small, synchronous Rust client for Rift's Mach IPC API.
 //!
 //! The client talks to the same bootstrap service as `rift-cli` and includes

@@ -1,3 +1,4 @@
+// Modified in the Hajarat/rift fork, December 2026: reasons on its allow attributes, for the lint gates.
 // many ideas for how this works were taken from https://github.com/xiamaz/YabaiIndicator
 use std::borrow::Cow;
 use std::cell::RefCell;
@@ -1130,7 +1131,10 @@ impl MenuActionHandler {
         }
     }
 
-    #[allow(deprecated, reason = "uses a deprecated AppKit call with no drop-in replacement")]
+    #[allow(
+        deprecated,
+        reason = "uses a deprecated AppKit call with no drop-in replacement"
+    )]
     fn restrict_to_layout_files(panel: &NSSavePanel) {
         let extension = NSString::from_str("ron");
         let extensions = NSArray::from_slice(&[&*extension]);
@@ -1819,7 +1823,10 @@ impl MenuBarPreview {
     }
 
     /// Render one example with the same drawing path as the menu bar indicator.
-    #[allow(deprecated, reason = "uses a deprecated AppKit call with no drop-in replacement")]
+    #[allow(
+        deprecated,
+        reason = "uses a deprecated AppKit call with no drop-in replacement"
+    )]
     pub fn choice_image(
         &self,
         style: WorkspaceDisplayStyle,

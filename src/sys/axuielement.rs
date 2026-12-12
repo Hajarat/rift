@@ -1,3 +1,4 @@
+// Modified in the Hajarat/rift fork, December 2026: reasons on its allow attributes, for the lint gates.
 use std::error::Error as StdError;
 use std::ffi::c_void;
 use std::fmt;

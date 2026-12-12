@@ -1,3 +1,4 @@
+// Modified in the Hajarat/rift fork, December 2026: reasons on its allow attributes, for the lint gates.
 use std::collections::HashMap as StdHashMap;
 use std::ffi::c_void;
 use std::fmt;
@@ -1253,7 +1254,10 @@ fn generate_virtual_keymap(_mtm: MainThreadMarker) -> StdHashMap<String, KeyCode
     const K_UC_NO_DEAD_KEYS: u32 = 1;
 
     let kbd_type: u32 = unsafe { LMGetKbdType() }.into();
-    #[allow(unused_assignments, reason = "the assignment documents the state reset")]
+    #[allow(
+        unused_assignments,
+        reason = "the assignment documents the state reset"
+    )]
     let mut dead_key_state: u32 = 0;
     let mut chars = [0u16; 4];
     let mut actual_len: isize = 0;

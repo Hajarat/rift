@@ -1,3 +1,4 @@
+// Modified in the Hajarat/rift fork, December 2026: decode_request, shared by the IPC server and its fuzz target.
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -29,6 +30,32 @@ impl std::ops::BitOr for WindowClaimFlags {
     type Output = Self;
 
     fn bitor(self, rhs: Self) -> Self { Self(self.0 | rhs.0) }
+}
+
+/// Why an IPC request payload could not be decoded.
+#[derive(Debug)]
+pub enum RequestDecodeError {
+    /// The payload is not UTF-8.
+    Utf8(std::str::Utf8Error),
+    /// The payload is not a JSON request this server knows.
+    Json(serde_json::Error),
+}
+
+impl std::fmt::Display for RequestDecodeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Utf8(_) => f.write_str("IPC request is not valid UTF-8"),
+            Self::Json(error) => write!(f, "Invalid request format: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for RequestDecodeError {}
+
+/// Decodes one IPC request payload as the server receives it: UTF-8 JSON.
+pub fn decode_request(payload: &[u8]) -> Result<RiftRequest, RequestDecodeError> {
+    let message = std::str::from_utf8(payload).map_err(RequestDecodeError::Utf8)?;
+    serde_json::from_str(message).map_err(RequestDecodeError::Json)
 }
 
 /// A request accepted by Rift's Mach IPC server.

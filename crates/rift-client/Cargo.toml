@@ -1,3 +1,4 @@
+# Modified in the Hajarat/rift fork, December 2026: licence fields and the workspace lints.
 [package]
 name = "rift-client"
 version = "0.1.0"

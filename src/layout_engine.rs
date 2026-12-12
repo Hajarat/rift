@@ -1,6 +1,9 @@
+// Modified in the Hajarat/rift fork, December 2026: the layout property harness module.
 pub mod engine;
 mod floating;
 pub(crate) mod graph;
+#[doc(hidden)]
+pub mod property;
 pub mod systems;
 pub mod utils;
 pub(crate) mod workspaces;

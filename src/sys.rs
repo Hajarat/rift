@@ -1,3 +1,4 @@
+// Modified in the Hajarat/rift fork, December 2026: the private API table and the termination handler; unsafe code is allowed here.
 //! Utilities for interfacing with OS-specific APIs.
 #![allow(unsafe_code, reason = "FFI lives here and nowhere else in the crate")]
 
@@ -24,12 +25,14 @@ pub mod installed_apps;
 pub mod mach;
 pub mod observer;
 pub mod power;
+pub mod private_api;
 pub mod process;
 pub mod run_loop;
 pub mod screen;
 pub mod service;
 pub mod skylight;
 pub mod space_switch;
+pub mod termination;
 pub mod timer;
 pub mod window_notify;
 pub mod window_recovery;

@@ -1,3 +1,4 @@
+// Modified in the Hajarat/rift fork, December 2026: ThrottleInterval, logs in ~/Library/Logs, and the crash guard marker on stop.
 // ported from https://github.com/koekeishiya/yabai/blob/master/src/misc/service.h
 
 use std::os::unix::process::ExitStatusExt;
@@ -9,8 +10,11 @@ use std::{env, fs, io};
 use clap::Subcommand;
 use nix::unistd::getuid;
 
+use crate::common::BUNDLE_ID;
+use crate::common::crash_guard::{self, CrashGuard};
+
 const LAUNCHCTL_PATH: &str = "/bin/launchctl";
-const RIFT_PLIST: &str = "git.acsandmann.rift";
+const RIFT_PLIST: &str = BUNDLE_ID;
 
 #[derive(Subcommand)]
 pub enum ServiceCommands {
@@ -151,10 +155,18 @@ fn escape_plist_string(value: &str) -> io::Result<String> {
 }
 
 fn plist_contents() -> io::Result<String> {
-    let user =
-        env::var("USER").map_err(|_| io::Error::new(io::ErrorKind::Other, "env USER not set"))?;
     let path_env =
         env::var("PATH").map_err(|_| io::Error::new(io::ErrorKind::Other, "env PATH not set"))?;
+
+    let logs = crash_guard::log_dir()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::Other, "no home directory"))?;
+    let out_log = crash_guard::output_log(&logs);
+    let err_log = crash_guard::error_log(&logs);
+    let log_str = |path: &Path| {
+        path.to_str()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::Other, "non-UTF8 log path"))
+            .and_then(escape_plist_string)
+    };
 
     let agent_exe = find_rift_executable()?;
     let exe_str = agent_exe
@@ -188,10 +200,12 @@ fn plist_contents() -> io::Result<String> {
         <key>Crashed</key>
         <true/>
     </dict>
+    <key>ThrottleInterval</key>
+    <integer>10</integer>
     <key>StandardOutPath</key>
-    <string>/tmp/rift_{user}.out.log</string>
+    <string>{out_log}</string>
     <key>StandardErrorPath</key>
-    <string>/tmp/rift_{user}.err.log</string>
+    <string>{err_log}</string>
     <key>ProcessType</key>
     <string>Interactive</string>
     <key>LimitLoadToSessionType</key>
@@ -204,13 +218,26 @@ fn plist_contents() -> io::Result<String> {
         name = RIFT_PLIST,
         exe = escape_plist_string(exe_str)?,
         path_env = escape_plist_string(&path_env)?,
-        user = escape_plist_string(&user)?
+        out_log = log_str(&out_log)?,
+        err_log = log_str(&err_log)?,
     ))
+}
+
+/// A stop or restart asked for here is not a crash: the crash guard's running
+/// marker goes before launchd ends the agent.
+fn forget_running_marker() {
+    if let Some(dir) = CrashGuard::default_dir() {
+        CrashGuard::new(dir).forget_marker();
+    }
 }
 
 fn write_plist(path: &Path, contents: &str) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
+    }
+    // launchd opens the log files but does not create their directory.
+    if let Some(logs) = crash_guard::log_dir() {
+        fs::create_dir_all(logs)?;
     }
     fs::write(path, contents)
 }
@@ -348,6 +375,7 @@ fn start_or_restart(restart: bool) -> io::Result<()> {
         launchctl(&["bootstrap", &domain, path_str])?;
     }
     if restart && loaded {
+        forget_running_marker();
         launchctl(&["kickstart", "-k", &target])
     } else {
         launchctl(&["kickstart", &target])
@@ -364,6 +392,7 @@ pub fn service_stop() -> io::Result<()> {
     }
     let target = format!("gui/{}/{}", getuid(), RIFT_PLIST);
     if service_is_loaded(&target)? {
+        forget_running_marker();
         bootout(&target)?;
     }
     launchctl(&["disable", &target])

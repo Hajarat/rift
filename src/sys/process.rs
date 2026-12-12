@@ -1,3 +1,4 @@
+// Modified in the Hajarat/rift fork, December 2026: reasons on its allow attributes, for the lint gates.
 use objc2_core_graphics::CGError;
 
 use super::app::pid_t;

@@ -1,3 +1,4 @@
+// Modified in the Hajarat/rift fork, December 2026: a panic in place of todo!, which the lint gates deny.
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use tracing::debug;
 

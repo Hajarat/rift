@@ -1,4 +1,5 @@
-// Modified in the Hajarat/rift fork, December 2026: see reconcile_frame.
+// Modified in the Hajarat/rift fork, December 2026: see reconcile_frame; reasons on its
+// allow attributes, for the lint gates.
 //! The app actor manages messaging to an application using the system
 //! accessibility APIs.
 //!

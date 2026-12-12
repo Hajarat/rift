@@ -25,6 +25,17 @@ crate = "dispatchr"
 expression = "MIT OR Apache-2.0"
 license-files = []
 
+# Each exception names one crate whose licence is not on the list, decided by Hassan
+# on 2026-12-12. cgs (acsandmann's UI crate) is GPL-3.0: it must be replaced before
+# the first customer build. notify is CC0-1.0, a public-domain dedication.
+[[licenses.exceptions]]
+crate = "cgs"
+allow = ["GPL-3.0"]
+
+[[licenses.exceptions]]
+crate = "notify"
+allow = ["CC0-1.0"]
+
 [licenses.private]
 ignore = true
 
