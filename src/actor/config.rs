@@ -216,6 +216,9 @@ impl ConfigActor {
     fn reject_stale(&mut self, text: String) -> String {
         match ConfigDocument::load(&text) {
             Ok((document, config)) => {
+                for warning in crate::common::config::removed_layout_warnings(&text) {
+                    tracing::warn!("{}: {warning}", self.config_path.display());
+                }
                 self.document = document;
                 self.config = config;
                 self.disk = Some(text);

@@ -627,3 +627,150 @@ fn a_file_with_a_removed_layout_is_dropped_and_a_fresh_bsp_layout_starts() {
     assert_eq!(engine.workspaces[workspace].layout_mode, LayoutMode::Bsp);
     assert!(!engine.workspaces[workspace].floating);
 }
+
+// Restoring and describing a saved session, used to compare a file written before the layout
+// cut with what that version restored from it.
+
+/// The ten windows of the session: (pid, idx, title, bundle id). Titles and bundle ids name the
+/// removed layouts in every shape the removed-layout scanner looks for.
+const SESSION_WINDOWS: [(pid_t, u32, &str, &str); 10] = [
+    (7, 1, "traditional", "com.traditional.Stack"),
+    (7, 2, "Stack", "com.traditional.Stack"),
+    (7, 3, "Floating", "com.traditional.Stack"),
+    (
+        7,
+        4,
+        "layout_mode:stack layout_system:traditional( (kind:\"stack\", \\\" \\",
+        "com.traditional.Stack",
+    ),
+    (8, 5, "My Traditional Notes", "org.Floating.app"),
+    (8, 6, "Stack Overflow - layout_mode:floating", "org.Floating.app"),
+    (8, 7, "(kind:\"traditional\",tiles:())", "org.Floating.app"),
+    (9, 8, "floating", "stack"),
+    (9, 9, "stack", "stack"),
+    (9, 10, "layout_system:floating((x))", "stack"),
+];
+
+fn saved_window_state(pid: pid_t, idx: u32) -> WindowState {
+    let (_, _, title, bundle) =
+        SESSION_WINDOWS.into_iter().find(|w| (w.0, w.1) == (pid, idx)).unwrap();
+    let mut state = live_state(win(pid, idx));
+    state.info.title = title.to_string();
+    state.info.bundle_id = Some(bundle.to_string());
+    state
+}
+
+/// Start from `file` the way a launch does, let every saved window reappear, and describe what
+/// each workspace then holds: its layout mode, its windows in tree order, its drawn tree, and
+/// the frames the visible workspace is given.
+fn restore_and_describe(file: &str) -> String {
+    let settings = VirtualWorkspaceSettings::default();
+    let space = SpaceId::new(900);
+    let (mut engine, mut store) = boot(&settings, file);
+    resolve(&mut engine, &mut store, &[(space, "display")], &[(
+        "display",
+        &[space],
+    )]);
+    for (pid, idx, _, _) in SESSION_WINDOWS {
+        let window = win(pid, idx);
+        let state = saved_window_state(pid, idx);
+        let fingerprint = WindowFingerprint::of(window, &state);
+        store.insert_window(window, state);
+        assert!(
+            observe(&mut engine, &mut store, space, window, &fingerprint),
+            "saved window {window:?} was not matched"
+        );
+        let _ = engine.handle_event(&mut store, LayoutEvent::WindowAdded(space, window));
+    }
+    let mut out = String::new();
+    for (index, id) in engine.workspaces.workspace_ids(space).into_iter().enumerate() {
+        let entry = &engine.workspaces[id];
+        out += &format!("workspace {index} {:?} mode={}\n", entry.name, entry.layout_mode);
+        out += &format!("  tree {:?}\n", tree(&engine, id));
+        for layout in entry.layout_state.all_layouts() {
+            out += &format!(
+                "  drawn {}\n",
+                entry.layout_system.draw_tree(layout).trim().replace('\n', " | ")
+            );
+        }
+        let mut members = store.workspace_windows(id);
+        members.sort();
+        out += &format!("  members {members:?}\n");
+    }
+    for (pid, idx, _, _) in SESSION_WINDOWS {
+        let window = win(pid, idx);
+        if engine.is_window_floating(window) {
+            let workspace = store.workspace_for_window(window).unwrap();
+            out += &format!(
+                "floating {window:?} at {:?}\n",
+                engine.get_floating_position(workspace, window)
+            );
+        }
+    }
+    let screen = CGRect::new(CGPoint::ZERO, CGSize::new(1200.0, 800.0));
+    let mut frames =
+        engine.calculate_layout(space, screen, &Default::default(), Default::default());
+    frames.sort_by_key(|(window, _)| *window);
+    for (window, frame) in frames {
+        out += &format!("frame {window:?} {frame:?}\n");
+    }
+    out
+}
+
+/// The fixture is a layout file written by Rift before the layout cut: four workspaces using bsp,
+/// master_stack, scrolling and bsp, ten windows whose titles and bundle ids name the removed
+/// layouts, one of them floating. The `.expected` file is what that version restored from it.
+#[test]
+fn a_file_from_before_the_cut_restores_its_kept_layouts_unchanged() {
+    let file = include_str!("kept_layouts_session.ron");
+    let expected = include_str!("kept_layouts_session.expected");
+    for title in ["traditional", "Stack", "Floating", "layout_mode:stack"] {
+        assert!(file.contains(title), "the fixture holds a window titled {title}");
+    }
+    assert_eq!(
+        super::snapshot::removed_layout(file),
+        None,
+        "titles and bundle ids are not layouts"
+    );
+    LayoutEngine::deserialize_from_str(file).expect("a base file with kept layouts is not dropped");
+    assert_eq!(restore_and_describe(file), expected);
+}
+
+/// A floating workspace holds three windows; a save_layout file of that workspace, taken when it
+/// was tiled with two of them, is restored into it. The file turns the flag off, so the third
+/// window, which only floated because of the flag, tiles with the others, as it did when floating
+/// was a layout.
+#[test]
+fn restoring_a_tiled_file_into_a_floating_workspace_tiles_every_window() {
+    let settings = VirtualWorkspaceSettings::default();
+    let space = SpaceId::new(900);
+    let (w1, w2, w3) = (win(7, 1), win(7, 2), win(7, 3));
+    let tiled_file = session(&settings, &[(space, "x", &[w1, w2])]);
+    let (mut engine, mut store) = fresh(&settings, &[(space, "x")]);
+    let id = ws(&engine, space, 0);
+    for window in [w1, w2, w3] {
+        open(&mut engine, &mut store, id, window);
+    }
+    assert!(engine.set_workspace_floating(&store, id, true));
+    restore(
+        &mut engine,
+        &mut store,
+        &tiled_file,
+        RestoreScope::Workspace,
+        space,
+        RestoreSource::SavedActiveSpace,
+    )
+    .unwrap();
+    println!(
+        "branch: flag {}; floating {:?}; tree {:?}",
+        engine.workspaces[id].floating,
+        [w1, w2, w3].map(|window| engine.is_window_floating(window)),
+        tree(&engine, id)
+    );
+    assert!(!engine.workspaces[id].floating, "the file's workspace was tiled");
+    assert!(
+        !engine.is_window_floating(w3),
+        "the window that floated only because of the flag still floats"
+    );
+    assert_eq!(tree(&engine, id), [w1, w2, w3]);
+}

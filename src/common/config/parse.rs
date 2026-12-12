@@ -518,7 +518,8 @@ fn find_removed_layouts(text: &str) -> Vec<RemovedLayout> {
             path.push(key(hotkey));
             let mut steps = vec![(path, command)];
             while let Some((path, command)) = steps.pop() {
-                if command.is_array() {
+                // A sequence is an inline array or an array of tables (`[[keys."…"]]`).
+                if command.is_array() || command.is_array_of_tables() {
                     for index in 0.. {
                         let Some(step) = command.get(index) else { break };
                         let mut path = path.clone();
@@ -564,6 +565,7 @@ fn find_removed_layouts(text: &str) -> Vec<RemovedLayout> {
 /// workspaces start floating.
 fn migrate_removed_layouts(text: &str, document: &mut toml::Value) -> bool {
     let mut floating_default = false;
+    let mut floating_rule = false;
     for RemovedLayout { path, fix, .. } in find_removed_layouts(text) {
         let Some((last, parent)) = path.split_last() else {
             continue;
@@ -594,6 +596,7 @@ fn migrate_removed_layouts(text: &str, document: &mut toml::Value) -> bool {
                 if let Some(rule) = target.and_then(toml::Value::as_table_mut) {
                     rule.remove("layout");
                     rule.insert("floating".into(), toml::Value::Boolean(true));
+                    floating_rule = true;
                 }
             }
             LayoutFix::FloatingCommand => {
@@ -615,6 +618,20 @@ fn migrate_removed_layouts(text: &str, document: &mut toml::Value) -> bool {
                 if let (Segment::Key(key), Some(table)) = (last, parent.as_table_mut()) {
                     table.remove(key);
                 }
+            }
+        }
+    }
+    // A tiled layout used to replace "floating" for its workspace, as the default or an earlier
+    // rule did; it now has to say so, since the flag and the layout are separate.
+    if (floating_default || floating_rule)
+        && let Some(rules) = document
+            .get_mut("virtual_workspaces")
+            .and_then(|workspaces| workspaces.get_mut("workspace_rules"))
+            .and_then(toml::Value::as_array_mut)
+    {
+        for rule in rules.iter_mut().filter_map(toml::Value::as_table_mut) {
+            if rule.contains_key("layout") && !rule.contains_key("floating") {
+                rule.insert("floating".into(), toml::Value::Boolean(false));
             }
         }
     }

@@ -1,0 +1,20 @@
+workspace 0 "Main" mode=bsp
+  tree [WindowId { pid: 7, idx: 1 }, WindowId { pid: 7, idx: 2 }, WindowId { pid: 7, idx: 3 }]
+  drawn Split Horizontal 0.50 |   Leaf Some(WindowId { pid: 7, idx: 1 }) |   Split Vertical 0.50 |     Leaf Some(WindowId { pid: 7, idx: 2 }) |     Leaf Some(WindowId { pid: 7, idx: 3 })
+  members [WindowId { pid: 7, idx: 1 }, WindowId { pid: 7, idx: 2 }, WindowId { pid: 7, idx: 3 }, WindowId { pid: 7, idx: 4 }]
+workspace 1 "Development" mode=master_stack
+  tree [WindowId { pid: 8, idx: 7 }, WindowId { pid: 8, idx: 6 }, WindowId { pid: 8, idx: 5 }]
+  drawn NodeId(1v1) Horizontal [size 0 total=2] |  ├─ ☒ NodeId(2v1) Vertical [size 1.2 total=1] [master] |  │  └─ ☒ NodeId(6v1) WindowId { pid: 8, idx: 7 } [size 1] |  └─ ☐ NodeId(3v1) Vertical [size 0.79999995 total=2] [stack] |     ├─ ☐ NodeId(5v1) WindowId { pid: 8, idx: 6 } [size 1] |     └─ ☐ NodeId(4v1) WindowId { pid: 8, idx: 5 } [size 1]
+  members [WindowId { pid: 8, idx: 5 }, WindowId { pid: 8, idx: 6 }, WindowId { pid: 8, idx: 7 }]
+workspace 2 "Communication" mode=scrolling
+  tree [WindowId { pid: 9, idx: 8 }, WindowId { pid: 9, idx: 9 }, WindowId { pid: 9, idx: 10 }]
+  drawn Column 0: [Row { window: WindowId { pid: 9, idx: 8 }, height: 1.0 }] active=0 | Column 1: [Row { window: WindowId { pid: 9, idx: 9 }, height: 1.0 }] active=0 | Column 2: [Row { window: WindowId { pid: 9, idx: 10 }, height: 1.0 }] active=0
+  members [WindowId { pid: 9, idx: 8 }, WindowId { pid: 9, idx: 9 }, WindowId { pid: 9, idx: 10 }]
+workspace 3 "Utilities" mode=bsp
+  tree []
+  drawn Leaf None
+  members []
+floating WindowId { pid: 7, idx: 4 } at Some(CGRect { origin: CGPoint { x: 0.0, y: 0.0 }, size: CGSize { width: 800.0, height: 600.0 } })
+frame WindowId { pid: 7, idx: 1 } CGRect { origin: CGPoint { x: 0.0, y: 0.0 }, size: CGSize { width: 600.0, height: 800.0 } }
+frame WindowId { pid: 7, idx: 2 } CGRect { origin: CGPoint { x: 600.0, y: 0.0 }, size: CGSize { width: 600.0, height: 400.0 } }
+frame WindowId { pid: 7, idx: 3 } CGRect { origin: CGPoint { x: 600.0, y: 400.0 }, size: CGSize { width: 600.0, height: 400.0 } }

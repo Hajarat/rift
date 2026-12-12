@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use crate::actor::app::{WindowId, pid_t};
 use crate::common::collections::{BTreeExt, BTreeSet, HashMap, HashSet};
 use crate::layout_engine::Direction;
+use crate::layout_engine::systems::WindowLayoutConstraints;
 use crate::sys::screen::SpaceId;
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
@@ -270,31 +271,94 @@ pub(crate) fn directional_window(
     best.map(|(window, _, _)| window)
 }
 
-/// Where a floating window with no remembered frame first appears: centred on `screen` at its
-/// own size, at most 70% of the screen, stepped down and right past floating windows that
-/// already sit at that spot.
-pub(crate) fn cascade_frame(screen: CGRect, size: CGSize, taken: &[CGPoint]) -> CGRect {
-    let size = CGSize::new(
-        size.width.min(screen.size.width * NEW_WINDOW_SCREEN_SHARE),
-        size.height.min(screen.size.height * NEW_WINDOW_SCREEN_SHARE),
-    );
-    let mut origin = CGPoint::new(
-        screen.mid().x - size.width / 2.0,
-        screen.mid().y - size.height / 2.0,
-    );
-    let occupied = |point: CGPoint| {
-        taken
-            .iter()
-            .any(|other| (other.x - point.x).abs() < 1.0 && (other.y - point.y).abs() < 1.0)
+/// The frame a floating window first takes: `preferred` (where its app put it), or else centred
+/// at its own `size`. It is at most 70% of the screen, within the window's own size limits, and
+/// re-centred when that changes its size.
+pub(crate) fn initial_frame(
+    screen: CGRect,
+    limits: WindowLayoutConstraints,
+    preferred: Option<CGRect>,
+    size: CGSize,
+) -> CGRect {
+    let limits = limits.normalized();
+    let fit = |value: f64, share: f64, horizontal| {
+        if let Some(fixed) = limits.fixed_for_axis(horizontal) {
+            return fixed;
+        }
+        let max = limits.max_for_axis(horizontal);
+        let value = value.min(share);
+        let value = if max > 0.0 { value.min(max) } else { value };
+        value.max(limits.min_for_axis(horizontal))
     };
-    while occupied(origin) {
-        let next = CGPoint::new(origin.x + CASCADE_STEP, origin.y + CASCADE_STEP);
-        if next.x + size.width > screen.max().x || next.y + size.height > screen.max().y {
+    let centred = |size: CGSize| {
+        CGRect::new(
+            CGPoint::new(
+                screen.mid().x - size.width / 2.0,
+                screen.mid().y - size.height / 2.0,
+            ),
+            size,
+        )
+    };
+    let frame = preferred.unwrap_or_else(|| centred(size));
+    let fitted = CGSize::new(
+        fit(
+            frame.size.width,
+            screen.size.width * NEW_WINDOW_SCREEN_SHARE,
+            true,
+        ),
+        fit(
+            frame.size.height,
+            screen.size.height * NEW_WINDOW_SCREEN_SHARE,
+            false,
+        ),
+    );
+    if fitted == frame.size {
+        frame
+    } else {
+        centred(fitted)
+    }
+}
+
+/// Steps `frame` down and right past floating windows already at its spot, sharing its origin
+/// or its centre, while it stays on the screen.
+pub(crate) fn step_past(frame: CGRect, screen: CGRect, taken: &[CGRect]) -> CGRect {
+    let near = |a: CGPoint, b: CGPoint| (a.x - b.x).abs() < 1.0 && (a.y - b.y).abs() < 1.0;
+    let mut frame = frame;
+    while taken
+        .iter()
+        .any(|other| near(other.origin, frame.origin) || near(other.mid(), frame.mid()))
+    {
+        let next = CGRect::new(
+            CGPoint::new(frame.origin.x + CASCADE_STEP, frame.origin.y + CASCADE_STEP),
+            frame.size,
+        );
+        if next.max().x > screen.max().x || next.max().y > screen.max().y {
             break;
         }
-        origin = next;
+        frame = next;
     }
-    CGRect::new(origin, size)
+    frame
+}
+
+/// Where window `index` of `count` that turn floating together goes: the windows step down and
+/// right along a diagonal centred on the screen, so none hides another.
+pub(crate) fn spread_frame(frame: CGRect, screen: CGRect, index: usize, count: usize) -> CGRect {
+    if count <= 1 {
+        return frame;
+    }
+    let slots = (count - 1) as f64;
+    let available_x = (screen.size.width - frame.size.width).max(0.0);
+    let available_y = (screen.size.height - frame.size.height).max(0.0);
+    let span_x = (slots * CASCADE_STEP).min(available_x);
+    let span_y = (slots * CASCADE_STEP).min(available_y);
+    let fraction = index as f64 / slots;
+    CGRect::new(
+        CGPoint::new(
+            screen.origin.x + available_x / 2.0 - span_x / 2.0 + span_x * fraction,
+            screen.origin.y + available_y / 2.0 - span_y / 2.0 + span_y * fraction,
+        ),
+        frame.size,
+    )
 }
 
 #[cfg(test)]
@@ -346,24 +410,44 @@ mod tests {
     }
 
     #[test]
-    fn new_floating_windows_centre_then_cascade_within_the_screen() {
+    fn new_floating_windows_fit_the_screen_and_step_past_each_other() {
         let screen = rect(0., 0., 1000., 800.);
-        let first = cascade_frame(screen, CGSize::new(2000., 400.), &[]);
+        let none = WindowLayoutConstraints::default();
+        // Where the app put it, when that fits.
+        let placed = rect(10., 20., 300., 200.);
+        assert_eq!(initial_frame(screen, none, Some(placed), placed.size), placed);
+        // Too big: 70% of the screen, centred.
+        let first = initial_frame(screen, none, None, CGSize::new(2000., 400.));
+        assert_eq!(first, rect(150., 200., 700., 400.));
+        // A window's minimum size wins over the 70% share.
+        let wide = WindowLayoutConstraints {
+            min_width: 900.0,
+            ..WindowLayoutConstraints::default()
+        };
         assert_eq!(
-            first,
-            rect(150., 200., 700., 400.),
-            "clamped to 70% of the screen"
+            initial_frame(screen, wide, None, CGSize::new(2000., 400.)).size.width,
+            900.
         );
-        let second = cascade_frame(screen, CGSize::new(700., 400.), &[first.origin]);
-        assert_eq!(second.origin, CGPoint::new(186., 236.));
-        let third = cascade_frame(screen, CGSize::new(700., 400.), &[first.origin, second.origin]);
+        // A window of another size centred on the same spot steps away too.
+        let concentric = initial_frame(screen, none, None, CGSize::new(500., 300.));
+        let second = step_past(concentric, screen, &[first]);
+        assert_eq!(second.origin, CGPoint::new(286., 286.));
+        // The first step lands on the second window's centre, so it steps once more.
+        let third = step_past(first, screen, &[first, second]);
         assert_eq!(third.origin, CGPoint::new(222., 272.));
         // A step that would leave the screen stays at the last spot inside it.
         let crowded: Vec<_> = (0..20)
-            .map(|i| CGPoint::new(150. + 36. * i as f64, 200. + 36. * i as f64))
+            .map(|i| rect(150. + 36. * i as f64, 200. + 36. * i as f64, 700., 400.))
             .collect();
-        let last = cascade_frame(screen, CGSize::new(700., 400.), &crowded);
+        let last = step_past(first, screen, &crowded);
         assert!(last.max().x <= screen.max().x && last.max().y <= screen.max().y);
+        // Windows turning floating together spread along a diagonal.
+        let spread: Vec<_> = (0..3).map(|i| spread_frame(first, screen, i, 3).origin).collect();
+        assert_eq!(spread, vec![
+            CGPoint::new(114., 164.),
+            CGPoint::new(150., 200.),
+            CGPoint::new(186., 236.)
+        ]);
     }
 
     #[test]

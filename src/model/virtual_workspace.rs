@@ -2979,4 +2979,61 @@ mod tests {
         assert_eq!(hidden.origin.y, primary.max().y - 1.0);
         assert_eq!(hidden.origin.x, primary.origin.x - frame.size.width + 1.0);
     }
+
+    #[test]
+    fn migrated_floating_yields_to_tiled_rules_as_before() {
+        // Case A: old config had default mode = "floating" and an explicit tiled rule for workspace 0.
+        // In 88e151b, workspace 0 was tiled (bsp) and workspace 1 was floating.
+        let config_a = crate::common::config::Config::parse(
+            r#"[settings.layout]
+mode = "floating"
+
+[virtual_workspaces]
+default_workspace_count = 2
+workspace_rules = [
+    { workspace = 0, layout = "bsp" },
+]
+[keys]
+"#,
+        )
+        .unwrap();
+        let mut store_a = WorkspaceStore::new_with_config(
+            &config_a.virtual_workspaces,
+            &config_a.settings.layout,
+        );
+        let space = SpaceId::new(1);
+        let ws_a = store_a.list_workspaces(space);
+        assert!(
+            !store_a[ws_a[0].0].floating,
+            "workspace 0 had an explicit layout = \"bsp\" rule and must stay tiled"
+        );
+        assert!(
+            store_a[ws_a[1].0].floating,
+            "workspace 1 had no rule and must inherit floating default"
+        );
+
+        // Case B: old config had two rules for workspace "three", last rule wins -> tiled bsp.
+        let config_b = crate::common::config::Config::parse(
+            r#"[settings]
+[virtual_workspaces]
+default_workspace_count = 3
+workspace_names = ["one", "two", "three"]
+workspace_rules = [
+    { workspace = "three", layout = "floating" },
+    { workspace = "three", layout = "bsp" },
+]
+[keys]
+"#,
+        )
+        .unwrap();
+        let mut store_b = WorkspaceStore::new_with_config(
+            &config_b.virtual_workspaces,
+            &config_b.settings.layout,
+        );
+        let ws_b = store_b.list_workspaces(space);
+        assert!(
+            !store_b[ws_b[2].0].floating,
+            "later layout = \"bsp\" rule overrode earlier layout = \"floating\" in 88e151b"
+        );
+    }
 }

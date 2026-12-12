@@ -1,3 +1,4 @@
+// Modified in the Hajarat/rift fork, December 2026: three layouts (bsp, master_stack, scrolling) and a workspace floating flag.
 use std::io::Write;
 use std::path::Path;
 
@@ -235,7 +236,7 @@ fn patch(
                                 old.get("workspace") == selector
                             } else {
                                 old == new
-                                    || ["layout", "display"].iter().any(|property| {
+                                    || ["layout", "floating", "display"].iter().any(|property| {
                                         new.get(property).is_none()
                                             && old.get(property).is_some()
                                             && old
@@ -283,9 +284,19 @@ fn patch(
                     // Edit the same rule in place: retain its indentation, comments,
                     // selector spelling and field order instead of reserializing it.
                     let mut updated = old_table.clone();
+                    // Diff against the rule as written: a removed layout it names was migrated,
+                    // so the migrated values can differ from its text.
+                    let mut bare = old_table.clone();
+                    bare.decor_mut().clear();
+                    let written = toml::from_str::<toml::Table>(&format!("rule = {bare}"))
+                        .ok()
+                        .and_then(|mut table| table.remove("rule"))
+                        .and_then(|rule| rule.as_table().cloned());
                     patch(
                         &mut updated,
-                        old_values.unwrap()[old_index].as_table().unwrap(),
+                        written
+                            .as_ref()
+                            .unwrap_or_else(|| old_values.unwrap()[old_index].as_table().unwrap()),
                         new_values[index].as_table().unwrap(),
                         "workspace_rules",
                         None,

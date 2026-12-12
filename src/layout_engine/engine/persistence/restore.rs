@@ -1,3 +1,4 @@
+// Modified in the Hajarat/rift fork, December 2026: three layouts (bsp, master_stack, scrolling) and a workspace floating flag.
 use super::matcher::MatchScope;
 use super::snapshot::PersistedLayout;
 use super::*;
@@ -149,8 +150,9 @@ impl PersistedLayout {
 
 impl LayoutEngine {
     /// Everything fallible happens before the first mutation. After that, a window absent from the
-    /// file keeps its assignment and floating state, a saved window with no live match leaves no
-    /// trace, and anything outside the mapped workspaces is not touched.
+    /// file keeps its assignment and floating state (unless only its workspace's flag, which the
+    /// file replaces, floated it), a saved window with no live match leaves no trace, and anything
+    /// outside the mapped workspaces is not touched.
     pub fn restore_layout(
         &mut self,
         path: PathBuf,
@@ -181,6 +183,11 @@ impl LayoutEngine {
             })
             .collect();
         let targets: Vec<_> = mappings.iter().map(|(_, target)| *target).collect();
+        let flagged: Vec<_> = targets
+            .iter()
+            .copied()
+            .filter(|&target| self.workspaces[target].floating)
+            .collect();
         // Candidates still waiting in a replaced workspace lose their slots with its tree.
         self.persistence.pending.retain(|_, saved| !targets.contains(&saved.workspace));
         for &(source, target) in &mappings {
@@ -238,6 +245,15 @@ impl LayoutEngine {
             let evidence = WindowFingerprint::of(live, window);
             let matched = self.reconcile_saved_window(window_store, live, &evidence, scope);
             report.matched += usize::from(matched);
+            if !matched
+                && flagged.contains(&target)
+                && !self.workspaces[target].floating
+                && self.floating.is_floating(live)
+            {
+                // It floated for the flag the file turned off, so it tiles with the rest.
+                self.floating.remove_active_for_window(live);
+                self.floating.remove_floating(live);
+            }
             if !matched && self.floating.is_floating(live) {
                 self.floating_positions.store_if_absent(target, live, frame);
             }

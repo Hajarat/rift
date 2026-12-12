@@ -262,6 +262,7 @@ impl PersistedLayout {
             native_reconcile_batch: None,
             retile_workspaces: Default::default(),
             evicted: HashMap::default(),
+            spread_floating: Default::default(),
             floating: self.floating,
             floating_positions: FloatingPositionStore::default(),
             app_rules: AppRuleEngine::default(),

@@ -708,7 +708,12 @@ fn edit_workspace_rule<T>(
         for rule in rules.iter_mut().filter(|r| matches(r)) {
             *property(rule) = None;
         }
-        rules.retain(|rule| !matches(rule) || rule.layout.is_some() || rule.display.is_some());
+        rules.retain(|rule| {
+            !matches(rule)
+                || rule.layout.is_some()
+                || rule.floating.is_some()
+                || rule.display.is_some()
+        });
     }
 }
 
@@ -2406,5 +2411,51 @@ workspace_rules = [
         assert_eq!(workspace_layout(&document.source().unwrap(), 3), None);
         document.update(|s| set_workspace_display(s, 3, vec![])).unwrap();
         assert!(document.source().unwrap().virtual_workspaces.workspace_rules.is_empty());
+    }
+
+    #[test]
+    fn clearing_layout_or_display_keeps_the_floating_workspace_rule() {
+        let mut document = ConfigDocument::parse(
+            r#"[settings]
+[keys]
+[virtual_workspaces]
+workspace_names = ["one", "two", "three"]
+workspace_rules = [
+    { floating = true, workspace = "three" },
+]
+"#,
+        )
+        .unwrap();
+
+        document.update(|s| set_workspace_layout(s, 2, None)).unwrap();
+        let rules = document.source().unwrap().virtual_workspaces.workspace_rules;
+        assert_eq!(
+            rules.len(),
+            1,
+            "clearing layout to Default deleted the floating = true rule: {document}"
+        );
+        assert_eq!(rules[0].floating, Some(true));
+
+        let mut with_display = ConfigDocument::parse(
+            r#"[settings]
+[keys]
+[virtual_workspaces]
+workspace_names = ["one", "two", "three"]
+workspace_rules = [
+    { floating = true, display = "builtin", workspace = "three" },
+]
+"#,
+        )
+        .unwrap();
+
+        with_display.update(|s| set_workspace_display(s, 2, vec![])).unwrap();
+        let rules = with_display.source().unwrap().virtual_workspaces.workspace_rules;
+        assert_eq!(
+            rules.len(),
+            1,
+            "clearing display deleted the floating = true rule: {with_display}"
+        );
+        assert_eq!(rules[0].floating, Some(true));
+        assert_eq!(rules[0].display, None);
     }
 }

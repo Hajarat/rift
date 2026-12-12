@@ -1390,3 +1390,55 @@ fn hassans_setup_config_loads_unchanged() {
     );
     assert_eq!(old.settings.layout, config.settings.layout);
 }
+
+#[test]
+fn array_of_tables_key_bindings_with_removed_layouts_migrate() {
+    // Control: TOML [[keys."..."]] array-of-tables syntax is valid for WmCommand::Sequence.
+    let control = "[settings]\n[[keys.\"Alt + 1\"]]\nset_workspace_layout = { mode = \"bsp\" }\n";
+    assert!(Config::parse(control).is_ok());
+
+    for removed in ["traditional", "stack", "floating"] {
+        let keys_toml = format!(
+            "[settings]\n[[keys.\"Alt + 1\"]]\nset_workspace_layout = {{ mode = \"{removed}\" }}\n"
+        );
+        Config::parse(&keys_toml).unwrap_or_else(|e| {
+            panic!("[[keys.\"Alt + 1\"]] with mode = {removed} must fall back, not fail: {e}")
+        });
+        let warnings = removed_layout_warnings(&keys_toml);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].starts_with("line 3: "), "{}", warnings[0]);
+
+        let mode_toml = format!(
+            "[settings]\n[keys]\n[[binding_modes.resize.\"Alt + 1\"]]\nset_workspace_layout = {{ mode = \"{removed}\" }}\n"
+        );
+        Config::parse(&mode_toml).unwrap_or_else(|e| {
+            panic!(
+                "[[binding_modes.resize.\"Alt + 1\"]] with mode = {removed} must fall back, not fail: {e}"
+            )
+        });
+        let mode_warnings = removed_layout_warnings(&mode_toml);
+        assert_eq!(mode_warnings.len(), 1, "{mode_warnings:?}");
+    }
+}
+
+#[test]
+fn editing_a_migrated_floating_rule_keeps_it_floating() {
+    let old_toml = "[settings]\n[keys]\n[virtual_workspaces]\nworkspace_rules = [\n  { workspace = \"three\", layout = \"floating\" },\n]\n";
+    let (mut doc, initial) = ConfigDocument::load(old_toml).unwrap();
+    assert_eq!(
+        initial.virtual_workspaces.workspace_rules[0].floating,
+        Some(true)
+    );
+
+    let updated = doc
+        .update(|source| {
+            source.virtual_workspaces.workspace_rules[0].layout = Some(LayoutMode::Scrolling);
+        })
+        .unwrap();
+
+    assert_eq!(
+        updated.virtual_workspaces.workspace_rules[0].floating,
+        Some(true),
+        "floating = true was silently dropped; saved TOML:\n{doc}"
+    );
+}

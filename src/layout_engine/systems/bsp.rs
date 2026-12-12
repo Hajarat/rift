@@ -1,3 +1,4 @@
+// Modified in the Hajarat/rift fork, December 2026: three layouts (bsp, master_stack, scrolling) and a workspace floating flag.
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use serde::{Deserialize, Serialize};
 use slotmap::{Key, KeyData, SlotMap};
@@ -663,6 +664,36 @@ impl BspLayoutSystem {
             window_insertion_point,
             ..Self::default()
         }
+    }
+
+    /// A window moved here from the display that lies against `direction` enters at the near
+    /// edge: moving right it lands along the left edge, beside the whole tree.
+    fn insert_at_entry_edge(&mut self, layout: LayoutId, wid: WindowId, direction: Direction) {
+        let Some(root) = self.layouts.get(layout).map(|state| state.root) else {
+            return;
+        };
+        if self.contains_window(layout, wid)
+            || matches!(self.kind(root), NodeKind::Leaf {
+                members: LeafMembers::Empty,
+                ..
+            })
+        {
+            self.add_window_after_selection(layout, wid);
+            return;
+        }
+        // The layout keeps its root id, so the current tree moves into a new node below it.
+        let moved = self.make_node(self.nodes[root].kind.clone());
+        for child in self.child_iter(moved).collect::<Vec<_>>() {
+            self.nodes[child].parent = Some(moved);
+        }
+        let entered = self.make_leaf(Some(wid));
+        let children = if matches!(direction, Direction::Right | Direction::Down) {
+            [entered, moved]
+        } else {
+            [moved, entered]
+        };
+        self.set_split(root, direction.orientation(), children);
+        self.select(entered);
     }
 
     pub fn set_window_insertion_point(&mut self, value: WindowInsertionPoint) {
@@ -1562,7 +1593,12 @@ impl LayoutSystem for BspLayoutSystem {
 
     fn update(&mut self, change: WindowChange<'_>) {
         match change {
-            WindowChange::Add(layout, window, _) => self.add_window_after_selection(layout, window),
+            WindowChange::Add(layout, window, None) => {
+                self.add_window_after_selection(layout, window)
+            }
+            WindowChange::Add(layout, window, Some(direction)) => {
+                self.insert_at_entry_edge(layout, window, direction)
+            }
             WindowChange::Remove(window) | WindowChange::RemoveAndRebalance(window) => {
                 self.remove_window(window)
             }

@@ -406,7 +406,18 @@ mod tests {
     fn w(idx: u32) -> WindowId { WindowId::new(1, idx) }
 
     #[test]
-    fn common_insertion_point_controls_linear_layouts() {
+    fn common_insertion_point_controls_tree_and_linear_layouts() {
+        let mut bsp = BspLayoutSystem::new(WindowInsertionPoint::EndOfTree);
+        let bsp_layout = bsp.create_layout();
+        bsp.update(WindowChange::Add(bsp_layout, w(1), None));
+        bsp.update(WindowChange::Add(bsp_layout, w(2), None));
+        bsp.focus(bsp_layout, Focus::Select(w(1))).handled;
+        bsp.update(WindowChange::Add(bsp_layout, w(3), None));
+        // The end of the tree, not the selection, takes the new window.
+        assert_eq!(bsp.windows(bsp_layout, WindowQuery::All), vec![w(1), w(2), w(3)]);
+        let tree = bsp.container_tree(bsp_layout);
+        assert_eq!(tree.children[0].window_id.map(|window| window.idx), Some(1));
+
         let mut scrolling_settings = ScrollingLayoutSettings::default();
         scrolling_settings.base.window_insertion_point = Some(WindowInsertionPoint::EndOfTree);
         let mut scrolling = ScrollingLayoutSystem::new(&scrolling_settings);
