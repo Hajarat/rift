@@ -10949,7 +10949,13 @@ fn stack_tabs_follow_focus_without_arranging_windows() {
     reactor.handle_event(space_state_event(vec![screen], vec![Some(space)]));
     reactor.handle_events(apps.make_app(1, make_windows(2)));
     apps.simulate_until_quiet(&mut reactor);
-    reactor.handle_test_layout_command(LayoutCommand::ToggleStack);
+    // Master stack publishes stack tabs; both windows share its master area.
+    reactor.handle_test_layout_command(LayoutCommand::SetWorkspaceLayout {
+        workspace: None,
+        mode: LayoutMode::MasterStack,
+    });
+    reactor.handle_test_layout_command(LayoutCommand::AdjustMasterCount { delta: 1 });
+    stack_windows(&mut reactor, space, &[WindowId::new(1, 1), WindowId::new(1, 2)]);
     apps.simulate_until_quiet(&mut reactor);
     let (tx, mut rx) = actor::channel();
     reactor.channels.stack_line_tx = Some(tx);
@@ -11005,12 +11011,19 @@ fn stacked_reactor(
         mode: LayoutMode::MasterStack,
     });
     reactor.handle_test_layout_command(LayoutCommand::AdjustMasterCount { delta: 2 });
+    stack_windows(&mut reactor, space, &[1, 2, 3].map(|idx| WindowId::new(1, idx)));
+    apps.simulate_until_quiet(&mut reactor);
+    (apps, reactor, tabs, events)
+}
+
+/// Stacks the other windows onto the first one, as dropping each onto it does.
+fn stack_windows(reactor: &mut Reactor, space: SpaceId, windows: &[WindowId]) {
     reactor.commit_test(|reactor, changes| {
-        for source in [2, 3] {
+        for &source in &windows[1..] {
             assert!(reactor.layout_manager.layout_engine.apply_window_drop(
                 crate::layout_engine::WindowDropRequest {
-                    source: WindowId::new(1, source),
-                    target: WindowId::new(1, 1),
+                    source,
+                    target: windows[0],
                     space,
                     action: crate::layout_engine::WindowDropAction::Stack,
                 },
@@ -11018,8 +11031,6 @@ fn stacked_reactor(
         }
         changes.space(space).layout_changed = true;
     });
-    apps.simulate_until_quiet(&mut reactor);
-    (apps, reactor, tabs, events)
 }
 
 fn last_groups(rx: &mut Inbox<stack_line::Event>) -> Option<Vec<stack_line::GroupInfo>> {
@@ -11538,8 +11549,11 @@ fn authoritative_display_membership_round_trip_preserves_ordered_stack() {
             mode: LayoutMode::Bsp,
         });
         apps.simulate_until_quiet(&mut reactor);
-        reactor.handle_test_layout_command(LayoutCommand::Ascend);
-        reactor.handle_test_layout_command(LayoutCommand::ToggleStack);
+        stack_windows(
+            &mut reactor,
+            origin,
+            &(1..=4).map(|idx| WindowId::new(91, idx)).collect::<Vec<_>>(),
+        );
         apps.simulate_until_quiet(&mut reactor);
         let before_tree = active_container_tree(&reactor, origin);
         let before = stack_members(&before_tree);
@@ -11817,8 +11831,7 @@ fn simultaneous_display_membership_swap_preserves_both_original_layouts() {
             reactor.handle_test_layout_command(LayoutCommand::NextWindow);
             reactor.handle_test_layout_command(LayoutCommand::ResizeWindowBy { amount: 0.1 });
         }
-        reactor.handle_test_layout_command(LayoutCommand::Ascend);
-        reactor.handle_test_layout_command(LayoutCommand::ToggleStack);
+        stack_windows(&mut reactor, spaces[side], windows);
         apps.simulate_until_quiet(&mut reactor);
         for &wid in windows {
             assert_eq!(reactor.assigned_space_for_window_id(wid), Some(spaces[side]));
