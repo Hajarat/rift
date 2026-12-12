@@ -98,12 +98,19 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: fuzz
+      # One unoptimised build of every target, then each binary runs directly: a smoke
+      # run needs coverage, not speed, and further cargo calls would only re-check.
+      - name: Build the fuzz targets
+        run: cargo +nightly fuzz build --dev
       - name: Fuzz each target for 60 s
         run: |
           set -euo pipefail
+          bin=fuzz/target/$(rustc +nightly -vV | sed -n 's/^host: //p')/debug
           for target in $(cargo +nightly fuzz list); do
             echo "::group::$target"
-            cargo +nightly fuzz run "$target" -- -max_total_time=60 -rss_limit_mb=4096
+            mkdir -p "fuzz/artifacts/$target"
+            "$bin/$target" -artifact_prefix="fuzz/artifacts/$target/" \
+              -max_total_time=60 -rss_limit_mb=4096 "fuzz/corpus/$target"
             echo "::endgroup::"
           done
       - if: failure()

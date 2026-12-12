@@ -43,11 +43,15 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: fuzz
+      - name: Build the fuzz target
+        run: cargo +nightly fuzz build "$TARGET"
       - name: Fuzz
         run: |
           set -euo pipefail
-          cargo +nightly fuzz run "$TARGET" -- \
-            -max_total_time="$SECONDS_PER_TARGET" -rss_limit_mb=4096 2>&1 | tail -200
+          mkdir -p "fuzz/artifacts/$TARGET"
+          "fuzz/target/$(rustc +nightly -vV | sed -n 's/^host: //p')/release/$TARGET" \
+            -artifact_prefix="fuzz/artifacts/$TARGET/" -max_total_time="$SECONDS_PER_TARGET" \
+            -rss_limit_mb=4096 "fuzz/corpus/$TARGET" 2>&1 | tail -200
       - if: failure()
         uses: actions/upload-artifact@v4
         with:

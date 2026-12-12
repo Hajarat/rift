@@ -1,9 +1,11 @@
 // Modified in the Hajarat/rift fork, December 2026: the crate licence list for Settings >
-// Licenses.
+// Licenses; git runs without optional locks.
 use std::process::Command;
 
 fn git(args: &[&str]) -> Option<String> {
-    let output = Command::new("git").args(args).output().ok()?;
+    // No optional locks: `git diff` would otherwise refresh the index, which this build
+    // script watches, and every later cargo run would build the crate again.
+    let output = Command::new("git").env("GIT_OPTIONAL_LOCKS", "0").args(args).output().ok()?;
     output
         .status
         .success()
