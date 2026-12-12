@@ -1,3 +1,4 @@
+// Modified in the Hajarat/rift fork, December 2026: three layouts (bsp, master_stack, scrolling) and a workspace floating flag.
 //! The Reactor's job is to maintain coherence between the system and model state.
 //!
 //! It takes events from the rest of the system and builds a coherent picture of
@@ -4094,8 +4095,7 @@ impl Reactor {
                 window,
             )
             && !self.layout_manager.layout_engine.is_window_floating(window)
-            && self.layout_manager.layout_engine.active_layout_mode_at(target)
-                != crate::common::config::LayoutMode::Floating
+            && !self.layout_manager.layout_engine.active_workspace_floating_at(target)
         {
             // The destination tile is calculated once from the fully reconciled model.
             self.windows.request_transfer(window, None, target, true);
@@ -4911,8 +4911,7 @@ impl Reactor {
             frame,
         );
         if let Some(workspace) = self.windows.workspace_for_window(placement.window)
-            && self.layout_manager.layout_engine.workspaces()[workspace].layout_mode()
-                == crate::common::config::LayoutMode::Floating
+            && self.layout_manager.layout_engine.workspaces()[workspace].floating
         {
             self.layout_manager.layout_engine.store_floating_position(
                 workspace,
@@ -5789,7 +5788,7 @@ impl Reactor {
                     matches!(&engine.workspaces()[ws].layout_system,
                         crate::layout_engine::LayoutSystemKind::Scrolling(system) if system.viewport_gesture_available(layout))
                 }) {
-                mode = crate::common::config::LayoutMode::Traditional;
+                mode = crate::common::config::LayoutMode::Bsp;
             }
             if last_modes.get(&space).copied() != Some(mode) {
                 changed = true;

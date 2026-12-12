@@ -1,3 +1,4 @@
+// Modified in the Hajarat/rift fork, December 2026: three layouts (bsp, master_stack, scrolling) and a workspace floating flag.
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::SyncSender;
 
@@ -252,6 +253,9 @@ impl ConfigActor {
                 }
                 (self.document, self.config) =
                     ConfigDocument::load(&text).map_err(|error| error.to_string())?;
+                for warning in crate::common::config::removed_layout_warnings(&text) {
+                    tracing::warn!("{}: {warning}", self.config_path.display());
+                }
                 self.disk = Some(text);
             }
             ConfigCommand::Set { key, value } => {
@@ -469,6 +473,7 @@ mod tests {
                 s.settings.animate = true;
                 s.virtual_workspaces.workspace_names[1] = "Development".into();
                 s.virtual_workspaces.workspace_rules.push(WorkspaceLayoutRule {
+                    floating: None,
                     workspace: WorkspaceSelector::Index(1),
                     layout: Some(LayoutMode::Scrolling),
                     display: None,

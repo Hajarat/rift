@@ -1,3 +1,4 @@
+// Modified in the Hajarat/rift fork, December 2026: three layouts (bsp, master_stack, scrolling) and a workspace floating flag.
 use rift_protocol as protocol;
 use serde::de::Deserializer;
 use serde::ser::Serializer;
@@ -24,6 +25,7 @@ pub struct RuntimeWorkspaceData {
     pub index: usize,
     pub name: String,
     pub layout_mode: String,
+    pub floating: bool,
     pub is_active: bool,
     pub display_uuid: Option<String>,
     pub is_focused: bool,
@@ -105,6 +107,7 @@ impl From<RuntimeWorkspaceData> for protocol::WorkspaceData {
             index: value.index,
             name: value.name,
             layout_mode: value.layout_mode,
+            floating: value.floating,
             is_active: value.is_active,
             display_uuid: value.display_uuid,
             is_focused: value.is_focused,

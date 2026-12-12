@@ -1,7 +1,11 @@
+// Modified in the Hajarat/rift fork, December 2026: three layouts (bsp, master_stack, scrolling) and a workspace floating flag.
+use objc2_core_foundation::{CGPoint, CGRect, CGSize};
+use rift_protocol::DirectionalDistance;
 use serde::{Deserialize, Serialize};
 
 use crate::actor::app::{WindowId, pid_t};
 use crate::common::collections::{BTreeExt, BTreeSet, HashMap, HashSet};
+use crate::layout_engine::Direction;
 use crate::sys::screen::SpaceId;
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
@@ -220,9 +224,147 @@ impl FloatingManager {
     }
 }
 
+/// How far a new floating window steps from one that already sits where it would appear.
+const CASCADE_STEP: f64 = 36.0;
+/// The largest share of the screen a new floating window takes on each axis.
+const NEW_WINDOW_SCREEN_SHARE: f64 = 0.7;
+
+/// The window a directional focus move from `source` reaches: the nearest candidate whose centre
+/// lies in `direction`, preferring candidates that overlap `source` across that direction.
+pub(crate) fn directional_window(
+    source: CGRect,
+    candidates: impl IntoIterator<Item = (WindowId, CGRect)>,
+    direction: Direction,
+) -> Option<WindowId> {
+    let origin = source.mid();
+    let horizontal = matches!(direction, Direction::Left | Direction::Right);
+    let mut best: Option<(WindowId, bool, f64)> = None;
+    for (window, frame) in candidates {
+        let candidate = frame.mid();
+        let (across, overlaps) = if horizontal {
+            (
+                candidate.y - origin.y,
+                source.origin.y < frame.max().y && frame.origin.y < source.max().y,
+            )
+        } else {
+            (
+                candidate.x - origin.x,
+                source.origin.x < frame.max().x && frame.origin.x < source.max().x,
+            )
+        };
+        let Some(along) =
+            (origin.x, origin.y).distance_in_direction((candidate.x, candidate.y), direction)
+        else {
+            continue;
+        };
+        if along <= 0.0 {
+            continue;
+        }
+        let distance = along * along + across * across;
+        if best.is_none_or(|(_, outside, previous)| {
+            (!overlaps).cmp(&outside).then(distance.total_cmp(&previous)).is_lt()
+        }) {
+            best = Some((window, !overlaps, distance));
+        }
+    }
+    best.map(|(window, _, _)| window)
+}
+
+/// Where a floating window with no remembered frame first appears: centred on `screen` at its
+/// own size, at most 70% of the screen, stepped down and right past floating windows that
+/// already sit at that spot.
+pub(crate) fn cascade_frame(screen: CGRect, size: CGSize, taken: &[CGPoint]) -> CGRect {
+    let size = CGSize::new(
+        size.width.min(screen.size.width * NEW_WINDOW_SCREEN_SHARE),
+        size.height.min(screen.size.height * NEW_WINDOW_SCREEN_SHARE),
+    );
+    let mut origin = CGPoint::new(
+        screen.mid().x - size.width / 2.0,
+        screen.mid().y - size.height / 2.0,
+    );
+    let occupied = |point: CGPoint| {
+        taken
+            .iter()
+            .any(|other| (other.x - point.x).abs() < 1.0 && (other.y - point.y).abs() < 1.0)
+    };
+    while occupied(origin) {
+        let next = CGPoint::new(origin.x + CASCADE_STEP, origin.y + CASCADE_STEP);
+        if next.x + size.width > screen.max().x || next.y + size.height > screen.max().y {
+            break;
+        }
+        origin = next;
+    }
+    CGRect::new(origin, size)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn rect(x: f64, y: f64, w: f64, h: f64) -> CGRect {
+        CGRect::new(CGPoint::new(x, y), CGSize::new(w, h))
+    }
+
+    #[test]
+    fn directional_focus_prefers_overlapping_windows_then_the_nearest() {
+        let source = rect(400., 400., 200., 200.);
+        let (near, far, diagonal, behind) = (
+            WindowId::new(1, 1),
+            WindowId::new(1, 2),
+            WindowId::new(1, 3),
+            WindowId::new(1, 4),
+        );
+        let candidates = [
+            (far, rect(1200., 420., 200., 200.)),
+            (near, rect(700., 450., 200., 200.)),
+            (diagonal, rect(650., 0., 100., 100.)),
+            (behind, rect(0., 400., 200., 200.)),
+        ];
+        assert_eq!(
+            directional_window(source, candidates, Direction::Right),
+            Some(near)
+        );
+        assert_eq!(
+            directional_window(source, candidates, Direction::Left),
+            Some(behind)
+        );
+        // Above the source only the diagonal window lies that way; it still counts.
+        assert_eq!(
+            directional_window(source, candidates, Direction::Up),
+            Some(diagonal)
+        );
+        assert_eq!(directional_window(source, candidates, Direction::Down), None);
+        // An overlapping window wins over a nearer one outside the source's band.
+        let overlapping = [
+            (far, rect(1000., 400., 200., 200.)),
+            (diagonal, rect(650., 0., 100., 100.)),
+        ];
+        assert_eq!(
+            directional_window(source, overlapping, Direction::Right),
+            Some(far)
+        );
+    }
+
+    #[test]
+    fn new_floating_windows_centre_then_cascade_within_the_screen() {
+        let screen = rect(0., 0., 1000., 800.);
+        let first = cascade_frame(screen, CGSize::new(2000., 400.), &[]);
+        assert_eq!(
+            first,
+            rect(150., 200., 700., 400.),
+            "clamped to 70% of the screen"
+        );
+        let second = cascade_frame(screen, CGSize::new(700., 400.), &[first.origin]);
+        assert_eq!(second.origin, CGPoint::new(186., 236.));
+        let third = cascade_frame(screen, CGSize::new(700., 400.), &[first.origin, second.origin]);
+        assert_eq!(third.origin, CGPoint::new(222., 272.));
+        // A step that would leave the screen stays at the last spot inside it.
+        let crowded: Vec<_> = (0..20)
+            .map(|i| CGPoint::new(150. + 36. * i as f64, 200. + 36. * i as f64))
+            .collect();
+        let last = cascade_frame(screen, CGSize::new(700., 400.), &crowded);
+        assert!(last.max().x <= screen.max().x && last.max().y <= screen.max().y);
+    }
 
     #[test]
     fn identity_transfer_replaces_provisional_target_state() {

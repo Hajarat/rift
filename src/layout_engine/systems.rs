@@ -1,3 +1,4 @@
+// Modified in the Hajarat/rift fork, December 2026: three layouts (bsp, master_stack, scrolling) and a workspace floating flag.
 use enum_dispatch::enum_dispatch;
 use objc2_core_foundation::CGRect;
 use serde::{Deserialize, Serialize};
@@ -385,12 +386,10 @@ pub(super) fn node_slot(
     Some(path)
 }
 
-mod groups;
-mod tiles;
-mod traditional;
-pub use traditional::TraditionalLayoutSystem;
 mod bsp;
 pub(crate) mod constraints;
+mod groups;
+mod tiles;
 pub use bsp::BspLayoutSystem;
 mod master_stack;
 pub use master_stack::MasterStackLayoutSystem;
@@ -399,10 +398,7 @@ pub use scrolling::{ScrollingLayoutSystem, ViewportRelease};
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        BspLayoutSystem, LayoutSystem, MasterStackLayoutSystem, ScrollingLayoutSystem,
-        TraditionalLayoutSystem,
-    };
+    use super::{BspLayoutSystem, LayoutSystem, MasterStackLayoutSystem, ScrollingLayoutSystem};
     use crate::actor::app::WindowId;
     use crate::common::config::{ScrollingLayoutSettings, WindowInsertionPoint};
     use crate::layout_engine::systems::{Focus, WindowChange, WindowQuery};
@@ -410,19 +406,7 @@ mod tests {
     fn w(idx: u32) -> WindowId { WindowId::new(1, idx) }
 
     #[test]
-    fn common_insertion_point_controls_tree_and_linear_layouts() {
-        let mut traditional = TraditionalLayoutSystem::new(WindowInsertionPoint::EndOfTree, false);
-        let traditional_layout = traditional.create_layout();
-        traditional.update(WindowChange::Add(traditional_layout, w(1), None));
-        traditional.update(WindowChange::Add(traditional_layout, w(2), None));
-        traditional.focus(traditional_layout, Focus::Select(w(1))).handled;
-        traditional.update(WindowChange::Add(traditional_layout, w(3), None));
-        assert_eq!(traditional.windows(traditional_layout, WindowQuery::All), vec![
-            w(1),
-            w(2),
-            w(3)
-        ]);
-
+    fn common_insertion_point_controls_linear_layouts() {
         let mut scrolling_settings = ScrollingLayoutSettings::default();
         scrolling_settings.base.window_insertion_point = Some(WindowInsertionPoint::EndOfTree);
         let mut scrolling = ScrollingLayoutSystem::new(&scrolling_settings);
@@ -472,20 +456,6 @@ mod tests {
 
     #[test]
     fn normalized_container_trees_expose_layout_topology() {
-        let mut traditional = TraditionalLayoutSystem::default();
-        let layout = traditional.create_layout();
-        traditional.update(WindowChange::Add(layout, w(1), None));
-        traditional.update(WindowChange::Add(layout, w(2), None));
-        let tree = traditional.tiles.container_tree(layout);
-        assert_eq!(tree.node_type, rift_protocol::ContainerNodeType::Container);
-        assert_eq!(window_nodes(&tree).len(), 2);
-        assert_eq!(
-            window_nodes(&tree).iter().filter(|node| node.is_selected).count(),
-            1
-        );
-        traditional.focus(layout, Focus::Select(w(1))).handled;
-        assert_stable_unique_ids(&tree, &traditional.tiles.container_tree(layout));
-
         let mut bsp = BspLayoutSystem::default();
         let layout = bsp.create_layout();
         bsp.update(WindowChange::Add(layout, w(1), None));
@@ -517,22 +487,15 @@ mod tests {
         assert_stable_unique_ids(&tree, &scrolling.container_tree(layout));
     }
 }
-mod floating;
-pub use floating::FloatingLayoutSystem;
-mod stack;
-pub use stack::StackLayoutSystem;
 
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[derive(Debug)]
 #[enum_dispatch(LayoutSystem)]
 pub enum LayoutSystemKind {
-    Traditional(TraditionalLayoutSystem),
     Bsp(BspLayoutSystem),
     MasterStack(MasterStackLayoutSystem),
     Scrolling(ScrollingLayoutSystem),
-    Stack(StackLayoutSystem),
-    Floating(FloatingLayoutSystem),
 }
 
 impl LayoutSystemKind {
@@ -548,14 +511,11 @@ impl LayoutSystemKind {
     }
 
     pub(crate) fn preview_clone(&self) -> Option<Self> {
-        match self {
-            Self::Traditional(system) => Some(Self::Traditional(system.clone())),
-            Self::Bsp(system) => Some(Self::Bsp(system.clone())),
-            Self::MasterStack(system) => Some(Self::MasterStack(system.clone())),
-            Self::Scrolling(system) => Some(Self::Scrolling(system.clone())),
-            Self::Stack(system) => Some(Self::Stack(system.clone())),
-            Self::Floating(_) => None,
-        }
+        Some(match self {
+            Self::Bsp(system) => Self::Bsp(system.clone()),
+            Self::MasterStack(system) => Self::MasterStack(system.clone()),
+            Self::Scrolling(system) => Self::Scrolling(system.clone()),
+        })
     }
 }
 
@@ -569,26 +529,16 @@ mod participation_tests {
     #[test]
     fn suspended_members_preserve_slots_and_geometry_in_every_backend() {
         let mut systems = [
-            LayoutSystemKind::Traditional(Default::default()),
             LayoutSystemKind::Bsp(Default::default()),
-            LayoutSystemKind::Stack(Default::default()),
             LayoutSystemKind::MasterStack(Default::default()),
             LayoutSystemKind::Scrolling(Default::default()),
-            LayoutSystemKind::Floating(Default::default()),
         ];
         let screen = CGRect::new(CGPoint::ZERO, CGSize::new(1200.0, 800.0));
         let constraints = HashMap::default();
         let mut gaps = crate::common::config::GapSettings::default();
         gaps.inner.horizontal = 16.0;
         gaps.inner.vertical = 12.0;
-        for (system, mode) in systems.iter_mut().zip([
-            "traditional",
-            "bsp",
-            "stack",
-            "master_stack",
-            "scrolling",
-            "floating",
-        ]) {
+        for (system, mode) in systems.iter_mut().zip(["bsp", "master_stack", "scrolling"]) {
             let layout = system.create_layout();
             let frames = |system: &mut LayoutSystemKind| {
                 system.prepare_layout(layout, screen, &constraints, &gaps);
@@ -627,7 +577,7 @@ mod participation_tests {
                 vec![windows[0]],
                 "{mode}"
             );
-            if mode != "scrolling" && mode != "floating" {
+            if mode != "scrolling" {
                 assert_eq!(
                     projected[0].1,
                     crate::layout_engine::utils::compute_tiling_area(screen, &gaps),
@@ -708,34 +658,25 @@ mod participation_tests {
 impl LayoutSystemKind {
     pub fn draw_tree(&self, layout: LayoutId) -> String {
         match self {
-            Self::Traditional(system) => system.tiles.draw_tree(layout, &[]),
             Self::Bsp(system) => system.draw_tree(layout),
-            Self::Stack(system) => system.draw_tree(layout),
             Self::MasterStack(system) => system.draw_tree(layout),
             Self::Scrolling(system) => system.draw_tree(layout),
-            Self::Floating(system) => system.groups.draw_tree(layout, &[]),
         }
     }
 
     pub fn container_tree(&self, layout: LayoutId) -> rift_protocol::ContainerTreeNode {
         match self {
-            Self::Traditional(system) => system.tiles.container_tree(layout),
             Self::Bsp(system) => system.container_tree(layout),
-            Self::Stack(system) => system.container_tree(layout),
             Self::MasterStack(system) => system.container_tree(layout),
             Self::Scrolling(system) => system.container_tree(layout),
-            Self::Floating(system) => system.groups.container_tree(layout),
         }
     }
 
     pub fn window_slot(&self, layout: LayoutId, window: WindowId) -> Option<Vec<usize>> {
         match self {
-            Self::Traditional(system) => system.tiles.window_slot(layout, window),
             Self::Bsp(system) => system.window_slot(layout, window),
-            Self::Stack(system) => system.window_slot(layout, window),
             Self::MasterStack(system) => system.tiles.window_slot(layout, window),
             Self::Scrolling(system) => system.window_slot(layout, window),
-            Self::Floating(system) => system.groups.window_slot(layout, window),
         }
     }
 }
@@ -753,20 +694,13 @@ impl LayoutSystemKind {
         groups: &mut Vec<crate::layout_engine::engine::GroupContainerInfo>,
         selection_path_only: bool,
     ) -> Option<Vec<(WindowId, CGRect)>> {
-        let shown;
-        let (forest, root, regions) = match self {
-            Self::Traditional(system) => (&system.tiles, system.tiles.root(layout), None),
-            Self::MasterStack(system) => {
-                shown = system.shown(layout);
-                let (root, master, stack) = shown.region_roots(layout);
-                (&shown.tiles, root, Some((master, stack)))
-            }
-            _ => return None,
-        };
+        let Self::MasterStack(system) = self else { return None };
+        let shown = system.shown(layout);
+        let (root, master, stack) = shown.region_roots(layout);
         Some(tiles::project(
-            forest,
+            &shown.tiles,
             root,
-            |active| tiles::project_root(root, regions, active),
+            |active| tiles::project_root(root, Some((master, stack)), active),
             screen,
             stack_offset,
             constraints,
@@ -788,35 +722,17 @@ impl LayoutSystemKind {
         selection_path_only: bool,
     ) -> Vec<crate::layout_engine::engine::GroupContainerInfo> {
         let mut groups = Vec::new();
-        if self
-            .project_groups(
-                layout_id,
-                screen,
-                stack_offset,
-                constraints,
-                gaps,
-                stack_line,
-                false,
-                &mut groups,
-                selection_path_only,
-            )
-            .is_some()
-        {
-            return groups;
-        }
-        match self {
-            LayoutSystemKind::Stack(s) => s.collect_group_containers(
-                layout_id,
-                screen,
-                stack_offset,
-                gaps,
-                stack_line,
-                selection_path_only,
-            ),
-            LayoutSystemKind::Floating(s) => {
-                s.collect_group_containers(layout_id, screen, gaps, selection_path_only)
-            }
-            _ => Vec::new(),
-        }
+        self.project_groups(
+            layout_id,
+            screen,
+            stack_offset,
+            constraints,
+            gaps,
+            stack_line,
+            false,
+            &mut groups,
+            selection_path_only,
+        );
+        groups
     }
 }

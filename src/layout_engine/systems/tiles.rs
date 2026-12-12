@@ -1,3 +1,4 @@
+// Modified in the Hajarat/rift fork, December 2026: three layouts (bsp, master_stack, scrolling) and a workspace floating flag.
 use objc2_core_foundation::CGRect;
 
 use super::groups::GroupLayouts;
@@ -6,7 +7,7 @@ use crate::actor::app::WindowId;
 use crate::common::collections::HashMap;
 use crate::layout_engine::systems::constraints::{
     AxisConstraints, ConstraintCache, axis_slot, constrain_frame, container_axis_constraints,
-    solve_axis_lengths, traditional_leaf_axis_constraints,
+    leaf_axis_constraints, solve_axis_lengths,
 };
 use crate::layout_engine::utils::compute_tiling_area;
 use crate::layout_engine::{Direction, LayoutId, LayoutKind, Orientation, ResizeOrientation};
@@ -85,7 +86,7 @@ impl NodeMap {
     ) -> (f64, Option<f64>, Option<f64>, bool) {
         if let Some(wid) = self.window(node) {
             if let Some(c) = constraints.get(&wid).copied() {
-                return traditional_leaf_axis_constraints(c, horizontal);
+                return leaf_axis_constraints(c, horizontal);
             }
             return (0.0, None, None, true);
         }
@@ -175,9 +176,7 @@ impl Projection<'_> {
                 return;
             }
             let final_rect = constraints.get(&wid).copied().map_or(rect, |c| {
-                constrain_frame(rect, |horizontal| {
-                    traditional_leaf_axis_constraints(c, horizontal)
-                })
+                constrain_frame(rect, |horizontal| leaf_axis_constraints(c, horizontal))
             });
             sizes.push((wid, final_rect));
             return;
@@ -354,29 +353,6 @@ pub(super) fn stack_layout_result(
         stack_offset,
         is_horizontal,
     )
-}
-
-pub(super) fn remove_and_rebalance(tiles: &mut GroupLayouts, window: WindowId) {
-    tiles.inactive.remove(&window);
-    for info in tiles.tree.window.take_window(window) {
-        let node = info.node;
-        let parent = node.parent(tiles.map());
-        tiles.tree.remove(node);
-        if let Some(parent) = parent.filter(|&node| tiles.map().contains(node)) {
-            rebalance(&mut tiles.tree.map, parent);
-        }
-    }
-}
-
-pub(super) fn rebalance(map: &mut NodeMap, root: NodeId) -> bool {
-    let mut changed = false;
-    let mut child = root.first_child(map);
-    while let Some(node) = child {
-        changed |= std::mem::replace(&mut map[node].layout.size, 1.0) != 1.0;
-        changed |= rebalance(map, node);
-        child = node.next_sibling(map);
-    }
-    changed
 }
 
 pub(super) fn resize_window(

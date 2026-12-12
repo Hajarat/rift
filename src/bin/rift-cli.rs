@@ -1,3 +1,4 @@
+// Modified in the Hajarat/rift fork, December 2026: three layouts (bsp, master_stack, scrolling) and a workspace floating flag.
 use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::{self};
@@ -310,9 +311,11 @@ enum WorkspaceCommands {
         /// Workspace index (0-based). Defaults to active workspace if omitted.
         #[arg(long)]
         workspace_id: Option<usize>,
-        /// Layout mode: traditional, bsp, stack, master_stack, scrolling, floating
+        /// Layout mode: bsp, master_stack or scrolling ("floating" turns on the workspace's floating flag)
         mode: String,
     },
+    /// Float every window of the active workspace, or tile them again
+    ToggleFloating,
 }
 
 #[derive(Subcommand)]
@@ -331,7 +334,7 @@ enum LayoutCommands {
     ToggleStack,
     /// Global orientation toggle that works consistently across layout modes (and between splits/stacks)
     ToggleOrientation,
-    /// Even out split sizes along each axis (bsp and traditional layouts only)
+    /// Even out split sizes along each axis (bsp layout only)
     Balance,
     /// Unjoin previously joined windows
     Unjoin,
@@ -920,7 +923,7 @@ fn parse_layout_mode(value: &str) -> Result<LayoutMode, String> {
     let value = value.trim().to_ascii_lowercase();
     value.parse().map_err(|_| {
         format!(
-            "Invalid layout mode '{}'; must be traditional, bsp, stack, master_stack, scrolling, or floating",
+            "Invalid layout mode '{}'; must be bsp, master_stack, scrolling, or floating",
             value
         )
     })
@@ -955,11 +958,23 @@ fn map_workspace_command(cmd: WorkspaceCommands) -> Result<CliCommand, String> {
             LayoutCommand::SwitchToLastWorkspace,
         ))),
         WorkspaceCommands::SetLayout { workspace_id, mode } => {
+            // Floating is a workspace flag, not a layout.
+            if mode.trim().eq_ignore_ascii_case("floating") {
+                return Ok(CliCommand::Reactor(reactor::Command::Layout(
+                    LayoutCommand::SetWorkspaceFloating {
+                        workspace: workspace_id,
+                        floating: true,
+                    },
+                )));
+            }
             let mode = parse_layout_mode(&mode)?;
             Ok(CliCommand::Reactor(reactor::Command::Layout(
                 LayoutCommand::SetWorkspaceLayout { workspace: workspace_id, mode },
             )))
         }
+        WorkspaceCommands::ToggleFloating => Ok(CliCommand::Reactor(reactor::Command::Layout(
+            LayoutCommand::ToggleWorkspaceFloating,
+        ))),
     }
 }
 
@@ -1256,6 +1271,42 @@ mod tests {
                 "execute_command": { "command": { "layout": "next_window" } }
             })
         );
+    }
+
+    #[test]
+    fn floating_is_a_workspace_flag_and_removed_layouts_are_refused() {
+        let workspace = |args: &[&str]| {
+            let cli = Cli::try_parse_from(
+                ["rift-cli", "execute", "workspace"].iter().chain(args).copied(),
+            )
+            .unwrap();
+            let Commands::Execute { command } = cli.command else {
+                panic!("execute command")
+            };
+            build_execute_request(command).map(|request| {
+                serde_json::to_value(request).unwrap()["execute_command"]["command"]["layout"]
+                    .clone()
+            })
+        };
+        assert_eq!(
+            workspace(&["set-layout", "floating"]).unwrap(),
+            serde_json::json!({ "set_workspace_floating": { "workspace": null, "floating": true } })
+        );
+        assert_eq!(
+            workspace(&["toggle-floating"]).unwrap(),
+            serde_json::json!("toggle_workspace_floating")
+        );
+        assert_eq!(
+            workspace(&["set-layout", "master_stack"]).unwrap(),
+            serde_json::json!({ "set_workspace_layout": { "workspace": null, "mode": "master_stack" } })
+        );
+        for removed in ["traditional", "stack"] {
+            let error = workspace(&["set-layout", removed]).unwrap_err();
+            assert!(
+                error.contains("must be bsp, master_stack, scrolling, or floating"),
+                "{error}"
+            );
+        }
     }
 
     #[test]

@@ -1,3 +1,4 @@
+// Modified in the Hajarat/rift fork, December 2026: three layouts (bsp, master_stack, scrolling) and a workspace floating flag.
 use std::path::Path;
 use std::process::Child;
 use std::sync::Arc;
@@ -26,6 +27,7 @@ pub struct Workspace {
     pub index: usize,
     pub name: String,
     pub layout_mode: String,
+    pub floating: bool,
     pub is_active: bool,
     pub window_count: usize,
     pub windows: Vec<CGRect>,
@@ -299,6 +301,9 @@ impl Menu {
         match action {
             MenuAction::SetLayout(mode) => self
                 .send_layout_command(LayoutCommand::SetWorkspaceLayout { workspace: None, mode }),
+            MenuAction::ToggleWorkspaceFloating => {
+                self.send_layout_command(LayoutCommand::ToggleWorkspaceFloating);
+            }
             MenuAction::NextWorkspace => {
                 self.send_layout_command(LayoutCommand::NextWorkspace(None));
             }
@@ -402,6 +407,7 @@ pub(crate) fn sig(update: &Update) -> u64 {
             workspace.index.hash(&mut hash);
             workspace.name.hash(&mut hash);
             workspace.layout_mode.hash(&mut hash);
+            workspace.floating.hash(&mut hash);
             workspace.is_active.hash(&mut hash);
             workspace.window_count.hash(&mut hash);
             workspace.has_fullscreen.hash(&mut hash);
@@ -431,6 +437,7 @@ mod tests {
             index: 0,
             name: "main".to_string(),
             layout_mode: layout_mode.to_string(),
+            floating: false,
             is_active: true,
             window_count: 1,
             windows: Vec::new(),
@@ -457,7 +464,7 @@ mod tests {
             display_uuid: "b".into(),
             space: SpaceId::new(2),
             is_active_context: false,
-            workspaces: vec![workspace("stack"), workspace("floating")],
+            workspaces: vec![workspace("master_stack"), workspace("scrolling")],
         });
         let before = sig(&base);
         assert_eq!(before, sig(&base.clone()));

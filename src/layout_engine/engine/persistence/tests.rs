@@ -1,3 +1,4 @@
+// Modified in the Hajarat/rift fork, December 2026: three layouts (bsp, master_stack, scrolling) and a workspace floating flag.
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 
 use super::matcher::MatchScope;
@@ -13,6 +14,14 @@ use crate::sys::window_server::WindowServerId;
 type Inventory<'a> = &'a [(&'a str, &'a [SpaceId])];
 
 const LEGACY_V2: &str = r#"{"workspace_layouts":(map:{((901),(idx:3,version:1)):(configurations:{(width:1200,height:800):(idx:1,version:1)},active_size:(width:1200,height:800),last_saved:None),((901),(idx:1,version:1)):(configurations:{(width:1600,height:1000):(idx:2,version:1),(width:1200,height:800):(idx:1,version:1)},active_size:(width:1200,height:800),last_saved:Some((idx:1,version:1))),((901),(idx:2,version:1)):(configurations:{(width:1200,height:800):(idx:1,version:1)},active_size:(width:1200,height:800),last_saved:None),((901),(idx:4,version:1)):(configurations:{(width:1200,height:800):(idx:1,version:1)},active_size:(width:1200,height:800),last_saved:None)}),"schema_version":2,"floating":(floating_windows:[(pid:9,idx:3)],last_floating_focus:None),"floating_positions":(positions:{((901),(idx:1,version:1),(pid:9,idx:3)):(origin:(x:12.0,y:34.0),size:(width:400.0,height:300.0))}),"virtual_workspace_manager":(workspaces:[(value:None,version:0),(value:Some((name:"Main",space:(901),last_focused:Some((pid:9,idx:2)),layout_system:stack((inner:(tree:(map:(map:[(value:None,version:0),(value:Some((parent:None,prev_sibling:None,next_sibling:None,first_child:Some((idx:2,version:3)),last_child:Some((idx:3,version:1)))),version:1),(value:Some((parent:Some((idx:1,version:1)),prev_sibling:None,next_sibling:Some((idx:3,version:1)),first_child:None,last_child:None)),version:3),(value:Some((parent:Some((idx:1,version:1)),prev_sibling:Some((idx:2,version:3)),next_sibling:None,first_child:None,last_child:None)),version:1),(value:Some((parent:None,prev_sibling:None,next_sibling:None,first_child:Some((idx:6,version:3)),last_child:Some((idx:5,version:3)))),version:1),(value:Some((parent:Some((idx:4,version:1)),prev_sibling:Some((idx:6,version:3)),next_sibling:None,first_child:None,last_child:None)),version:3),(value:Some((parent:Some((idx:4,version:1)),prev_sibling:None,next_sibling:Some((idx:5,version:3)),first_child:None,last_child:None)),version:3)]),data:(selection:(nodes:[(value:None,version:0),(value:Some((selected_child:(idx:3,version:1),stop_here:false)),version:1),(value:None,version:0),(value:None,version:0),(value:Some((selected_child:(idx:6,version:3),stop_here:false)),version:1)]),layout:(info:[(value:None,version:0),(value:Some((size:0.0,total:1.0,kind:vertical_stack,last_ungrouped_kind:horizontal,is_fullscreen:false,is_fullscreen_within_gaps:false)),version:1),(value:Some((size:0.5,total:0.0,kind:horizontal,last_ungrouped_kind:horizontal,is_fullscreen:false,is_fullscreen_within_gaps:false)),version:3),(value:Some((size:0.5,total:0.0,kind:horizontal,last_ungrouped_kind:horizontal,is_fullscreen:false,is_fullscreen_within_gaps:false)),version:1),(value:Some((size:0.0,total:2.0,kind:vertical_stack,last_ungrouped_kind:horizontal,is_fullscreen:false,is_fullscreen_within_gaps:false)),version:1),(value:Some((size:1.0,total:0.0,kind:horizontal,last_ungrouped_kind:horizontal,is_fullscreen:false,is_fullscreen_within_gaps:false)),version:3),(value:Some((size:1.0,total:0.0,kind:horizontal,last_ungrouped_kind:horizontal,is_fullscreen:false,is_fullscreen_within_gaps:false)),version:3)]),window:(windows:[(value:None,version:0),(value:None,version:0),(value:Some((pid:9,idx:1)),version:3),(value:Some((pid:9,idx:2)),version:1),(value:None,version:0),(value:Some((pid:9,idx:2)),version:3),(value:Some((pid:9,idx:1)),version:3)],window_nodes:{(pid:9,idx:1):([(layout:(idx:1,version:1),node:(idx:2,version:3)),(layout:(idx:2,version:1),node:(idx:6,version:3))]),(pid:9,idx:2):([(layout:(idx:1,version:1),node:(idx:3,version:1)),(layout:(idx:2,version:1),node:(idx:5,version:3))])}))),layout_roots:[(value:None,version:0),(value:Some((Some((idx:1,version:1)),"layout_root")),version:1),(value:Some((Some((idx:4,version:1)),"layout_root")),version:1)]),default_orientation:perpendicular)),layout_mode:stack)),version:1),(value:Some((name:"Development",space:(901),last_focused:None,layout_system:stack((inner:(tree:(map:(map:[(value:None,version:0),(value:Some((parent:None,prev_sibling:None,next_sibling:None,first_child:None,last_child:None)),version:1)]),data:(selection:(nodes:[(value:None,version:0)]),layout:(info:[(value:None,version:0),(value:Some((size:0.0,total:0.0,kind:vertical_stack,last_ungrouped_kind:horizontal,is_fullscreen:false,is_fullscreen_within_gaps:false)),version:1)]),window:(windows:[(value:None,version:0)],window_nodes:{}))),layout_roots:[(value:None,version:0),(value:Some((Some((idx:1,version:1)),"layout_root")),version:1)]),default_orientation:perpendicular)),layout_mode:stack)),version:1),(value:Some((name:"Communication",space:(901),last_focused:None,layout_system:stack((inner:(tree:(map:(map:[(value:None,version:0),(value:Some((parent:None,prev_sibling:None,next_sibling:None,first_child:None,last_child:None)),version:1)]),data:(selection:(nodes:[(value:None,version:0)]),layout:(info:[(value:None,version:0),(value:Some((size:0.0,total:0.0,kind:vertical_stack,last_ungrouped_kind:horizontal,is_fullscreen:false,is_fullscreen_within_gaps:false)),version:1)]),window:(windows:[(value:None,version:0)],window_nodes:{}))),layout_roots:[(value:None,version:0),(value:Some((Some((idx:1,version:1)),"layout_root")),version:1)]),default_orientation:perpendicular)),layout_mode:stack)),version:1),(value:Some((name:"Utilities",space:(901),last_focused:None,layout_system:stack((inner:(tree:(map:(map:[(value:None,version:0),(value:Some((parent:None,prev_sibling:None,next_sibling:None,first_child:None,last_child:None)),version:1)]),data:(selection:(nodes:[(value:None,version:0)]),layout:(info:[(value:None,version:0),(value:Some((size:0.0,total:0.0,kind:vertical_stack,last_ungrouped_kind:horizontal,is_fullscreen:false,is_fullscreen_within_gaps:false)),version:1)]),window:(windows:[(value:None,version:0)],window_nodes:{}))),layout_roots:[(value:None,version:0),(value:Some((Some((idx:1,version:1)),"layout_root")),version:1)]),default_orientation:perpendicular)),layout_mode:stack)),version:1)],workspaces_by_space:{(901):[(idx:1,version:1),(idx:2,version:1),(idx:3,version:1),(idx:4,version:1)]},active_workspace_per_space:{(901):(None,(idx:1,version:1))},workspace_counter:1),"space_display_map":{},"display_last_space":{},"persisted_windows":{(pid:9,idx:2):(window_server_id:Some(2),title:Some("WindowId { pid: 9, idx: 2 }"),width:400.0,height:300.0,app_id:Some("test.app")),(pid:9,idx:1):(window_server_id:Some(1),title:Some("WindowId { pid: 9, idx: 1 }"),width:400.0,height:300.0,app_id:Some("test.app")),(pid:9,idx:3):(window_server_id:Some(3),title:Some("WindowId { pid: 9, idx: 3 }"),width:400.0,height:300.0,app_id:Some("test.app"))},"saved_active_space":None}"#;
+
+/// `LEGACY_V2` saved with master_stack in place of the removed stack layout.
+fn legacy_v2() -> String {
+    LEGACY_V2
+        .replace("layout_system:stack(", "layout_system:master_stack(")
+        .replace(",default_orientation:perpendicular))", "))")
+        .replace("layout_mode:stack", "layout_mode:master_stack")
+}
 
 fn win(pid: pid_t, idx: u32) -> WindowId { WindowId::new(pid, idx) }
 
@@ -220,9 +229,7 @@ fn restores_legacy_slots_and_atomically_installs_workspace_contents() {
 
     // Format: every layout system keeps its exact structure, in files of every age.
     for (mode, tag) in [
-        (LayoutMode::Traditional, "traditional"),
         (LayoutMode::Bsp, "bsp"),
-        (LayoutMode::Stack, "stack"),
         (LayoutMode::MasterStack, "master_stack"),
         (LayoutMode::Scrolling, "scrolling"),
     ] {
@@ -250,10 +257,10 @@ fn restores_legacy_slots_and_atomically_installs_workspace_contents() {
     );
     for version in [None, Some(1), Some(2)] {
         let header = version.map(|v| format!("\"schema_version\":{v},")).unwrap_or_default();
-        let old = LEGACY_V2.replacen("\"schema_version\":2,", &header, 1);
+        let old = legacy_v2().replacen("\"schema_version\":2,", &header, 1);
         let mut loaded = LayoutEngine::deserialize_from_str(&old).unwrap();
         let id = loaded.workspaces.active_workspace(SpaceId::new(901)).unwrap();
-        assert_eq!(loaded.workspaces[id].layout_mode, LayoutMode::Stack);
+        assert_eq!(loaded.workspaces[id].layout_mode, LayoutMode::MasterStack);
         assert_eq!(loaded.workspaces[id].layout_state.all_layouts().count(), 2);
         assert_eq!(loaded.workspaces[id].last_focused(), Some(win(9, 2)));
         assert_eq!(tree(&loaded, id).len(), 4);
@@ -309,15 +316,15 @@ fn restores_legacy_slots_and_atomically_installs_workspace_contents() {
         "invalid floating frame",
     );
     assert_rejected(
-        &LEGACY_V2.replacen("((901),", "((902),", 1),
+        &legacy_v2().replacen("((901),", "((902),", 1),
         "invalid workspace layouts",
     );
     assert_rejected(
-        &LEGACY_V2.replacen("(idx:3,version:1)", "(idx:999999,version:1)", 1),
+        &legacy_v2().replacen("(idx:3,version:1)", "(idx:999999,version:1)", 1),
         "invalid workspace layouts",
     );
     assert_rejected(
-        &LEGACY_V2.replacen(
+        &legacy_v2().replacen(
             "selected_child:(idx:3,version:1)",
             "selected_child:(idx:999999,version:1)",
             1,
@@ -446,7 +453,7 @@ fn checkpoint_keeps_unavailable_tile_dormant_until_readmission() {
     let (ardia, mail) = (win(7, 1), win(8, 2));
     let (mut engine, mut store) = fresh(&settings, &[(space, "display")]);
     let workspace = ws(&engine, space, 0);
-    engine.switch_workspace_layout_mode(&store, space, workspace, LayoutMode::Traditional);
+    engine.switch_workspace_layout_mode(&store, space, workspace, LayoutMode::Bsp);
     open(&mut engine, &mut store, workspace, ardia);
     open(&mut engine, &mut store, workspace, mail);
     let screen = CGRect::new(CGPoint::ZERO, CGSize::new(1920.0, 1080.0));
@@ -488,12 +495,9 @@ fn startup_slots_stay_dormant_until_matched_and_admitted() {
     let space = SpaceId::new(900);
     let (first, saved, restarted) = (win(7, 1), win(8, 2), win(9, 3));
     for mode in [
-        LayoutMode::Traditional,
         LayoutMode::Bsp,
-        LayoutMode::Stack,
         LayoutMode::MasterStack,
         LayoutMode::Scrolling,
-        LayoutMode::Floating,
     ] {
         let (mut engine, mut store) = fresh(&settings, &[(space, "display")]);
         let workspace = ws(&engine, space, 0);
@@ -593,4 +597,28 @@ fn scrolling_checkpoint_preserves_selection_and_viewport_through_readmission() {
         );
         assert_eq!(frames(&mut engine), expected);
     }
+}
+
+#[test]
+fn a_file_with_a_removed_layout_is_dropped_and_a_fresh_bsp_layout_starts() {
+    assert_rejected(LEGACY_V2, "removed stack layout");
+    let settings = VirtualWorkspaceSettings::default();
+    let good = session(&settings, &[(SpaceId::new(900), "x", &[win(7, 1)])]);
+    LayoutEngine::deserialize_from_str(&good).unwrap();
+    for removed in ["traditional", "floating"] {
+        let file = good.replacen("layout_mode:bsp", &format!("layout_mode:{removed}"), 1);
+        assert_ne!(file, good);
+        assert_rejected(&file, &format!("removed {removed} layout"));
+        let legacy = format!("(kind:\"{removed}\",tiles:())");
+        assert_eq!(super::snapshot::removed_layout(&legacy), Some(removed));
+    }
+    // A window title that names a removed layout is not a layout.
+    let titled = good.replacen("title:Some(\"", "title:Some(\"layout_mode:stack ", 1);
+    assert_ne!(titled, good);
+    LayoutEngine::deserialize_from_str(&titled).unwrap();
+
+    let fresh = LayoutEngine::new(&settings, &LayoutSettings::default());
+    let workspace = fresh.workspaces.catalog().next().unwrap();
+    assert_eq!(fresh.workspaces[workspace].layout_mode, LayoutMode::Bsp);
+    assert!(!fresh.workspaces[workspace].floating);
 }

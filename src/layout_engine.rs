@@ -1,3 +1,4 @@
+// Modified in the Hajarat/rift fork, December 2026: three layouts (bsp, master_stack, scrolling) and a workspace floating flag.
 pub mod engine;
 mod floating;
 pub(crate) mod graph;
@@ -48,8 +49,7 @@ pub(crate) struct WindowDropRequest {
 }
 pub(crate) use systems::LayoutId;
 pub use systems::{
-    BspLayoutSystem, LayoutSystem, LayoutSystemKind, MasterStackLayoutSystem,
-    ScrollingLayoutSystem, StackLayoutSystem, TraditionalLayoutSystem,
+    BspLayoutSystem, LayoutSystem, LayoutSystemKind, MasterStackLayoutSystem, ScrollingLayoutSystem,
 };
 
 pub use crate::model::virtual_workspace::{VirtualWorkspaceId, WorkspaceStore};

@@ -1,3 +1,4 @@
+// Modified in the Hajarat/rift fork, December 2026: three layouts (bsp, master_stack, scrolling) and a workspace floating flag.
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -134,6 +135,9 @@ pub struct WorkspaceLayoutRule {
     pub workspace: WorkspaceSelector,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub layout: Option<LayoutMode>,
+    /// Every window of the workspace floats; the layout applies when this is turned off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub floating: Option<bool>,
     /// Ordered display UUIDs, names, or builtin/left/right/top/bottom selectors.
     /// The first eligible preference wins. Only applies when
     /// `mode = "global"`.
@@ -1353,28 +1357,6 @@ pub struct BaseLayoutSettings {
     pub window_insertion_point: Option<WindowInsertionPoint>,
 }
 
-#[derive(Serialize, Deserialize, Debug, PartialEq, Clone, ConfigSchema)]
-#[serde(deny_unknown_fields)]
-pub struct TraditionalLayoutSettings {
-    #[serde(flatten)]
-    #[setting(ignore)]
-    pub base: BaseLayoutSettings,
-    /// Use Sway-style sibling normalization when inserting nodes. New nodes receive the
-    /// average sibling weight instead of splitting the selected node's share.
-    #[serde(default = "yes")]
-    #[setting(label = "Keep windows equally sized")]
-    pub equalize_nodes: bool,
-}
-
-impl Default for TraditionalLayoutSettings {
-    fn default() -> Self {
-        Self {
-            base: BaseLayoutSettings::default(),
-            equalize_nodes: true,
-        }
-    }
-}
-
 #[derive(Serialize, Deserialize, Debug, PartialEq, Clone, Default, ConfigSchema)]
 #[serde(deny_unknown_fields)]
 pub struct BspLayoutSettings {
@@ -1405,10 +1387,11 @@ pub struct LayoutSettings {
     #[serde(default)]
     #[setting(ignore)]
     pub exit_fullscreen_on_move_focus: bool,
-    /// Traditional layout configuration
-    #[serde(default)]
+    /// Workspaces without a `floating` workspace rule start floating. Never written to the
+    /// file: an old `mode = "floating"` sets it while loading.
+    #[serde(skip)]
     #[setting(ignore)]
-    pub traditional: TraditionalLayoutSettings,
+    pub floating: bool,
     /// BSP layout configuration
     #[serde(default)]
     #[setting(ignore)]
@@ -1671,9 +1654,6 @@ pub enum StackDefaultOrientation {
 #[derive(Serialize, Deserialize, Debug, PartialEq, Clone, ConfigSchema)]
 #[serde(deny_unknown_fields)]
 pub struct StackSettings {
-    #[serde(flatten)]
-    #[setting(ignore)]
-    pub base: BaseLayoutSettings,
     /// Stack offset - how much each stacked window is offset (in pixels)
     /// With the enhanced stacking system, this creates meaningful visible edges
     /// for each window in the stack while the focused window remains fully visible.
@@ -1743,7 +1723,6 @@ pub struct GapOverride {
 impl Default for StackSettings {
     fn default() -> Self {
         Self {
-            base: BaseLayoutSettings::default(),
             stack_offset: default_stack_offset(),
             default_orientation: default_stack_orientation(),
         }
@@ -1809,12 +1788,9 @@ impl Settings {
 impl LayoutSettings {
     pub fn base_for(&self, mode: LayoutMode) -> &BaseLayoutSettings {
         match mode {
-            LayoutMode::Traditional => &self.traditional.base,
             LayoutMode::Bsp => &self.bsp.base,
-            LayoutMode::Stack => &self.stack.base,
             LayoutMode::MasterStack => &self.master_stack.base,
             LayoutMode::Scrolling => &self.scrolling.base,
-            LayoutMode::Floating => &self.base,
         }
     }
 

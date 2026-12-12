@@ -1,3 +1,4 @@
+// Modified in the Hajarat/rift fork, December 2026: three layouts (bsp, master_stack, scrolling) and a workspace floating flag.
 use std::collections::btree_map::Entry as BTreeEntry;
 use std::collections::hash_map::Entry;
 
@@ -77,6 +78,12 @@ impl PersistedLayout {
 
     /// Read and fully validate a layout file. Whatever fails here has touched no live state.
     pub(super) fn parse(buf: &str) -> anyhow::Result<Self> {
+        if let Some(layout) = removed_layout(buf) {
+            anyhow::bail!(
+                "the layout file uses the removed {layout} layout, so it is dropped; \
+                 Rift now arranges windows with bsp, master_stack or scrolling"
+            );
+        }
         let mut persisted: Self = match ron::from_str(buf) {
             Ok(persisted) => persisted,
             Err(original_error) => {
@@ -325,13 +332,79 @@ impl LayoutEngine {
     }
 }
 
+/// The layouts this fork removed. A file holding one of their trees cannot be turned into another
+/// layout's tree, so it is dropped whole rather than half restored.
+const REMOVED_LAYOUTS: [&str; 3] = ["traditional", "stack", "floating"];
+
+/// The removed layout a layout file names, outside its strings: `layout_mode:stack`,
+/// `layout_system:traditional(..)` or the legacy `(kind:"floating",..)`.
+pub(super) fn removed_layout(buf: &str) -> Option<&'static str> {
+    let bytes = buf.as_bytes();
+    let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let skip_space = |mut i: usize| {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        i
+    };
+    let ident_at = |i: usize| {
+        let end = (i..bytes.len()).find(|&j| !is_ident(bytes[j])).unwrap_or(bytes.len());
+        (&buf[i..end], end)
+    };
+    let removed = |name: &str| REMOVED_LAYOUTS.iter().copied().find(|removed| *removed == name);
+    let (mut i, mut in_string, mut escaped) = (0, false, false);
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_string {
+            match b {
+                _ if escaped => escaped = false,
+                b'\\' => escaped = true,
+                b'"' => in_string = false,
+                _ => {}
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'"' {
+            in_string = true;
+            i += 1;
+            continue;
+        }
+        if !is_ident(b) || (i > 0 && is_ident(bytes[i - 1])) {
+            i += 1;
+            continue;
+        }
+        let (word, end) = ident_at(i);
+        let colon = skip_space(end);
+        if bytes.get(colon) == Some(&b':') {
+            let value = skip_space(colon + 1);
+            match word {
+                "layout_mode" | "layout_system" => {
+                    if let Some(name) = removed(ident_at(value).0) {
+                        return Some(name);
+                    }
+                }
+                "kind" if i > 0 && bytes[i - 1] == b'(' && bytes.get(value) == Some(&b'"') => {
+                    let name = ident_at(value + 1).0;
+                    if bytes.get(value + 1 + name.len()) == Some(&b'"')
+                        && let Some(name) = removed(name)
+                    {
+                        return Some(name);
+                    }
+                }
+                _ => {}
+            }
+        }
+        i = end;
+    }
+    None
+}
+
 pub(super) fn migrate_legacy_layout_system_tags(input: &str) -> Option<String> {
-    const TAGS: [(&str, &str); 5] = [
-        ("(kind:\"traditional\",", "traditional(("),
+    const TAGS: [(&str, &str); 3] = [
         ("(kind:\"bsp\",", "bsp(("),
         ("(kind:\"master_stack\",", "master_stack(("),
         ("(kind:\"scrolling\",", "scrolling(("),
-        ("(kind:\"stack\",", "stack(("),
     ];
 
     let mut output = String::with_capacity(input.len());

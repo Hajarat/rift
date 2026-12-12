@@ -1,3 +1,4 @@
+// Modified in the Hajarat/rift fork, December 2026: three layouts (bsp, master_stack, scrolling) and a workspace floating flag.
 use std::sync::Arc;
 
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
@@ -270,6 +271,7 @@ pub(crate) struct WorkspaceLayoutQuerySnapshot {
     pub workspace_index: usize,
     pub is_active: bool,
     pub mode: LayoutMode,
+    pub floating: bool,
     pub selected_window: Option<WindowId>,
     pub container_tree: rift_protocol::ContainerTreeNode,
 }
@@ -282,7 +284,7 @@ impl LayoutEngine {
         request: crate::layout_engine::WindowDropRequest,
     ) -> bool {
         self.insertion_cursor = None;
-        if self.active_layout_mode_at(request.space) == LayoutMode::Floating {
+        if self.active_workspace_floating_at(request.space) {
             return false;
         }
         let Some((workspace, layout)) = self.workspaces.active_layout_for_space(request.space)
@@ -406,7 +408,7 @@ impl LayoutEngine {
     /// Return the visible logical tiles eligible for drag targeting.
     /// Hidden members of stacked/grouped containers are excluded.
     pub(crate) fn drop_scene_windows(&self, space: SpaceId, source: WindowId) -> Vec<WindowId> {
-        if self.active_layout_mode_at(space) == LayoutMode::Floating {
+        if self.active_workspace_floating_at(space) {
             return Vec::new();
         }
         let Some((workspace, layout)) = self.workspaces.active_layout_for_space(space) else {
@@ -420,18 +422,6 @@ impl LayoutEngine {
             }
         }
         windows
-    }
-
-    pub(crate) fn drop_action_override(
-        &self,
-        space: SpaceId,
-    ) -> Option<crate::layout_engine::WindowDropAction> {
-        let workspace = self.workspaces.active_workspace(space)?;
-        matches!(
-            self.workspaces[workspace].layout_system,
-            LayoutSystemKind::Stack(_)
-        )
-        .then_some(crate::layout_engine::WindowDropAction::Swap)
     }
 
     pub(crate) fn drop_preview_frame(
@@ -497,9 +487,6 @@ impl LayoutEngine {
             Direction::Down,
         ];
         directions.map(|direction| match baseline {
-            LayoutSystemKind::Traditional(system) => {
-                system.can_move_window(layout, source, direction)
-            }
             LayoutSystemKind::Bsp(system) => system.can_move_window(layout, source, direction),
             LayoutSystemKind::MasterStack(system) => {
                 system.can_move_window(layout, source, direction)
@@ -507,7 +494,6 @@ impl LayoutEngine {
             LayoutSystemKind::Scrolling(system) => {
                 system.can_move_window(layout, source, direction)
             }
-            LayoutSystemKind::Stack(_) | LayoutSystemKind::Floating(_) => false,
         })
     }
 
@@ -532,6 +518,7 @@ impl LayoutEngine {
             workspace_index,
             is_active: workspace_id == active,
             mode: workspace.layout_mode,
+            floating: workspace.floating,
             selected_window,
             container_tree,
         })
@@ -603,7 +590,7 @@ impl LayoutEngine {
         workspace_id: VirtualWorkspaceId,
         mode: LayoutMode,
     ) -> bool {
-        let (current_mode, selected_window, mut window_order) = {
+        let (selected_window, mut window_order) = {
             let Some(workspace) = self.workspaces.workspace_info(space, workspace_id) else {
                 return false;
             };
@@ -624,16 +611,9 @@ impl LayoutEngine {
                 .collect();
             hidden_windows.sort();
             ordered.extend(hidden_windows);
-            (workspace.layout_mode, selected, ordered)
+            (selected, ordered)
         };
         self.forget_native_layout_for_workspace(workspace_id);
-
-        if current_mode == LayoutMode::Floating || mode == LayoutMode::Floating {
-            for &wid in &window_order {
-                self.floating.remove_floating(wid);
-                self.floating_positions.remove_window(wid);
-            }
-        }
         window_order.retain(|wid| !self.floating.is_floating(*wid));
 
         if mode == LayoutMode::Scrolling && self.layout_settings.scrolling.preserve_window_sizes {
@@ -654,10 +634,6 @@ impl LayoutEngine {
             }
         }
 
-        if let LayoutSystemKind::Floating(system) = &mut workspace.layout_system {
-            system.spread_initial_windows();
-        }
-
         if let Some(selected) = selected_window.filter(|wid| !self.floating.is_floating(*wid)) {
             let _ = workspace.layout_system.focus(new_layout, Focus::Select(selected)).handled;
         }
@@ -665,10 +641,60 @@ impl LayoutEngine {
         if mode == LayoutMode::Scrolling {
             self.sync_scrolling_widths_for_space(space);
         }
-        if mode != LayoutMode::Floating {
-            self.retile_workspaces.insert(workspace_id);
-        }
+        self.retile_workspaces.insert(workspace_id);
 
+        true
+    }
+
+    /// Turn a workspace's floating flag on or off. On floats every window of the workspace; off
+    /// tiles every floating window of it into the workspace's layout again. Remembered floating
+    /// frames stay, so turning the flag back on puts each window where it was.
+    pub(crate) fn set_workspace_floating(
+        &mut self,
+        window_store: &WindowStore,
+        workspace_id: VirtualWorkspaceId,
+        floating: bool,
+    ) -> bool {
+        let Some(workspace) = self.workspaces.workspaces.get_mut(workspace_id) else {
+            return false;
+        };
+        if workspace.floating == floating {
+            return false;
+        }
+        workspace.floating = floating;
+        let space = workspace.space;
+        let mode = workspace.layout_mode;
+        let active = self.workspaces.active_workspace(space) == Some(workspace_id);
+        let layout = self.workspaces.active_layout(space, workspace_id);
+        self.forget_native_layout_for_workspace(workspace_id);
+        for wid in window_store.workspace_windows(workspace_id) {
+            if self.floating.is_floating(wid) == floating {
+                continue;
+            }
+            if floating {
+                self.workspaces[workspace_id].layout_system.update(WindowChange::Remove(wid));
+                self.floating.add_floating(wid);
+                if active {
+                    self.floating.add_active(space, wid.pid, wid);
+                }
+                continue;
+            }
+            self.floating.remove_floating(wid);
+            let Some(layout) = layout else { continue };
+            if mode == LayoutMode::Scrolling && self.layout_settings.scrolling.preserve_window_sizes
+            {
+                self.preserve_scrolling_window_width(window_store, wid);
+            }
+            let system = &mut self.workspaces[workspace_id].layout_system;
+            system.update(WindowChange::Add(layout, wid, None));
+            if window_store.is_temporarily_unavailable(wid) {
+                system.set_window_participation(wid, false);
+            }
+        }
+        if !floating && mode == LayoutMode::Scrolling {
+            self.sync_scrolling_widths_for_space(space);
+        }
+        self.retile_workspaces.insert(workspace_id);
         true
     }
 
@@ -796,7 +822,10 @@ impl LayoutEngine {
                 let index = self.workspaces.workspace_index(workspace.space, id)?;
                 Some((
                     id,
-                    self.workspaces.resolve_layout_mode_for_workspace(index, &workspace.name),
+                    (
+                        self.workspaces.resolve_layout_mode_for_workspace(index, &workspace.name),
+                        self.workspaces.resolve_floating_for_workspace(index, &workspace.name),
+                    ),
                 ))
             })
             .collect();
@@ -812,11 +841,16 @@ impl LayoutEngine {
                 continue;
             };
             let desired = self.workspaces.resolve_layout_mode_for_workspace(index, &workspace.name);
+            let floating = self.workspaces.resolve_floating_for_workspace(index, &workspace.name);
+            let previous = previous_modes.get(&id).copied();
             if !mode_changed
                 && workspace.layout_mode() != desired
-                && previous_modes.get(&id).is_some_and(|previous| *previous != desired)
+                && previous.is_some_and(|(previous, _)| previous != desired)
             {
                 self.switch_workspace_layout_mode(window_store, space, id, desired);
+            }
+            if !mode_changed && previous.is_some_and(|(_, previous)| previous != floating) {
+                self.set_workspace_floating(window_store, id, floating);
             }
         }
         for space in self.workspaces.initialized_spaces() {
@@ -836,10 +870,8 @@ impl LayoutEngine {
             .active_layout_for_space(space)
             .is_some_and(|(workspace, layout)| {
                 let system = &self.workspaces[workspace].layout_system;
-                matches!(
-                    system,
-                    LayoutSystemKind::Scrolling(_) | LayoutSystemKind::Floating(_)
-                ) || system.parent_of_selection_is_stacked(layout)
+                matches!(system, LayoutSystemKind::Scrolling(_))
+                    || system.parent_of_selection_is_stacked(layout)
             })
     }
 
@@ -1146,48 +1178,46 @@ impl LayoutEngine {
             };
 
         if is_floating {
-            let windows = self.active_floating_windows_in_workspace(window_store, space);
-            if matches!(direction, Direction::Left | Direction::Right)
-                && windows.len() > 1
-                && let Some(index) = windows.iter().position(|&w| Some(w) == previous)
-            {
-                let step = if direction == Direction::Left {
-                    windows.len() - 1
-                } else {
-                    1
-                };
-                return commit(
-                    self,
-                    window_store,
-                    current,
-                    windows[(index + step) % windows.len()],
-                    Vec::new(),
-                );
-            }
+            // A floating window moves focus by geometry, to floating and tiled windows alike.
             let tiled = visible(self, window_store, current);
-            return match tiled.first().copied() {
-                Some(window) => commit(self, window_store, current, window, tiled),
-                None => EventResponse::default(),
-            };
-        }
-
-        let system = &mut self.workspaces[ws_id].layout_system;
-        let focus = system.focus(layout, Focus::Direction(direction));
-        if let Some(window) = self.filter_active_workspace_window(window_store, space, focus.window)
-        {
-            let raise = self.filter_active_workspace_windows(window_store, space, focus.raise);
-            return commit(self, window_store, current, window, raise);
-        }
-        if let Some(window) = previous {
-            self.workspaces[ws_id].layout_system.focus(layout, Focus::Select(window));
-        }
-        if matches!(direction, Direction::Left | Direction::Right)
-            && matches!(
-                self.workspaces[ws_id].layout_system,
-                LayoutSystemKind::Scrolling(_)
-            )
-        {
-            return EventResponse::default();
+            let frame = |window: WindowId| window_store.window(window).map(|w| w.frame_monotonic);
+            let candidates: Vec<_> = self
+                .active_floating_windows_in_workspace(window_store, space)
+                .into_iter()
+                .chain(tiled.iter().copied())
+                .filter(|&window| Some(window) != previous)
+                .filter_map(|window| Some((window, frame(window)?)))
+                .collect();
+            if let Some(window) = previous.and_then(frame).and_then(|source| {
+                crate::layout_engine::floating::directional_window(source, candidates, direction)
+            }) {
+                let raise = if tiled.contains(&window) {
+                    tiled
+                } else {
+                    Vec::new()
+                };
+                return commit(self, window_store, current, window, raise);
+            }
+        } else {
+            let system = &mut self.workspaces[ws_id].layout_system;
+            let focus = system.focus(layout, Focus::Direction(direction));
+            if let Some(window) =
+                self.filter_active_workspace_window(window_store, space, focus.window)
+            {
+                let raise = self.filter_active_workspace_windows(window_store, space, focus.raise);
+                return commit(self, window_store, current, window, raise);
+            }
+            if let Some(window) = previous {
+                self.workspaces[ws_id].layout_system.focus(layout, Focus::Select(window));
+            }
+            if matches!(direction, Direction::Left | Direction::Right)
+                && matches!(
+                    self.workspaces[ws_id].layout_system,
+                    LayoutSystemKind::Scrolling(_)
+                )
+            {
+                return EventResponse::default();
+            }
         }
 
         if let Some(destination) =
@@ -1207,6 +1237,9 @@ impl LayoutEngine {
                 self.workspaces[ws].layout_system.focus(layout, Focus::Select(window));
                 return commit(self, window_store, target, window, raise);
             }
+        }
+        if is_floating {
+            return EventResponse::default();
         }
 
         let fallback = self
@@ -1614,11 +1647,8 @@ impl LayoutEngine {
         let active_space_before = self.projected_space_in(assigned_workspace, wid);
         let mut inserted = false;
 
-        if matches!(
-            self.workspaces[assigned_workspace].layout_system,
-            LayoutSystemKind::Floating(_)
-        ) {
-            self.floating.remove_floating(wid);
+        if self.workspaces[assigned_workspace].floating {
+            self.floating.add_floating(wid);
         }
         let should_be_floating = self.floating.is_floating(wid);
         let resumed = self.workspaces[assigned_workspace]
@@ -2109,13 +2139,9 @@ impl LayoutEngine {
                     app_rule_outcome,
                 );
 
-                // Workspace policy owns floating behavior without a global flag.
-                // Rule reapplication must not remove these windows from their groups.
-                if matches!(
-                    self.workspaces[target_workspace].layout_system,
-                    LayoutSystemKind::Floating(_)
-                ) {
-                    self.floating.remove_floating(wid);
+                // A floating workspace floats every window, whatever its rule says.
+                if self.workspaces[target_workspace].floating {
+                    self.floating.add_floating(wid);
                 }
                 let should_float = self.floating.is_floating(wid);
                 let relocated = source_workspace
@@ -2299,10 +2325,7 @@ impl LayoutEngine {
                     self.workspaces.set_last_focused_window(space, ws_id, Some(wid));
                     return EventResponse {
                         changed: selection_changed
-                            && matches!(
-                                self.active_layout_mode_at(space),
-                                LayoutMode::Scrolling | LayoutMode::Floating
-                            ),
+                            && self.active_layout_mode_at(space) == LayoutMode::Scrolling,
                         ..EventResponse::default()
                     };
                 } else {
@@ -2377,6 +2400,8 @@ impl LayoutEngine {
                 | LayoutCommand::SwitchToLastWorkspace
                 | LayoutCommand::CreateWorkspace
                 | LayoutCommand::SetWorkspaceLayout { .. }
+                | LayoutCommand::ToggleWorkspaceFloating
+                | LayoutCommand::SetWorkspaceFloating { .. }
                 | LayoutCommand::SnapStrip
                 | LayoutCommand::CenterSelection
                 | LayoutCommand::RotateMasterStackNext
@@ -2438,8 +2463,8 @@ impl LayoutEngine {
             if let Some(window) = self.focused_window {
                 window_store.clear_floating_display_geometry(window);
             }
-            if space.is_some_and(|space| self.active_layout_mode_at(space) == LayoutMode::Floating)
-            {
+            // Every window of a floating workspace floats.
+            if space.is_some_and(|space| self.active_workspace_floating_at(space)) {
                 return EventResponse::default();
             }
             let Some(wid) = self.focused_window else {
@@ -2620,11 +2645,7 @@ impl LayoutEngine {
             }
             LayoutCommand::NextWindow | LayoutCommand::PrevWindow => {
                 let forward = matches!(command, LayoutCommand::NextWindow);
-                let windows = if let LayoutSystemKind::Floating(system) =
-                    &mut self.workspaces[workspace_id].layout_system
-                {
-                    system.cycle_windows(layout)
-                } else if is_floating {
+                let windows = if is_floating {
                     self.active_floating_windows_in_workspace(window_store, space)
                 } else {
                     self.filter_active_workspace_windows(
@@ -2711,16 +2732,9 @@ impl LayoutEngine {
                     ..EventResponse::default()
                 };
                 if !changed && let Some((space, target_workspace, _)) = adjacent {
-                    let mut windows = self.workspaces[workspace_id]
+                    let windows = self.workspaces[workspace_id]
                         .layout_system
                         .windows(layout, WindowQuery::Selection);
-                    let target_system = &self.workspaces[target_workspace].layout_system;
-                    // Preserve subtree order when the destination prepends members.
-                    if matches!(target_system, LayoutSystemKind::Traditional(_))
-                        && matches!(direction, Direction::Right | Direction::Down)
-                    {
-                        windows.reverse();
-                    }
                     for wid in windows {
                         if self.relocate_window_to_workspace(
                             window_store,
@@ -2749,6 +2763,8 @@ impl LayoutEngine {
             | LayoutCommand::SwitchToWorkspace(_)
             | LayoutCommand::MoveWindowToWorkspace { .. }
             | LayoutCommand::SetWorkspaceLayout { .. }
+            | LayoutCommand::ToggleWorkspaceFloating
+            | LayoutCommand::SetWorkspaceFloating { .. }
             | LayoutCommand::CreateWorkspace
             | LayoutCommand::SwitchToLastWorkspace => EventResponse::default(),
             LayoutCommand::JoinWindow(_)
@@ -2973,15 +2989,6 @@ impl LayoutEngine {
             self.retile_workspaces.remove(&active_workspace_id);
             if let Some(layout) = self.workspaces.active_layout(space, active_workspace_id) {
                 let constraints = &self.window_layout_constraints.windows;
-                if let LayoutSystemKind::Floating(system) =
-                    &mut self.workspaces[active_workspace_id].layout_system
-                {
-                    system.initialize_frames(layout, screen, constraints, &|wid| {
-                        get_window_frame(wid).filter(|frame| {
-                            !HiddenWindowPlacement::is_hidden(parking, *frame, all_screens)
-                        })
-                    });
-                }
                 let system = &self.workspaces[active_workspace_id].layout_system;
                 let frames = groups.and_then(|groups| {
                     let offset = self.layout_settings.stack.stack_offset;
@@ -3041,7 +3048,20 @@ impl LayoutEngine {
 
             let floating_windows = self.active_floating_windows_in_workspace(window_store, space);
             for wid in floating_windows {
-                let frame = floating_frame(wid, positions.get(&wid).copied());
+                let remembered = positions
+                    .get(&wid)
+                    .copied()
+                    .filter(|rect| !HiddenWindowPlacement::is_hidden(parking, *rect, all_screens));
+                let frame = remembered.unwrap_or_else(|| {
+                    let size =
+                        get_window_frame(wid).map_or(CGSize::new(500.0, 500.0), |frame| frame.size);
+                    let taken: Vec<_> = positions
+                        .iter()
+                        .filter(|(window, _)| self.floating.is_floating(**window))
+                        .map(|(_, frame)| frame.origin)
+                        .collect();
+                    crate::layout_engine::floating::cascade_frame(screen, size, &taken)
+                });
                 positions.insert(wid, frame);
                 self.floating_positions.store(active_workspace_id, wid, frame);
             }
@@ -3072,7 +3092,6 @@ impl LayoutEngine {
                 if workspace.space == space
                     && self.retile_workspaces.remove(&id)
                     && window_store.workspace_window_count(id) != 0
-                    && !matches!(workspace.layout_system, LayoutSystemKind::Floating(_))
                 {
                     tile_sizes.extend(
                         self.calculate_workspace_layout(space, id, screen, gaps, stack_line)
@@ -3437,10 +3456,17 @@ impl LayoutEngine {
             LayoutCommand::SwitchToLastWorkspace => {
                 self.switch_to_previous_workspace(window_store, context)
             }
-            LayoutCommand::SetWorkspaceLayout { workspace, mode } => {
+            LayoutCommand::SetWorkspaceLayout { .. }
+            | LayoutCommand::SetWorkspaceFloating { .. }
+            | LayoutCommand::ToggleWorkspaceFloating => {
+                let workspace = match command {
+                    LayoutCommand::SetWorkspaceLayout { workspace, .. }
+                    | LayoutCommand::SetWorkspaceFloating { workspace, .. } => *workspace,
+                    _ => None,
+                };
                 let workspace_id = if let Some(index) = workspace {
                     self.workspaces
-                        .resolve_workspace(context, &WorkspaceSelector::Index(*index))
+                        .resolve_workspace(context, &WorkspaceSelector::Index(index))
                         .map(|target| target.id)
                 } else {
                     self.workspaces.active_workspace(space)
@@ -3450,7 +3476,23 @@ impl LayoutEngine {
                 };
                 let space = self.workspaces[workspace_id].space;
 
-                if !self.switch_workspace_layout_mode(window_store, space, workspace_id, *mode) {
+                let changed = match *command {
+                    // Choosing a tiling layout tiles the workspace again.
+                    LayoutCommand::SetWorkspaceLayout { mode, .. } => {
+                        let unfloated =
+                            self.set_workspace_floating(window_store, workspace_id, false);
+                        self.switch_workspace_layout_mode(window_store, space, workspace_id, mode)
+                            || unfloated
+                    }
+                    LayoutCommand::SetWorkspaceFloating { floating, .. } => {
+                        self.set_workspace_floating(window_store, workspace_id, floating)
+                    }
+                    _ => {
+                        let floating = !self.workspaces[workspace_id].floating;
+                        self.set_workspace_floating(window_store, workspace_id, floating)
+                    }
+                };
+                if !changed {
                     return EventResponse::default();
                 }
 
@@ -3792,10 +3834,8 @@ impl LayoutEngine {
             return false;
         }
 
-        let source_floating_layout =
-            matches!(source_workspace.layout_system, LayoutSystemKind::Floating(_));
-        let target_floating_layout =
-            matches!(target_workspace.layout_system, LayoutSystemKind::Floating(_));
+        let source_floating_layout = source_workspace.floating;
+        let target_floating_layout = target_workspace.floating;
         let directional = match policy {
             WindowRelocation::Directional(direction) => Some(direction),
             _ => None,
@@ -3824,8 +3864,9 @@ impl LayoutEngine {
             self.retile_workspaces.insert(source);
         }
         self.workspaces[source].layout_system.update(WindowChange::Remove(window));
-        let project_as_floating = directional.is_none() && was_floating && !target_floating_layout;
-        if directional.is_none() {
+        // A floating workspace floats whatever arrives, also by a directional move.
+        let project_as_floating = target_floating_layout || (directional.is_none() && was_floating);
+        if directional.is_none() || project_as_floating {
             self.floating.remove_active_for_window(window);
             if project_as_floating {
                 self.floating.add_floating(window);
@@ -3893,9 +3934,13 @@ impl LayoutEngine {
 
     pub fn is_window_floating(&self, window_id: WindowId) -> bool {
         self.floating.is_floating(window_id)
-            || self.workspaces.workspaces.values().any(|ws| {
-                matches!(&ws.layout_system, LayoutSystemKind::Floating(system) if system.contains_floating_window(window_id))
-            })
+    }
+
+    /// Whether the active workspace on `space` floats every window.
+    pub fn active_workspace_floating_at(&self, space: SpaceId) -> bool {
+        self.workspaces
+            .active_workspace(space)
+            .is_some_and(|id| self.workspaces[id].floating)
     }
 
     /// Requested geometry is presentation intent, never native membership evidence.
@@ -3921,10 +3966,6 @@ impl LayoutEngine {
         window: WindowId,
         frame: CGRect,
     ) {
-        if let LayoutSystemKind::Floating(system) = &mut self.workspaces[workspace].layout_system {
-            system.store_frame(window, frame);
-            return;
-        }
         self.floating_positions.store(workspace, window, frame);
     }
 
@@ -3933,9 +3974,6 @@ impl LayoutEngine {
         workspace: VirtualWorkspaceId,
         window: WindowId,
     ) -> Option<CGRect> {
-        if let LayoutSystemKind::Floating(system) = &self.workspaces[workspace].layout_system {
-            return system.frame(window);
-        }
         self.floating_positions.get(workspace, window)
     }
 
@@ -4024,7 +4062,7 @@ mod tests {
     use crate::common::config::{
         LayoutMode, LayoutSettings, VirtualWorkspaceSettings, WorkspaceSelector,
     };
-    use crate::layout_engine::systems::{Focus, WindowQuery};
+    use crate::layout_engine::systems::WindowQuery;
 
     #[test]
     fn bsp_admissions_advance_insertion_while_native_focus_stays_put() {
@@ -4068,9 +4106,7 @@ mod tests {
     #[test]
     fn simultaneous_suspensions_keep_workspace_owners_through_inactive_returns_and_mode_changes() {
         for mode in [
-            LayoutMode::Traditional,
             LayoutMode::Bsp,
-            LayoutMode::Stack,
             LayoutMode::MasterStack,
             LayoutMode::Scrolling,
         ] {
@@ -4125,7 +4161,7 @@ mod tests {
             );
             assert!(!engine.workspaces[other].layout_system.window_participates(windows[1]));
             let next_mode = if mode == LayoutMode::Bsp {
-                LayoutMode::Traditional
+                LayoutMode::MasterStack
             } else {
                 LayoutMode::Bsp
             };
@@ -4191,135 +4227,6 @@ mod tests {
     }
 
     #[test]
-    fn move_node_crosses_display_edge_and_enters_at_near_edge() {
-        for direction in [
-            Direction::Left,
-            Direction::Right,
-            Direction::Up,
-            Direction::Down,
-        ] {
-            for stacked in [false, true] {
-                let mut engine = test_engine();
-                let mut store = WindowStore::default();
-                let source = SpaceId::new(1);
-                let target = SpaceId::new(2);
-                let size = CGSize::new(1000.0, 1000.0);
-                let moving = WindowId::new(1, 2);
-                for (space, ids) in [(source, vec![1, 2]), (target, vec![3, 4, 5])] {
-                    for &idx in &ids {
-                        store.insert_window(WindowId::new(1, idx), live_window(size));
-                    }
-                    let _ = engine.handle_event(&mut store, LayoutEvent::SpaceExposed(space, size));
-                    let _ = engine.handle_event(
-                        &mut store,
-                        LayoutEvent::windows_observed(
-                            space,
-                            1,
-                            ids.into_iter()
-                                .map(|idx| window_layout_info(WindowId::new(1, idx), size))
-                                .collect(),
-                            None,
-                        ),
-                    );
-                    let (ws, layout) = engine.workspaces.active_layout_for_space(space).unwrap();
-                    let LayoutSystemKind::Traditional(system) =
-                        &mut engine.workspaces[ws].layout_system
-                    else {
-                        panic!("expected traditional layout");
-                    };
-                    if stacked {
-                        system
-                            .edit(
-                                layout,
-                                LayoutEdit::Group(GroupEdit::Stack(
-                                    crate::common::config::StackDefaultOrientation::Vertical,
-                                )),
-                            )
-                            .discard();
-                    } else if matches!(direction, Direction::Up | Direction::Down) {
-                        assert!(system.edit(layout, LayoutEdit::ToggleOrientation).changed());
-                    }
-                    // Select the far side on the destination, so selection-based insertion is wrong.
-                    let selected = if space == source {
-                        moving
-                    } else {
-                        WindowId::new(1, 5)
-                    };
-                    system.focus(layout, Focus::Select(selected)).handled;
-                    if space == source
-                        && (direction == Direction::Up
-                            || (direction == Direction::Left && !stacked))
-                    {
-                        system.focus(layout, Focus::Select(WindowId::new(1, 1))).handled;
-                    }
-                }
-                let moving =
-                    if direction == Direction::Up || (direction == Direction::Left && !stacked) {
-                        WindowId::new(1, 1)
-                    } else {
-                        moving
-                    };
-                let _ = engine.handle_event(&mut store, LayoutEvent::WindowFocused(source, moving));
-                let offset = match direction {
-                    Direction::Left => CGPoint::new(-1000.0, 0.0),
-                    Direction::Right => CGPoint::new(1000.0, 0.0),
-                    Direction::Up => CGPoint::new(0.0, -1000.0),
-                    Direction::Down => CGPoint::new(0.0, 1000.0),
-                };
-                let centers = HashMap::from_iter([
-                    (source, test_display_frame(CGPoint::new(0.0, 0.0))),
-                    (target, test_display_frame(offset)),
-                ]);
-                let _ = engine.handle_command(
-                    &mut store,
-                    Some(source),
-                    &[source, target],
-                    &centers,
-                    LayoutCommand::MoveNode(direction),
-                );
-                let (source_ws, source_layout) =
-                    engine.workspaces.active_layout_for_space(source).unwrap();
-                let (target_ws, target_layout) =
-                    engine.workspaces.active_layout_for_space(target).unwrap();
-                assert!(
-                    !engine.workspaces[source_ws]
-                        .layout_system
-                        .contains_window(source_layout, moving),
-                    "{direction:?}, stacked={stacked}"
-                );
-                assert!(
-                    engine.workspaces[target_ws]
-                        .layout_system
-                        .contains_window(target_layout, moving)
-                );
-                let gaps = engine.layout_settings.gaps.clone();
-                let frames: HashMap<_, _> = engine
-                    .calculate_layout(
-                        target,
-                        CGRect::new(CGPoint::new(0.0, 0.0), size),
-                        &gaps,
-                        Default::default(),
-                    )
-                    .into_iter()
-                    .collect();
-                for other in [3, 4, 5].map(|idx| WindowId::new(1, idx)) {
-                    let a = frames[&moving];
-                    let b = frames[&other];
-                    assert!(
-                        match direction {
-                            Direction::Right => a.max().x <= b.min().x,
-                            Direction::Left => a.min().x >= b.max().x,
-                            Direction::Down => a.max().y <= b.min().y,
-                            Direction::Up => a.min().y >= b.max().y,
-                        },
-                        "{direction:?}, stacked={stacked}: {a:?} vs {b:?}"
-                    );
-                }
-            }
-        }
-    }
-
-    #[test]
     fn observing_one_window_cannot_rewrite_sibling_topology() {
         let mut window_store = WindowStore::default();
         let mut engine = test_engine();
@@ -4370,11 +4277,9 @@ mod tests {
         use crate::layout_engine::{WindowDropAction, WindowDropRequest};
 
         for mode in [
-            LayoutMode::Traditional,
             LayoutMode::Bsp,
             LayoutMode::MasterStack,
             LayoutMode::Scrolling,
-            LayoutMode::Stack,
         ] {
             for action in [
                 WindowDropAction::Swap,

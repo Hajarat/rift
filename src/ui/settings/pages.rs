@@ -1,3 +1,4 @@
+// Modified in the Hajarat/rift fork, December 2026: three layouts (bsp, master_stack, scrolling) and a workspace floating flag.
 use cgs::app::Application;
 use cgs::collection::SettingsList;
 use cgs::controls::{
@@ -604,31 +605,25 @@ pub(super) fn layout_options(ui: Ui, model: &Rc<Model>, mode: LayoutMode) -> Pag
     }
     let mut page = VStack::new(&ui).spacing(12.0);
     let section = match mode {
-        LayoutMode::Traditional => f
-            .fields(
-                options(),
-                &["equalize_nodes"],
-                |s| &s.settings.layout.traditional,
-                |s| &mut s.settings.layout.traditional,
-            )
-            .row(insertion_point!(traditional)),
-        LayoutMode::Bsp => f
-            .fields(
-                options(),
-                &["split_by_aspect_ratio"],
-                |s| &s.settings.layout.bsp,
-                |s| &mut s.settings.layout.bsp,
-            )
-            .row(insertion_point!(bsp))
-            .row(aspect_ratio(&mut f)),
-        LayoutMode::Stack => f
-            .fields(
-                options(),
+        LayoutMode::Bsp => {
+            page = page.push(
+                f.fields(
+                    options(),
+                    &["split_by_aspect_ratio"],
+                    |s| &s.settings.layout.bsp,
+                    |s| &mut s.settings.layout.bsp,
+                )
+                .row(insertion_point!(bsp))
+                .row(aspect_ratio(&mut f)),
+            );
+            // Stacked groups inside a BSP tree.
+            f.fields(
+                subsection("Stacked windows"),
                 &["stack_offset", "default_orientation"],
                 |s| &s.settings.layout.stack,
                 |s| &mut s.settings.layout.stack,
             )
-            .row(insertion_point!(stack)),
+        }
         LayoutMode::MasterStack => {
             let master = options().row(
                 f.percentage(
@@ -721,7 +716,6 @@ pub(super) fn layout_options(ui: Ui, model: &Rc<Model>, mode: LayoutMode) -> Pag
             page = page.push(navigation);
             subsection("Window placement").row(insertion_point!(scrolling))
         }
-        LayoutMode::Floating => return f.finish(page),
     };
     let page = page.push(section);
     alignment.apply();

@@ -1,3 +1,4 @@
+// Modified in the Hajarat/rift fork, December 2026: three layouts (bsp, master_stack, scrolling) and a workspace floating flag.
 use std::path::PathBuf;
 
 use serde::Deserialize;
@@ -115,9 +116,8 @@ fn layout_insertion_point_supports_global_default_and_per_mode_override() {
         r#"
                 window_insertion_point = "end_of_tree"
 
-                [traditional]
+                [bsp]
                 window_insertion_point = "next_to_selection"
-                equalize_nodes = true
 
                 [scrolling]
                 animate = false
@@ -126,14 +126,13 @@ fn layout_insertion_point_supports_global_default_and_per_mode_override() {
     .unwrap();
 
     assert_eq!(
-        settings.window_insertion_point_for(LayoutMode::Traditional),
+        settings.window_insertion_point_for(LayoutMode::Bsp),
         WindowInsertionPoint::NextToSelection
     );
     assert_eq!(
-        settings.window_insertion_point_for(LayoutMode::Bsp),
+        settings.window_insertion_point_for(LayoutMode::Scrolling),
         WindowInsertionPoint::EndOfTree
     );
-    assert!(settings.traditional.equalize_nodes);
     assert_eq!(settings.scrolling.animate, Some(false));
 }
 
@@ -715,6 +714,7 @@ fn typed_collections_keep_source_aliases_and_inline_commands() {
                 ..Default::default()
             });
             source.virtual_workspaces.workspace_rules.push(WorkspaceLayoutRule {
+                floating: None,
                 workspace: WorkspaceSelector::Index(1),
                 layout: Some(LayoutMode::Scrolling),
                 display: None,
@@ -803,11 +803,13 @@ fn workspace_resize_cleans_removed_assignments_and_preserves_valid_rules() {
     settings.default_workspace = 2;
     settings.workspace_rules = vec![
         WorkspaceLayoutRule {
+            floating: None,
             workspace: WorkspaceSelector::Name("three".into()),
-            layout: Some(LayoutMode::Stack),
+            layout: Some(LayoutMode::MasterStack),
             display: None,
         },
         WorkspaceLayoutRule {
+            floating: None,
             workspace: WorkspaceSelector::Index(0),
             layout: Some(LayoutMode::Bsp),
             display: None,
@@ -1239,4 +1241,146 @@ fn replacing_shortcuts_is_atomic_and_scoped_to_the_reviewed_mode() {
     let reopened = ConfigDocument::parse(&edited.document.to_string()).unwrap().source().unwrap();
     assert_eq!(reopened.keys, source.keys);
     assert_eq!(reopened.binding_modes, source.binding_modes);
+}
+
+/// A config's runtime parts that removed layouts can reach, to compare a migrated config with
+/// one written the new way.
+fn layout_parts(text: &str) -> (Config, Vec<String>) {
+    (Config::parse(text).unwrap(), removed_layout_warnings(text))
+}
+
+fn assert_same_bindings(old: &Config, new: &str) {
+    let new = Config::parse(new).unwrap();
+    assert_eq!(old.keys, new.keys);
+    assert_eq!(old.binding_mode_specs, new.binding_mode_specs);
+}
+
+#[test]
+fn removed_layouts_fall_back_to_bsp_with_one_warning_each() {
+    for removed in ["traditional", "stack"] {
+        let (config, warnings) =
+            layout_parts(&format!("[settings]\n[settings.layout]\nmode = \"{removed}\"\n"));
+        assert_eq!(config.settings.layout.mode, LayoutMode::Bsp);
+        assert!(!config.settings.layout.floating);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].starts_with("line 3: ") && warnings[0].contains(removed));
+
+        let (config, warnings) = layout_parts(&format!(
+            "[virtual_workspaces]\nworkspace_rules = [\n  {{ workspace = 1 }},\n  {{ workspace = 2, layout = \"{removed}\" }},\n]\n"
+        ));
+        let rules = &config.virtual_workspaces.workspace_rules;
+        assert_eq!(
+            (rules[1].layout, rules[1].floating),
+            (Some(LayoutMode::Bsp), None)
+        );
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].starts_with("line 4: ") && warnings[0].contains(removed));
+
+        let (config, warnings) = layout_parts(&format!(
+            "[[virtual_workspaces.workspace_rules]]\nworkspace = 0\nlayout = \"{removed}\"\n"
+        ));
+        assert_eq!(
+            config.virtual_workspaces.workspace_rules[0].layout,
+            Some(LayoutMode::Bsp)
+        );
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].starts_with("line 3: "));
+
+        let bindings = |mode: &str| {
+            format!(
+                "[keys]\n\"Alt + 1\" = {{ set_workspace_layout = {{ mode = \"{mode}\" }} }}\n\
+                 \"Alt + 2\" = [\"next_window\", {{ set_workspace_layout = {{ workspace = 2, mode = \"{mode}\" }} }}]\n\
+                 [binding_modes.resize]\n\"Alt + 3\" = {{ set_workspace_layout = {{ mode = \"{mode}\" }} }}\n"
+            )
+        };
+        let (config, warnings) = layout_parts(&bindings(removed));
+        assert_same_bindings(&config, &bindings("bsp"));
+        assert_eq!(warnings.len(), 3, "{warnings:?}");
+        for (warning, line) in warnings.iter().zip(["line 2: ", "line 3: ", "line 5: "]) {
+            assert!(
+                warning.starts_with(line) && warning.contains(removed),
+                "{warning}"
+            );
+        }
+    }
+}
+
+#[test]
+fn floating_layout_becomes_the_workspace_flag() {
+    let (config, warnings) = layout_parts("[settings.layout]\nmode = \"floating\"\n");
+    assert_eq!(config.settings.layout.mode, LayoutMode::Bsp);
+    assert!(config.settings.layout.floating);
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(warnings[0].starts_with("line 2: "));
+
+    let (config, warnings) = layout_parts(
+        "[virtual_workspaces]\nworkspace_rules = [{ workspace = \"three\", layout = \"floating\" }]\n",
+    );
+    let rule = &config.virtual_workspaces.workspace_rules[0];
+    assert_eq!((rule.layout, rule.floating), (None, Some(true)));
+    assert!(!config.settings.layout.floating);
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(warnings[0].starts_with("line 2: "));
+
+    let (config, warnings) = layout_parts(
+        "[keys]\n\"Alt + 1\" = { set_workspace_layout = { mode = \"floating\" } }\n\
+         \"Alt + 2\" = { set_workspace_layout = { workspace = 2, mode = \"floating\" } }\n",
+    );
+    assert_same_bindings(
+        &config,
+        "[keys]\n\"Alt + 1\" = { set_workspace_floating = { floating = true } }\n\
+         \"Alt + 2\" = { set_workspace_floating = { workspace = 2, floating = true } }\n",
+    );
+    assert_eq!(warnings.len(), 2, "{warnings:?}");
+
+    // Current layouts and the flag written the new way raise nothing.
+    let (config, warnings) = layout_parts(
+        "[settings.layout]\nmode = \"master_stack\"\n[virtual_workspaces]\n\
+         workspace_rules = [{ workspace = 1, layout = \"scrolling\", floating = true }]\n\
+         [keys]\n\"Alt + 1\" = \"toggle_workspace_floating\"\n",
+    );
+    assert_eq!(config.settings.layout.mode, LayoutMode::MasterStack);
+    assert_eq!(config.virtual_workspaces.workspace_rules[0].floating, Some(true));
+    assert!(warnings.is_empty(), "{warnings:?}");
+}
+
+#[test]
+fn removed_layout_settings_are_ignored_with_a_warning() {
+    let text = "[settings.layout]\nmode = \"bsp\"\n\n[settings.layout.traditional]\n\
+                equalize_nodes = true\nwindow_insertion_point = \"end_of_tree\"\n\n\
+                [settings.layout.stack]\nstack_offset = 30.0\nwindow_insertion_point = \"end_of_tree\"\n";
+    let (config, warnings) = layout_parts(text);
+    assert_eq!(config.settings.layout.stack.stack_offset, 30.0);
+    assert_eq!(warnings.len(), 2, "{warnings:?}");
+    assert!(warnings[0].starts_with("line 4: ") && warnings[0].contains("traditional"));
+    assert!(warnings[1].starts_with("line 10: ") && warnings[1].contains("stack"));
+}
+
+#[test]
+fn hassans_setup_config_loads_unchanged() {
+    const SETUP: &str = include_str!("../../../setup/rift/config.toml");
+    let (config, warnings) = layout_parts(SETUP);
+    assert!(config.validate().is_empty(), "{:?}", config.validate());
+    assert!(warnings.is_empty(), "{warnings:?}");
+
+    // The file as it was before the layout cut, which a symlinked install still reads until
+    // this change lands.
+    const RULE: &str = r#"{ floating = true, workspace = "three" }"#;
+    const TOGGLE: &str = r#""Ctrl + Alt + Space" = "toggle_workspace_floating""#;
+    assert!(SETUP.contains(RULE) && SETUP.contains(TOGGLE));
+    let before = SETUP
+        .replace(RULE, r#"{ layout = "floating", workspace = "three" }"#)
+        .replace(
+            TOGGLE,
+            r#""Ctrl + Alt + Space" = { exec = ["/bin/bash", "-c", "/opt/homebrew/bin/rift-cli execute workspace set-layout floating"] }"#,
+        )
+        + "\n[settings.layout.traditional]\nequalize_nodes = true\n";
+    let (old, warnings) = layout_parts(&before);
+    assert!(old.validate().is_empty(), "{:?}", old.validate());
+    assert_eq!(warnings.len(), 2, "{warnings:?}");
+    assert_eq!(
+        old.virtual_workspaces.workspace_rules,
+        config.virtual_workspaces.workspace_rules
+    );
+    assert_eq!(old.settings.layout, config.settings.layout);
 }

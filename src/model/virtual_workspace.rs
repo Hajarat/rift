@@ -1,3 +1,4 @@
+// Modified in the Hajarat/rift fork, December 2026: three layouts (bsp, master_stack, scrolling) and a workspace floating flag.
 use objc2_core_foundation::CGSize;
 use serde::{Deserialize, Serialize};
 use slotmap::{Key, SlotMap, new_key_type};
@@ -236,6 +237,10 @@ pub struct VirtualWorkspace {
     pub layout_system: LayoutSystemKind,
     #[serde(default)]
     pub layout_mode: LayoutMode,
+    /// Every window of the workspace floats. The tiling layout above stays and takes the
+    /// windows back when the flag is turned off.
+    #[serde(default)]
+    pub floating: bool,
     #[serde(default)]
     pub(crate) layout_state: WorkspaceLayoutState,
 }
@@ -245,7 +250,12 @@ fn default_layout_system_kind() -> LayoutSystemKind {
 }
 
 impl VirtualWorkspace {
-    fn new(name: String, space: SpaceId, mode: LayoutMode, settings: &LayoutSettings) -> Self {
+    fn new(
+        name: String,
+        space: SpaceId,
+        (mode, floating): (LayoutMode, bool),
+        settings: &LayoutSettings,
+    ) -> Self {
         let layout_system = Self::create_layout_system(mode, settings);
         Self {
             name,
@@ -257,6 +267,7 @@ impl VirtualWorkspace {
             last_focused: None,
             layout_system,
             layout_mode: mode,
+            floating,
             layout_state: WorkspaceLayoutState::default(),
         }
     }
@@ -281,10 +292,7 @@ impl VirtualWorkspace {
 
     pub fn create_layout_system(mode: LayoutMode, settings: &LayoutSettings) -> LayoutSystemKind {
         let mut system = match mode {
-            LayoutMode::Traditional => systems::TraditionalLayoutSystem::default().into(),
-            LayoutMode::Floating => systems::FloatingLayoutSystem::default().into(),
             LayoutMode::Bsp => systems::BspLayoutSystem::default().into(),
-            LayoutMode::Stack => systems::StackLayoutSystem::default().into(),
             LayoutMode::MasterStack => systems::MasterStackLayoutSystem::default().into(),
             LayoutMode::Scrolling => systems::ScrollingLayoutSystem::default().into(),
         };
@@ -308,20 +316,10 @@ impl VirtualWorkspace {
     ) {
         let insertion_point = settings.window_insertion_point_for(mode);
         match system {
-            LayoutSystemKind::Traditional(system) => {
-                system.set_window_insertion_point(insertion_point);
-                system.set_equalize_nodes(settings.traditional.equalize_nodes);
-            }
-            LayoutSystemKind::Floating(system) => {
-                system.set_window_insertion_point(insertion_point);
-            }
             LayoutSystemKind::Bsp(system) => {
                 system.set_window_insertion_point(insertion_point);
                 system.set_single_window_aspect_ratio(settings.bsp.single_window_aspect_ratio);
                 system.set_split_by_aspect_ratio(settings.bsp.split_by_aspect_ratio);
-            }
-            LayoutSystemKind::Stack(system) => {
-                system.update_settings(settings.stack.default_orientation, insertion_point);
             }
             LayoutSystemKind::MasterStack(system) => {
                 let mut mode_settings = settings.master_stack.clone();
@@ -343,6 +341,7 @@ impl VirtualWorkspace {
         self.last_focused = saved.last_focused;
         self.layout_system = saved.layout_system;
         self.layout_mode = saved.layout_mode;
+        self.floating = saved.floating;
         self.layout_state = saved.layout_state;
         if self.layout_mode == LayoutMode::Bsp
             && let Some(saved_size) = self.layout_state.active_size()
@@ -933,8 +932,8 @@ impl WorkspaceStore {
         }
         for (space, name) in plan.additions {
             let index = self.scope_ids(space).count();
-            let mode = self.resolve_layout_mode_for_workspace(index, &name);
-            self.insert_workspace(space, name, mode);
+            let layout = self.resolve_layout_for_workspace(index, &name);
+            self.insert_workspace(space, name, layout);
         }
         for space in self.initialized_spaces() {
             self.repair_activation(space);
@@ -949,12 +948,12 @@ impl WorkspaceStore {
         &mut self,
         space: SpaceId,
         name: String,
-        mode: LayoutMode,
+        layout: (LayoutMode, bool),
     ) -> VirtualWorkspaceId {
         let size = self
             .workspaces_on(space)
             .find_map(|id| self.workspaces[id].layout_state.active_size());
-        let mut workspace = VirtualWorkspace::new(name, space, mode, &self.layout_settings);
+        let mut workspace = VirtualWorkspace::new(name, space, layout, &self.layout_settings);
         workspace.preferred_display = self
             .workspaces
             .values()
@@ -992,8 +991,8 @@ impl WorkspaceStore {
     fn append_default_workspace(&mut self, space: SpaceId) -> VirtualWorkspaceId {
         let index = self.scope_ids(space).count();
         let name = self.available_name(space, self.settings.workspace_name(index));
-        let mode = self.resolve_layout_mode_for_workspace(index, &name);
-        self.insert_workspace(space, name, mode)
+        let layout = self.resolve_layout_for_workspace(index, &name);
+        self.insert_workspace(space, name, layout)
     }
 
     /// Update scope before display placement rules run, without creating workspaces.
@@ -1090,6 +1089,19 @@ impl WorkspaceStore {
         self.matching_rules(index, name)
             .find_map(|rule| rule.layout)
             .unwrap_or(self.layout_settings.mode)
+    }
+
+    pub(crate) fn resolve_floating_for_workspace(&self, index: usize, name: &str) -> bool {
+        self.matching_rules(index, name)
+            .find_map(|rule| rule.floating)
+            .unwrap_or(self.layout_settings.floating)
+    }
+
+    fn resolve_layout_for_workspace(&self, index: usize, name: &str) -> (LayoutMode, bool) {
+        (
+            self.resolve_layout_mode_for_workspace(index, name),
+            self.resolve_floating_for_workspace(index, name),
+        )
     }
 
     /// Global-mode display assignments from workspace rules (last matching rule wins).
@@ -1263,9 +1275,9 @@ impl WorkspaceStore {
                 .expect("a bounded catalog always has an available generated name")
         };
 
-        let mode = self.resolve_layout_mode_for_workspace(count, &name);
+        let layout = self.resolve_layout_for_workspace(count, &name);
 
-        let id = self.insert_workspace(space, name, mode);
+        let id = self.insert_workspace(space, name, layout);
         self.repair_activation(space);
         Ok(id)
     }
@@ -2027,6 +2039,7 @@ mod tests {
                 workspace_rules: if pin_all {
                     (0..count)
                         .map(|index| WorkspaceLayoutRule {
+                            floating: None,
                             workspace: WorkspaceSelector::Index(index),
                             layout: None,
                             display: Some(vec!["a".into()]),
@@ -2332,7 +2345,8 @@ mod tests {
             transient_ws
         ));
 
-        manager[migrated_ws].replace_layout_mode(LayoutMode::Stack, &LayoutSettings::default());
+        manager[migrated_ws]
+            .replace_layout_mode(LayoutMode::MasterStack, &LayoutSettings::default());
         manager[migrated_ws].ensure_layout_for_size(CGSize::new(1200.0, 800.0));
         let first = manager[migrated_ws].active_layout();
         manager[migrated_ws].ensure_layout_for_size(CGSize::new(1600.0, 1000.0));
@@ -2341,7 +2355,7 @@ mod tests {
         manager.remap_space(&mut window_store, old_space, new_space);
 
         assert_eq!(manager[migrated_ws].space, new_space);
-        assert_eq!(manager[migrated_ws].layout_mode, LayoutMode::Stack);
+        assert_eq!(manager[migrated_ws].layout_mode, LayoutMode::MasterStack);
         assert_eq!(manager[migrated_ws].last_focused(), Some(migrated_window));
         assert_eq!(
             ron::ser::to_string(&manager[migrated_ws].layout_state).unwrap(),

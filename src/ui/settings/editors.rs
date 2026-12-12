@@ -1,3 +1,4 @@
+// Modified in the Hajarat/rift fork, December 2026: three layouts (bsp, master_stack, scrolling) and a workspace floating flag.
 use cgs::collection::SettingsList;
 use cgs::controls::{
     AddRemoveControl, Button, Checkbox, IconButton, NumberField, Popup, SheetActions,
@@ -695,6 +696,7 @@ fn edit_workspace_rule<T>(
             *property(&mut rules[index]) = Some(value);
         } else {
             let mut rule = WorkspaceLayoutRule {
+                floating: None,
                 workspace: WorkspaceSelector::Name(name),
                 layout: None,
                 display: None,
@@ -2353,10 +2355,10 @@ mod tests {
 workspace_names = ["Dev"]
 workspace_rules = [
     # first
-    {workspace="Dev", layout="stack", display="right"},
+    {workspace="Dev", layout="master_stack", display="right"},
     # second
     { workspace = "Dev", display = "right" },
-    {workspace="Dev", layout="stack"},
+    {workspace="Dev", layout="master_stack"},
 ]
 "#,
         )
@@ -2372,8 +2374,8 @@ workspace_rules = [
 workspace_names = ["a", "b", "c", "d"]
 workspace_rules = [
     # layout
-    {workspace = "d", layout = "stack"},
-    { workspace = 3, layout = "stack", display = "right" },
+    {workspace = "d", layout = "master_stack"},
+    { workspace = 3, layout = "master_stack", display = "right" },
     # pinned
     { workspace = "d", display = "portrait" },
 ]
@@ -2385,7 +2387,7 @@ workspace_rules = [
         let rules = document.source().unwrap().virtual_workspaces.workspace_rules;
         assert_eq!(rules.len(), 3);
         assert_eq!(rules[0].workspace, WorkspaceSelector::Name("d".into()));
-        assert_eq!(rules[0].layout, Some(LayoutMode::Stack));
+        assert_eq!(rules[0].layout, Some(LayoutMode::MasterStack));
         assert_eq!(rules[1].workspace, WorkspaceSelector::Index(3));
         assert_eq!(rules[1].layout, Some(LayoutMode::Bsp));
         assert_eq!(rules[1].display, Some(vec!["right".into()]));

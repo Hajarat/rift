@@ -82,7 +82,7 @@ local function onFloatingWorkspace()
   local ok, ws = pcall(hs.json.decode, out or "")
   if not ok or type(ws) ~= "table" then return false end
   for _, w in ipairs(ws) do
-    if w.is_focused then return w.layout_mode == "floating" end
+    if w.is_focused then return w.floating == true end
   end
   return false
 end

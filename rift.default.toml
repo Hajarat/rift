@@ -1,3 +1,4 @@
+# Modified in the Hajarat/rift fork, December 2026: three layouts (bsp, master_stack, scrolling) and a workspace floating flag.
 # rift config
 # Copy this file to ~/.config/rift/config.toml or $HOME~/.config/rift/config.toml
 
@@ -81,17 +82,18 @@ hot_reload = true
 
 [settings.layout]
 # Layout Types:
-#   - "traditional" (i3/sway-like containers)
 #   - "bsp" (binary space partitioning)
-#   - "stack" (single stacked container)
 #   - "master_stack" (master area + stack area)
 #   - "scrolling" (niri-like)
-# defaults to "traditional" if omitted
+# defaults to "bsp" if omitted
+#
+# Floating is not a layout: `floating = true` on a workspace rule, or a key bound to
+# toggle_workspace_floating, floats every window of a workspace.
 #
 # This is the default layout mode if there is nothing else configured
 # in the `workspace_rules` section below.
 # You can set different layouts per workspace using `workspace_rules`.
-mode = "traditional"
+mode = "bsp"
 
 # Where new windows are inserted by default for every layout:
 # - "next_to_selection": immediately after the selected window
@@ -101,12 +103,6 @@ window_insertion_point = "next_to_selection"
 
 # Exit fullscreen when directional focus moves to another window.
 exit_fullscreen_on_move_focus = false
-
-# these settings only apply when layout mode == "traditional"
-[settings.layout.traditional]
-# Use Sway-style node normalization when adding windows. This gives a new node the
-# average sibling share while preserving the relative proportions of resized nodes.
-equalize_nodes = true
 
 # these settings only apply when layout mode == "master_stack"
 [settings.layout.bsp]
@@ -170,6 +166,7 @@ fingers = 3
 # strip of windows
 propagate_to_workspace_swipe = false
 
+# Stacked groups (toggle_stack) inside the bsp and master_stack layouts.
 [settings.layout.stack]
 # How much of each stacked window sticks out (in pixels)
 # Set to 0.0 to have them directly on top of each other.
@@ -340,7 +337,8 @@ reapply_app_rules_on_title_change = false
 
 # Workspace rules: workspace is a zero-based index or name.
 # The last matching rule wins for each property independently.
-# - layout: "traditional", "bsp", "stack", "master_stack", "scrolling", or "floating".
+# - layout: "bsp", "master_stack", or "scrolling".
+# - floating: true floats every window of the workspace; toggle_workspace_floating flips it.
 # - display: UUID, exact name, or lowercase builtin/left/right/top/bottom (global mode only).
 #   A string is one preference; lists use the first eligible match, otherwise normal placement.
 #   builtin selects the Mac's built-in panel. Directions select eligible screen-center extremes,
@@ -349,6 +347,7 @@ reapply_app_rules_on_title_change = false
 # workspace_rules = [
 #   { workspace = 1, layout = "bsp" },
 #   { workspace = "second", layout = "scrolling" },
+#   { workspace = 2, floating = true },
 #   { workspace = 0, display = "builtin" },
 #   { workspace = 1, display = ["builtin", "right"] },
 #   { workspace = 2, display = ["DELL U2720Q", "left"] }
@@ -484,8 +483,9 @@ comb1 = "Alt + Shift"
 #   (follow and window_id are optional)
 # - create_workspace
 # - switch_to_last_workspace
-# - set_workspace_layout = { mode = "traditional"|"bsp"|"stack"|"master_stack"|"scrolling"|"floating" } (active workspace)
-# - set_workspace_layout = { workspace = N, mode = "traditional"|"bsp"|"stack"|"master_stack"|"scrolling"|"floating" }
+# - set_workspace_layout = { mode = "bsp"|"master_stack"|"scrolling" } (active workspace)
+# - set_workspace_layout = { workspace = N, mode = "bsp"|"master_stack"|"scrolling" }
+# - toggle_workspace_floating (float every window of the active workspace, or tile them again)
 # - next_window / prev_window (focus wraps when it reaches last window in current workspace)
 # - ascend / descend
 # - move_focus = "left"|"right"|"up"|"down"
@@ -551,7 +551,7 @@ comb1 = "Alt + Shift"
 "Alt + Tab" = "switch_to_last_workspace"
 
 # commands to change the layout engine of the active workspace
-# "Alt + Ctrl + 1" = { set_workspace_layout = { mode = "traditional" } }
+# "Alt + Ctrl + 1" = "toggle_workspace_floating"
 # "Alt + Ctrl + 2" = { set_workspace_layout = { mode = "bsp" } }
 # "Alt + Ctrl + 3" = { set_workspace_layout = { mode = "master_stack" } }
 # "Alt + Ctrl + 4" = { set_workspace_layout = { mode = "scrolling" } }

@@ -1,3 +1,4 @@
+// Modified in the Hajarat/rift fork, December 2026: three layouts (bsp, master_stack, scrolling) and a workspace floating flag.
 //! One recognizer per physical device; semantic lifecycle and latest motion.
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -783,7 +784,7 @@ mod tests {
                     objc2_core_foundation::CGSize::new(2e9, 2e9),
                 ),
                 SpaceId::new(10),
-                LayoutMode::Traditional,
+                LayoutMode::Bsp,
             )];
             let device = || {
                 Arc::new(Mutex::new(DeviceInput {
@@ -936,7 +937,7 @@ mod tests {
         let mode = if scrolling {
             LayoutMode::Scrolling
         } else {
-            LayoutMode::Traditional
+            LayoutMode::Bsp
         };
         control.configure(settings, true, Vec::new());
         let c = Context::new(

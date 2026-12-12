@@ -1,3 +1,4 @@
+// Modified in the Hajarat/rift fork, December 2026: three layouts (bsp, master_stack, scrolling) and a workspace floating flag.
 use std::path::Path;
 use std::str::FromStr;
 
@@ -12,7 +13,11 @@ use crate::sys::hotkey::Hotkey;
 impl Config {
     pub fn read(path: &Path) -> anyhow::Result<Config> {
         let buf = std::fs::read_to_string(path)?;
-        Self::parse(&buf)
+        let config = Self::parse(&buf)?;
+        for warning in removed_layout_warnings(&buf) {
+            tracing::warn!("{}: {warning}", path.display());
+        }
+        Ok(config)
     }
 
     pub fn default() -> Config { Self::parse(include_str!("../../../rift.default.toml")).unwrap() }
@@ -365,16 +370,269 @@ fn migrate_legacy_stack_line(document: &mut toml::Value) -> bool {
     migrated
 }
 
+/// The layouts this fork removed. Each place a config names one falls back to bsp; `floating`
+/// became a workspace flag.
+const REMOVED_LAYOUTS: [&str; 2] = ["traditional", "stack"];
+
+#[derive(Clone, Debug, PartialEq)]
+enum Segment {
+    Key(String),
+    Index(usize),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum LayoutFix {
+    /// A removed layout name becomes "bsp".
+    UseBsp,
+    /// `settings.layout.mode = "floating"`: bsp, with workspaces floating unless a rule says not.
+    FloatingDefault,
+    /// A workspace rule's `layout = "floating"` becomes `floating = true`.
+    FloatingRule,
+    /// A `set_workspace_layout` binding to floating becomes `set_workspace_floating`.
+    FloatingCommand,
+    /// A setting that only a removed layout read.
+    Ignore,
+}
+
+/// One place the config names a removed layout: where it is, what replaces it, and the warning.
+#[derive(Debug)]
+struct RemovedLayout {
+    path: Vec<Segment>,
+    fix: LayoutFix,
+    warning: String,
+}
+
+/// The warnings a config's removed layouts raise, one per place, each naming its line.
+pub fn removed_layout_warnings(text: &str) -> Vec<String> {
+    find_removed_layouts(text).into_iter().map(|found| found.warning).collect()
+}
+
+fn find_removed_layouts(text: &str) -> Vec<RemovedLayout> {
+    let Ok(document) = toml_edit::Document::parse(text) else {
+        return Vec::new();
+    };
+    let root = document.as_item();
+    // A table's own span can be missing; its key in the header always has one.
+    let line = |item: &toml_edit::Item, key: Option<&toml_edit::Key>| {
+        item.span()
+            .or_else(|| key.and_then(toml_edit::Key::span))
+            .map(|span| format!("line {}", text[..span.start].matches('\n').count() + 1))
+            .unwrap_or_else(|| "config".into())
+    };
+    let key = |name: &str| Segment::Key(name.into());
+    let mut found = Vec::new();
+    let mut push = |path: Vec<Segment>,
+                    fix,
+                    (item, key): (&toml_edit::Item, Option<&toml_edit::Key>),
+                    message: String| {
+        found.push(RemovedLayout {
+            path,
+            fix,
+            warning: format!("{}: {message}", line(item, key)),
+        });
+    };
+
+    let layout = root.get("settings").and_then(|settings| settings.get("layout"));
+    if let Some(mode) = layout.and_then(|layout| layout.get("mode"))
+        && let Some(name) = mode.as_str()
+    {
+        let path = vec![key("settings"), key("layout"), key("mode")];
+        if name == "floating" {
+            push(path, LayoutFix::FloatingDefault, (mode, None), "settings.layout.mode = \"floating\" is now a workspace flag; using \"bsp\" with every workspace floating".into());
+        } else if REMOVED_LAYOUTS.contains(&name) {
+            push(
+                path,
+                LayoutFix::UseBsp,
+                (mode, None),
+                format!("the {name} layout was removed; settings.layout.mode uses \"bsp\""),
+            );
+        }
+    }
+    // [settings.layout.stack] stays: stacked groups inside bsp read it.
+    if let Some((name, table)) = layout
+        .and_then(toml_edit::Item::as_table_like)
+        .and_then(|layout| layout.get_key_value("traditional"))
+    {
+        let path = vec![key("settings"), key("layout"), key("traditional")];
+        push(path, LayoutFix::Ignore, (table, Some(name)), "[settings.layout.traditional] belongs to the removed traditional layout and is ignored".into());
+    }
+    if let Some(point) = layout
+        .and_then(|layout| layout.get("stack"))
+        .and_then(|stack| stack.get("window_insertion_point"))
+    {
+        let path = vec![
+            key("settings"),
+            key("layout"),
+            key("stack"),
+            key("window_insertion_point"),
+        ];
+        push(path, LayoutFix::Ignore, (point, None), "settings.layout.stack.window_insertion_point belonged to the removed stack layout and is ignored".into());
+    }
+
+    if let Some(rules) = root
+        .get("virtual_workspaces")
+        .and_then(|workspaces| workspaces.get("workspace_rules"))
+    {
+        for index in 0.. {
+            let Some(rule) = rules.get(index) else { break };
+            let Some(layout) = rule.get("layout") else { continue };
+            let Some(name) = layout.as_str() else { continue };
+            let path = vec![
+                key("virtual_workspaces"),
+                key("workspace_rules"),
+                Segment::Index(index),
+            ];
+            if name == "floating" {
+                push(
+                    path,
+                    LayoutFix::FloatingRule,
+                    (layout, None),
+                    "workspace rule layout = \"floating\" is now floating = true".into(),
+                );
+            } else if REMOVED_LAYOUTS.contains(&name) {
+                let mut path = path;
+                path.push(key("layout"));
+                push(
+                    path,
+                    LayoutFix::UseBsp,
+                    (layout, None),
+                    format!("the {name} layout was removed; this workspace rule uses \"bsp\""),
+                );
+            }
+        }
+    }
+
+    let mut keymaps: Vec<(Vec<Segment>, &toml_edit::Item)> = Vec::new();
+    if let Some(keys) = root.get("keys") {
+        keymaps.push((vec![key("keys")], keys));
+    }
+    if let Some(modes) = root.get("binding_modes").and_then(toml_edit::Item::as_table_like) {
+        for (mode, keys) in modes.iter() {
+            keymaps.push((vec![key("binding_modes"), key(mode)], keys));
+        }
+    }
+    for (prefix, keys) in keymaps {
+        let Some(keys) = keys.as_table_like() else { continue };
+        for (hotkey, command) in keys.iter() {
+            let mut path = prefix.clone();
+            path.push(key(hotkey));
+            let mut steps = vec![(path, command)];
+            while let Some((path, command)) = steps.pop() {
+                if command.is_array() {
+                    for index in 0.. {
+                        let Some(step) = command.get(index) else { break };
+                        let mut path = path.clone();
+                        path.push(Segment::Index(index));
+                        steps.push((path, step));
+                    }
+                    continue;
+                }
+                let Some(mode) =
+                    command.get("set_workspace_layout").and_then(|args| args.get("mode"))
+                else {
+                    continue;
+                };
+                let Some(name) = mode.as_str() else { continue };
+                if name == "floating" {
+                    push(
+                        path,
+                        LayoutFix::FloatingCommand,
+                        (mode, None),
+                        format!(
+                            "\"{hotkey}\": set_workspace_layout to floating is now set_workspace_floating"
+                        ),
+                    );
+                } else if REMOVED_LAYOUTS.contains(&name) {
+                    let mut path = path;
+                    path.extend([key("set_workspace_layout"), key("mode")]);
+                    push(
+                        path,
+                        LayoutFix::UseBsp,
+                        (mode, None),
+                        format!(
+                            "\"{hotkey}\": the {name} layout was removed; set_workspace_layout uses \"bsp\""
+                        ),
+                    );
+                }
+            }
+        }
+    }
+    found
+}
+
+/// Rewrite every removed layout the way `find_removed_layouts` reports it. Returns whether
+/// workspaces start floating.
+fn migrate_removed_layouts(text: &str, document: &mut toml::Value) -> bool {
+    let mut floating_default = false;
+    for RemovedLayout { path, fix, .. } in find_removed_layouts(text) {
+        let Some((last, parent)) = path.split_last() else {
+            continue;
+        };
+        let Some(parent) = parent.iter().try_fold(&mut *document, |value, segment| match segment {
+            Segment::Key(key) => value.get_mut(key.as_str()),
+            Segment::Index(index) => value.get_mut(*index),
+        }) else {
+            continue;
+        };
+        let target = match last {
+            Segment::Key(key) => parent.get_mut(key.as_str()),
+            Segment::Index(index) => parent.get_mut(*index),
+        };
+        match fix {
+            LayoutFix::UseBsp => {
+                if let Some(target) = target {
+                    *target = toml::Value::String("bsp".into());
+                }
+            }
+            LayoutFix::FloatingDefault => {
+                if let Some(target) = target {
+                    *target = toml::Value::String("bsp".into());
+                    floating_default = true;
+                }
+            }
+            LayoutFix::FloatingRule => {
+                if let Some(rule) = target.and_then(toml::Value::as_table_mut) {
+                    rule.remove("layout");
+                    rule.insert("floating".into(), toml::Value::Boolean(true));
+                }
+            }
+            LayoutFix::FloatingCommand => {
+                if let Some(command) = target {
+                    let mut args = toml::map::Map::new();
+                    if let Some(workspace) =
+                        command.get("set_workspace_layout").and_then(|args| args.get("workspace"))
+                    {
+                        args.insert("workspace".into(), workspace.clone());
+                    }
+                    args.insert("floating".into(), toml::Value::Boolean(true));
+                    *command = toml::Value::Table(toml::map::Map::from_iter([(
+                        "set_workspace_floating".to_string(),
+                        toml::Value::Table(args),
+                    )]));
+                }
+            }
+            LayoutFix::Ignore => {
+                if let (Segment::Key(key), Some(table)) = (last, parent.as_table_mut()) {
+                    table.remove(key);
+                }
+            }
+        }
+    }
+    floating_default
+}
+
 pub(super) fn parse_config_file(buf: &str) -> Result<ConfigSource, toml::de::Error> {
     let mut document = toml::from_str::<toml::Value>(buf)?;
     migrate_legacy_resize_bindings(&mut document);
     migrate_legacy_window_snapping(&mut document);
     migrate_legacy_stack_line(&mut document);
+    let floating_default = migrate_removed_layouts(buf, &mut document);
     let explicit_workspace_names = document
         .get("virtual_workspaces")
         .and_then(|workspaces| workspaces.get("workspace_names"))
         .is_some();
     let mut source: ConfigSource = document.try_into()?;
+    source.settings.layout.floating = floating_default;
     // Built-in names follow the configured count. Explicit lists must still be
     // validated as written, including lists identical to the built-in defaults.
     if !explicit_workspace_names {
