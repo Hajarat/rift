@@ -1,3 +1,5 @@
+// Modified in the Hajarat/rift fork, December 2026: opens at a requested page; the upstream
+// update check is removed.
 //! `rift --settings`: the Settings window in a short-lived child process.
 //!
 //! The daemon owns window management and configuration; this process owns only the native UI
@@ -26,7 +28,7 @@ use rift_client::{
 };
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 
-use super::{Action, Finish, Request, Settings, updates};
+use super::{Action, Finish, Request, Settings};
 use crate::actor::config::{SourceEdit, SourceSnapshot};
 use crate::common::config::ConfigSource;
 use crate::sys::dispatch::DispatchExt;
@@ -54,7 +56,6 @@ enum Message {
     RefreshSettings,
     RefreshRuntime,
     Installed(Vec<(String, String)>),
-    Updated(updates::Result),
     Closed,
     /// The daemon is gone.
     Lost(String),
@@ -112,7 +113,8 @@ fn enqueue(
     });
 }
 
-pub fn run(config_path: PathBuf) -> ! {
+/// `page` names the sidebar page to show first, such as "licenses".
+pub fn run(config_path: PathBuf, page: Option<String>) -> ! {
     let startup = super::timing::start();
     let (messages, inbox) = unbounded_channel();
     // The daemon launches Settings; once it exits, nothing can save the configuration.
@@ -161,13 +163,14 @@ pub fn run(config_path: PathBuf) -> ! {
     let launch = super::timing::start();
     app.finishLaunching();
     super::timing::finish(launch, "finishLaunching");
-    Executor::run_main(mtm, open(mtm, config_path, startup, jobs, messages, inbox));
+    Executor::run_main(mtm, open(mtm, config_path, page, startup, jobs, messages, inbox));
     std::process::exit(0)
 }
 
 async fn open(
     mtm: MainThreadMarker,
     config_path: PathBuf,
+    page: Option<String>,
     startup: Option<super::timing::Start>,
     jobs: mpsc::Sender<Job>,
     messages: UnboundedSender<Message>,
@@ -217,6 +220,9 @@ async fn open(
             })
     });
     super::timing::finish(construction, "Settings::new");
+    if let Some(page) = page {
+        settings.open_page(&page);
+    }
     if let Some(startup) = startup {
         let updated = std::cell::Cell::new(false);
         let update = RcBlock::new(move |note: NonNull<NSNotification>| {
@@ -289,7 +295,6 @@ async fn open(
         stalled: None,
         runtime: (false, false),
         scan: None,
-        update: None,
     };
     session.pump();
     session.refresh_runtime();
@@ -352,7 +357,6 @@ struct Session {
     runtime: (bool, bool),
     /// Completions awaiting installed-application discovery; `Some` while a scan runs.
     scan: Option<Vec<Finish>>,
-    update: Option<updates::Completion>,
 }
 
 impl Session {
@@ -361,14 +365,6 @@ impl Session {
             Action::Edit(edit) => enqueue(&mut self.edits, control, Some(edit), finish),
             Action::Reload => enqueue(&mut self.edits, None, None, finish),
             Action::RefreshRuntime => return self.discover_applications(finish),
-            Action::CheckUpdates(done) => {
-                self.update = Some(done);
-                let messages = self.messages.clone();
-                updates::start(move |result| {
-                    let _ = messages.send(Message::Updated(result));
-                });
-                return finish(Ok(()));
-            }
         }
         self.pump();
     }
@@ -431,11 +427,6 @@ impl Session {
                     settings.set_installed_applications(apps);
                 }
                 self.scan.take().into_iter().flatten().for_each(|finish| finish(Ok(())));
-            }
-            Message::Updated(result) => {
-                if let Some(done) = self.update.take() {
-                    done(result);
-                }
             }
             // Runs after windowWillClose returns, rather than dropping AppKit's active delegate.
             Message::Closed => autoreleasepool(|_| drop(self.settings.take())),

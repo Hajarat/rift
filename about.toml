@@ -1,0 +1,23 @@
+# cargo-about: the third-party licences listed in Settings > Licenses, generated from
+# Cargo.lock by build.rs. The accepted list matches deny.toml.
+accepted = [
+    "Apache-2.0",
+    "MIT",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "Unicode-3.0",
+    "MPL-2.0",
+]
+targets = ["aarch64-apple-darwin", "x86_64-apple-darwin"]
+ignore-build-dependencies = true
+ignore-dev-dependencies = true
+private = { ignore = true }
+
+# The two exceptions deny.toml records.
+[cgs]
+accepted = ["GPL-3.0"]
+
+[notify]
+accepted = ["CC0-1.0"]

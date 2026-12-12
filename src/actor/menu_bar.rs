@@ -1,3 +1,5 @@
+// Modified in the Hajarat/rift fork, December 2026: About opens Settings at Licenses; the
+// upstream links are removed.
 use std::path::Path;
 use std::process::Child;
 use std::sync::Arc;
@@ -184,7 +186,7 @@ impl Menu {
                                     }
                                 }
                                 Event::ConfigUpdated(cfg) => self.handle_config_updated(cfg),
-                                Event::OpenSettings => self.open_settings(),
+                                Event::OpenSettings => self.open_settings(None),
                             }
                         }
                         None => {
@@ -199,8 +201,9 @@ impl Menu {
         }
     }
 
-    /// Focus the running Settings process, or start one. Its exit is noticed here, lazily.
-    fn open_settings(&mut self) {
+    /// Focus the running Settings process, or start one at `page` (a sidebar page, such as
+    /// "licenses"). A running one keeps its page. Its exit is noticed here, lazily.
+    fn open_settings(&mut self, page: Option<&str>) {
         if let Some(settings) = &self.settings {
             let mut child = settings.child.lock();
             if let Ok(None) = child.try_wait() {
@@ -225,7 +228,11 @@ impl Menu {
                     crate::ui::settings::timing::spawn_time_ns().to_string(),
                 );
             }
-            command.arg("--settings").arg("--config").arg(&self.config_path).spawn()
+            command.arg("--settings").arg("--config").arg(&self.config_path);
+            if let Some(page) = page {
+                command.arg("--settings-page").arg(page);
+            }
+            command.spawn()
         });
         crate::ui::settings::timing::finish(timing, "parent process spawn");
         match child {
@@ -339,19 +346,8 @@ impl Menu {
                     reactor::ReactorCommand::ToggleSpaceActivated,
                 )));
             }
-            MenuAction::OpenGitHub => {
-                Self::open_path_or_url("https://github.com/acsandmann/rift");
-            }
-            MenuAction::OpenDocumentation => {
-                Self::open_path_or_url("https://rift.software/");
-            }
-            MenuAction::OpenMatrix => {
-                Self::open_path_or_url("https://matrix.to/#/#rift:matrix.org");
-            }
-            MenuAction::OpenSponsor => {
-                Self::open_path_or_url("https://github.com/sponsors/acsandmann");
-            }
-            MenuAction::OpenSettings => self.open_settings(),
+            MenuAction::OpenSettings => self.open_settings(None),
+            MenuAction::OpenAbout => self.open_settings(Some("licenses")),
             MenuAction::OpenConfig => {
                 Self::open_path_or_url(common::config::config_file());
             }

@@ -1,0 +1,26 @@
+This software is the Hajarat/rift fork of Rift.
+
+Rift (https://github.com/acsandmann/rift)
+Copyright acsandmann, 2025. Licensed under the Apache License, Version 2.0 (LICENSE).
+
+Portions of Rift come from glide (glide-wm, https://github.com/tmandry/glide)
+Copyright tmandry, 2025. Licensed under the MIT License or the Apache License,
+Version 2.0, at your option.
+
+This fork modifies Rift. Each changed source file says so in its first lines
+("Modified in the Hajarat/rift fork").
+
+Third-party crates ship under their own licences, listed in Settings > Licenses.
+Notices from those crates follow.
+
+dispatchr https://sealedabstract.com/code/dispatchr
+Drew's Rust bindings for libdispatch, a.k.a. GCD
+Copyright 2024 Drew Crawford.
+
+blocksr https://sealedabstract.com/code/blocksr
+Drew's Rust library for (clang/objc) blocks
+Copyright 2024 Drew Crawford.
+
+priority https://sealedabstract.com/code/priority
+A thread/task priority type for Rust
+Copyright 2024 Drew Crawford.

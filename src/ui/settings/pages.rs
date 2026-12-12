@@ -1,3 +1,5 @@
+// Modified in the Hajarat/rift fork, December 2026: the About page loses the update check,
+// the upstream links and the sponsor credit; the Licenses page is added.
 use cgs::app::Application;
 use cgs::collection::SettingsList;
 use cgs::controls::{
@@ -59,7 +61,8 @@ pub(super) fn build(ui: Ui, model: &Rc<Model>, id: Category) -> Page {
         Category::MenuBar => super::interface::menu_bar(ui, model),
         Category::Overview => super::interface::overview(ui, model),
         Category::StackTabs => super::interface::stack_tabs(ui, model),
-        Category::About => FormBuilder::new(ui, model).finish(about(ui, &model.env)),
+        Category::About => FormBuilder::new(ui, model).finish(about(ui)),
+        Category::Licenses => FormBuilder::new(ui, model).finish(super::licenses::page(ui)),
         Category::Advanced => advanced(ui, model),
         Category::Layouts => unreachable!("Layouts owns its inline inspector"),
     }
@@ -156,144 +159,18 @@ fn about_identity(ui: &Ui) -> VStack {
         .keep(preview)
 }
 
-fn about_updates(ui: &Ui, env: &Rc<Env>) -> Section {
-    let status =
-        Rc::new(Label::new(ui, "Not checked yet").wrapping().color(&cgs::style::Color::label()));
-    status.accessibility_label("Update status");
-    let icon = Rc::new(ImageView::symbol(ui, "arrow.triangle.2.circlepath").unwrap());
-    icon.width(16.0);
-    icon.height(16.0);
-    icon.ns_image_view()
-        .setContentTintColor(Some(&cgs::style::Color::secondary_label()));
-    icon.ns_view().setAccessibilityElement(false);
-    let check = Button::new(ui, "Check for Updates…");
-    check.accessibility_label("Check for Updates…");
-    let weak_button = WeakView::new(&check);
-    let weak_status = Rc::downgrade(&status);
-    let weak_icon = Rc::downgrade(&icon);
-    let weak_env = Rc::downgrade(env);
-    let check = check.on_click(move || {
-        let Some(env) = weak_env.upgrade() else { return };
-        if let Some(status) = weak_status.upgrade() {
-            status.set_text("Checking for updates…");
-            status.ns_text_field().setTextColor(Some(&cgs::style::Color::label()));
-        }
-        if let Some(icon) = weak_icon.upgrade() {
-            icon.ns_image_view()
-                .setImage(Symbol::named("arrow.triangle.2.circlepath").as_deref());
-            icon.ns_image_view()
-                .setContentTintColor(Some(&cgs::style::Color::secondary_label()));
-        }
-        weak_button.set_enabled(false);
-        let (status, icon, button) = (weak_status.clone(), weak_icon.clone(), weak_button.clone());
-        // Pending network work must never retain a closed page or its environment.
-        env.send(
-            Action::CheckUpdates(Box::new(move |result| {
-                let (text, symbol, color) = match result {
-                    Ok(updates::Release::Current) => (
-                        "Rift is up to date.".to_owned(),
-                        "checkmark.circle",
-                        cgs::style::Color::secondary_label(),
-                    ),
-                    Ok(updates::Release::Available(version)) => (
-                        format!("Version {version} is available."),
-                        "arrow.down.circle",
-                        cgs::style::Color::control_accent(),
-                    ),
-                    Err(error) => (
-                        error,
-                        "exclamationmark.circle",
-                        objc2_app_kit::NSColor::systemOrangeColor(),
-                    ),
-                };
-                if let Some(status) = status.upgrade() {
-                    status.set_text(&text);
-                }
-                if let Some(icon) = icon.upgrade() {
-                    icon.ns_image_view().setImage(Symbol::named(symbol).as_deref());
-                    icon.ns_image_view().setContentTintColor(Some(&color));
-                }
-                button.set_enabled(true);
-            })),
-            Box::new(|_| {}),
-        );
-    });
-    let row = HStack::new(ui)
-        .spacing(10.0)
-        .push(icon)
-        .push(status)
-        .push(Spacer::new(ui))
-        .push(check);
-    row.min_height(24.0);
-    Section::new(ui, "Software Update").content(GroupBox::new(ui, row))
-}
-
-fn about_resources(ui: &Ui) -> Section {
-    const RESOURCES: [(&str, &str, &str); 4] = [
-        ("Documentation", "book", "https://rift.software/"),
-        (
-            "Release Notes",
-            "clock.arrow.circlepath",
-            "https://github.com/acsandmann/rift/releases",
-        ),
-        (
-            "Matrix Room",
-            "bubble.left.and.bubble.right",
-            "https://matrix.to/#/#rift:matrix.org",
-        ),
-        ("Sponsor Rift", "heart", "https://github.com/sponsors/acsandmann"),
-    ];
-    let resource_group = |rows: Vec<(&'static str, &'static str, &'static str)>| {
-        let destinations = rows.clone();
-        let list = SettingsList::new(
-            ui,
-            |item: &(&str, &str, &str)| item.0.to_owned(),
-            |_| String::new(),
-        )
-        .external_links()
-        .full_length()
-        .symbols(|item| item.1.to_owned())
-        .on_open(move |index| {
-            if let Some((_, _, url)) = destinations.get(index) {
-                Application::open(url);
-            }
-        });
-        list.set_rows(rows);
-        list
-    };
-    Section::new(ui, "Resources").content(
-        VStack::new(ui)
-            .spacing(12.0)
-            .push(resource_group(RESOURCES[..3].to_vec()))
-            .push(resource_group(RESOURCES[3..].to_vec())),
-    )
-}
-
-fn about(ui: Ui, env: &Rc<Env>) -> SettingsPage {
+fn about(ui: Ui) -> SettingsPage {
     let caption = |text: &str| {
         Label::new(&ui, text)
+            .wrapping()
             .font(&Font::caption())
             .color(&cgs::style::Color::secondary_label())
     };
-    let heart = ImageView::symbol(&ui, "heart.fill").unwrap();
-    heart.width(11.0);
-    heart.height(11.0);
-    heart
-        .ns_image_view()
-        .setContentTintColor(Some(&objc2_app_kit::NSColor::systemRedColor()));
-    heart.accessibility_label("love");
-    let credit = HStack::new(&ui)
-        .spacing(4.0)
-        .push(caption("made with"))
-        .push(heart)
-        .push(caption("by acsandmann"));
-    let (leading, trailing) = (Spacer::new(&ui), Spacer::new(&ui));
-    let equal = leading
-        .ns_view()
-        .widthAnchor()
-        .constraintEqualToAnchor(&trailing.ns_view().widthAnchor());
-    let credit = HStack::new(&ui).push(leading).push(credit).push(trailing);
-    equal.setActive(true);
+    let credit = caption(
+        "A modified version of Rift by acsandmann, which began as glide by tmandry. \
+         Settings > Licenses lists their licences and every open-source component.",
+    );
+    credit.ns_text_field().setAlignment(objc2_app_kit::NSTextAlignment::Center);
     let footer = VStack::new(&ui).spacing(4.0).push(credit);
     let (top, bottom) = (Spacer::new(&ui), Spacer::new(&ui));
     top.height(8.0);
@@ -301,18 +178,7 @@ fn about(ui: Ui, env: &Rc<Env>) -> SettingsPage {
     let content = VStack::new(&ui)
         .spacing(0.0)
         .push(top)
-        .push(
-            VStack::new(&ui)
-                .spacing(20.0)
-                .push(about_identity(&ui))
-                .push(
-                    VStack::new(&ui)
-                        .spacing(18.0)
-                        .push(about_updates(&ui, env))
-                        .push(about_resources(&ui)),
-                )
-                .push(footer),
-        )
+        .push(VStack::new(&ui).spacing(20.0).push(about_identity(&ui)).push(footer))
         .push(bottom);
     let page = SettingsPage::new(&ui, "").content_width(648.0).section(content);
     let scroll = page.ns_scroll_view();

@@ -58,11 +58,13 @@ fn main() {
         println!("Settings lifecycle stress run is disabled; enable only for profiling");
     } else if args.iter().any(|arg| arg == "--about") {
         settings::native_tests::run_about(ui);
-        println!("About update states and pending-request teardown passed");
+        println!("About and Licenses pages passed");
     } else if args.iter().any(|arg| arg == "--verify") {
         objc2::rc::autoreleasepool(|_| settings::native_tests::run(ui));
         settings::native_tests::run_about(ui);
-        println!("Settings native controls, About updates, synchronization and teardown passed");
+        println!(
+            "Settings native controls, About and Licenses, synchronization and teardown passed"
+        );
     } else {
         // For benchmarking: the native Settings checks open real AppKit windows, so they
         // are disabled by default. Uncomment to run them.

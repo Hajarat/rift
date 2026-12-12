@@ -80,6 +80,10 @@ struct Cli {
     #[arg(long, hide = true)]
     settings: bool,
 
+    /// Internal: the Settings page to open first, such as "licenses".
+    #[arg(long, hide = true, requires = "settings")]
+    settings_page: Option<String>,
+
     /// Internal: recover offscreen windows after this daemon PID exits.
     #[arg(long, hide = true)]
     recover_windows: Option<i32>,
@@ -126,7 +130,10 @@ fn main() {
     if opt.settings {
         rift_wm::ui::settings::timing::finish(entry, "entry/argument parsing");
         log::init_logging();
-        rift_wm::ui::settings::process::run(opt.config.unwrap_or_else(config_file));
+        rift_wm::ui::settings::process::run(
+            opt.config.unwrap_or_else(config_file),
+            opt.settings_page,
+        );
     }
 
     if let Some(Commands::Service { service }) = &opt.command {

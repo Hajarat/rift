@@ -122,8 +122,18 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-apple-darwin
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-about
+
+      # Settings > Licenses lists every crate in the build; build.rs fails without it.
+      - name: List crate licences
+        run: cargo about generate --format json --locked --fail -o "$RUNNER_TEMP/licenses.json"
 
       - name: Build
+        env:
+          RIFT_LICENSES_JSON: ${{ runner.temp }}/licenses.json
+          RIFT_REQUIRE_LICENSES: "1"
         run: |
           set -euo pipefail
           cargo build --release --locked --package rift-wm \
@@ -187,8 +197,8 @@ jobs:
           version="$(awk -F'"' '/^version = /{print $2; exit}' Cargo.toml)+$(git rev-parse --short=12 HEAD)"
           grep -aqF "$version" dist/Rift.app/Contents/MacOS/rift
           echo "rift $version"
-          cp LICENSE dist/LICENSE
-          tar -C dist -czf rift-fork-arm64.tar.gz Rift.app rift-cli LICENSE
+          cp LICENSE NOTICE dist/
+          tar -C dist -czf rift-fork-arm64.tar.gz Rift.app rift-cli LICENSE NOTICE
           shasum -a 256 rift-fork-arm64.tar.gz
 
       - uses: actions/upload-artifact@v4
