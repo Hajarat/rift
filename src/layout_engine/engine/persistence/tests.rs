@@ -651,15 +651,6 @@ const SESSION_WINDOWS: [(pid_t, u32, &str, &str); 10] = [
     (9, 10, "layout_system:floating((x))", "stack"),
 ];
 
-fn saved_window_state(pid: pid_t, idx: u32) -> WindowState {
-    let (_, _, title, bundle) =
-        SESSION_WINDOWS.into_iter().find(|w| (w.0, w.1) == (pid, idx)).unwrap();
-    let mut state = live_state(win(pid, idx));
-    state.info.title = title.to_string();
-    state.info.bundle_id = Some(bundle.to_string());
-    state
-}
-
 /// Start from `file` the way a launch does, let every saved window reappear, and describe what
 /// each workspace then holds: its layout mode, its windows in tree order, its drawn tree, and
 /// the frames the visible workspace is given.
@@ -671,9 +662,11 @@ fn restore_and_describe(file: &str) -> String {
         "display",
         &[space],
     )]);
-    for (pid, idx, _, _) in SESSION_WINDOWS {
+    for (pid, idx, title, bundle) in SESSION_WINDOWS {
         let window = win(pid, idx);
-        let state = saved_window_state(pid, idx);
+        let mut state = live_state(window);
+        state.info.title = title.to_string();
+        state.info.bundle_id = Some(bundle.to_string());
         let fingerprint = WindowFingerprint::of(window, &state);
         store.insert_window(window, state);
         assert!(
@@ -732,7 +725,6 @@ fn a_file_from_before_the_cut_restores_its_kept_layouts_unchanged() {
         None,
         "titles and bundle ids are not layouts"
     );
-    LayoutEngine::deserialize_from_str(file).expect("a base file with kept layouts is not dropped");
     assert_eq!(restore_and_describe(file), expected);
 }
 
@@ -761,12 +753,6 @@ fn restoring_a_tiled_file_into_a_floating_workspace_tiles_every_window() {
         RestoreSource::SavedActiveSpace,
     )
     .unwrap();
-    println!(
-        "branch: flag {}; floating {:?}; tree {:?}",
-        engine.workspaces[id].floating,
-        [w1, w2, w3].map(|window| engine.is_window_floating(window)),
-        tree(&engine, id)
-    );
     assert!(!engine.workspaces[id].floating, "the file's workspace was tiled");
     assert!(
         !engine.is_window_floating(w3),

@@ -4288,7 +4288,10 @@ mod tests {
         state
     }
 
-    fn window_layout_info(window_id: WindowId, current_size: CGSize) -> WindowLayoutInfo {
+    pub(super) fn window_layout_info(
+        window_id: WindowId,
+        current_size: CGSize,
+    ) -> WindowLayoutInfo {
         WindowLayoutInfo {
             window_id,
             title: None,
@@ -4852,16 +4855,7 @@ mod floating_workspace_tests {
             crate::actor::reactor::testing::make_window_info(frame, None, "Window", None).into();
         state.is_manageable = true;
         store.insert_window(window, state);
-        let info = WindowLayoutInfo {
-            window_id: window,
-            title: None,
-            ax_role: None,
-            ax_subrole: None,
-            is_resizable: true,
-            current_size: frame.size,
-            min_size: None,
-            max_size: None,
-        };
+        let info = super::tests::window_layout_info(window, frame.size);
         let _ = engine.handle_event(
             store,
             LayoutEvent::windows_observed(space, window.pid, vec![info], None),
@@ -4961,12 +4955,9 @@ mod floating_workspace_tests {
             w(2),
             rect(300., 200., 1000., 620.),
         );
-        let frames = layout(&mut engine, &mut store, space);
-        println!("branch frames: {:?} {:?}", frames[&w(1)], frames[&w(2)]);
+        layout(&mut engine, &mut store, space);
         let from_first = reachable(&mut engine, &mut store, space, w(1));
         let from_second = reachable(&mut engine, &mut store, space, w(2));
-        println!("branch focus from the first window: {from_first:?}");
-        println!("branch focus from the second window: {from_second:?}");
         assert!(
             from_first.iter().any(|(_, target)| *target == Some(w(2))),
             "no direction moves focus from the first floating window to the second: {from_first:?}"
@@ -5006,10 +4997,6 @@ mod floating_workspace_tests {
             &LayoutCommand::SwitchToWorkspace(0),
         );
         let frames = layout(&mut engine, &mut store, space);
-        println!(
-            "branch frames after coming back: {:?}",
-            (1..=3).map(|idx| frames[&w(idx)]).collect::<Vec<_>>()
-        );
         for (a, b) in [(1, 2), (1, 3), (2, 3)] {
             assert_ne!(
                 frames[&w(a)].origin,
@@ -5050,11 +5037,6 @@ mod floating_workspace_tests {
             LayoutCommand::MoveNode(Direction::Right),
         );
         let right_workspace = engine.workspaces.active_workspace(right).unwrap();
-        println!(
-            "branch move_node right: transferred {:?}; window on the right display's workspace: {}",
-            response.transferred_windows,
-            store.workspace_for_window(w(2)) == Some(right_workspace)
-        );
         assert_eq!(response.transferred_windows, vec![w(2)]);
         assert_eq!(store.workspace_for_window(w(2)), Some(right_workspace));
     }

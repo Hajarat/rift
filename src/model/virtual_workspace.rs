@@ -2983,7 +2983,6 @@ mod tests {
     #[test]
     fn migrated_floating_yields_to_tiled_rules_as_before() {
         // Case A: old config had default mode = "floating" and an explicit tiled rule for workspace 0.
-        // In 88e151b, workspace 0 was tiled (bsp) and workspace 1 was floating.
         let config_a = crate::common::config::Config::parse(
             r#"[settings.layout]
 mode = "floating"
@@ -3033,7 +3032,7 @@ workspace_rules = [
         let ws_b = store_b.list_workspaces(space);
         assert!(
             !store_b[ws_b[2].0].floating,
-            "later layout = \"bsp\" rule overrode earlier layout = \"floating\" in 88e151b"
+            "a later layout = \"bsp\" rule overrides an earlier layout = \"floating\""
         );
     }
 }
