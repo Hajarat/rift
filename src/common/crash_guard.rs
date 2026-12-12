@@ -435,13 +435,14 @@ mod tests {
         let (_dir, guard) = guard();
         let other = unrelated_process();
         stale_marker(&guard, other.0.id());
+        // The run that left the stale marker crashed, then two runs that die: the third
+        // start has seen three crashes.
         assert_eq!(guard.start(at(1_000), DEAD[0]), Startup::Normal);
         assert_eq!(guard.start(at(1_010), DEAD[1]), Startup::Normal);
-        assert_eq!(guard.start(at(1_020), DEAD[2]), Startup::Normal);
-        assert!(matches!(
-            guard.start(at(1_030), DEAD[3]),
-            Startup::SafeMode { .. }
-        ));
+        assert_eq!(
+            guard.start(at(1_020), DEAD[2]),
+            Startup::SafeMode { recent_crashes: 3 }
+        );
     }
 
     #[test]

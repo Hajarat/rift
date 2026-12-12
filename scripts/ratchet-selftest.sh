@@ -110,6 +110,15 @@ mv "$repo/Cargo.toml.bak" "$repo/Cargo.toml"
 printf 'allow-unwrap-in-consts = true\n' > "$repo/clippy.toml"
 expect "clippy.toml may not change" 1 'clippy.toml differs'
 
+# The commit that sets the gates up, on a base with no baseline, may set them.
+new_repo bootstrap 'pub fn f(x: Option<i32>) -> i32 { x.unwrap_or(0) }'
+git -C "$repo" rm -q lint-baseline.toml
+git -C "$repo" commit -qm "before the gates"
+git -C "$repo" update-ref refs/remotes/origin/main HEAD
+(cd "$repo" && "$ratchet" --write > /dev/null)
+printf 'allow-unwrap-in-consts = true\n' > "$repo/clippy.toml"
+expect "a base with no baseline lets the gates be set up" 0 'has no lint-baseline.toml yet'
+
 if [ "$failures" -ne 0 ]; then
   echo "ratchet self-test: $failures case(s) failed"
   exit 1

@@ -46,7 +46,7 @@ fn deeply_nested_legacy_commands_round_trip_or_are_refused() -> Result<(), serde
     for depth in [1, 50, 90, 93, 94, 95, 96, 97, 110, 123, 125, 126] {
         round_trips(legacy_config_set(depth).as_bytes())?;
     }
-    // The verifier's 329-byte input (round 1, finding 4).
+    // A 329-byte request nested 123 deep, which used to break the re-encode.
     assert!(decode_request(legacy_config_set(123).as_bytes()).is_err());
     assert!(decode_request(legacy_config_set(50).as_bytes()).is_ok());
     Ok(())

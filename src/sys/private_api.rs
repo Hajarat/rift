@@ -18,9 +18,6 @@ use tracing::error;
 use super::process::ProcessSerialNumber;
 use super::skylight::cid_t;
 
-/// What `SLSSpaceGetType` returns when missing: no kind of Space macOS reports.
-const SPACE_TYPE_UNKNOWN: c_int = -1;
-
 /// `kCGErrorFailure`, for the functions that return their status as a plain integer.
 const K_CG_ERROR_FAILURE: i32 = 1000;
 
@@ -277,7 +274,7 @@ private_functions! {
     ) -> CGError;
     /// 0 is a user desktop and 4 a fullscreen Space, so a miss returns neither: every
     /// Space then reads as unknown, and the app manages none.
-    ["spaces", SPACE_TYPE_UNKNOWN]
+    ["spaces", -1]
     unsafe fn SLSSpaceGetType(cid: cid_t, sid: u64) -> c_int;
     ["menu bar and Dock geometry", K_CG_ERROR_FAILURE]
     unsafe fn SLSGetMenuBarAutohideEnabled(cid: cid_t, enabled: *mut i32) -> i32;

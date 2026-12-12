@@ -1,6 +1,5 @@
 //! `rift --validate` is a one-shot check: it never starts the crash guard or safe mode,
-//! so it leaves no running marker or crash record and always exits (verifier round 1,
-//! finding 8).
+//! so it leaves no running marker or crash record and always exits.
 
 use std::path::Path;
 use std::process::{Command, Stdio};

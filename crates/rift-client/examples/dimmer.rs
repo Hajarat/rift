@@ -89,11 +89,10 @@ struct Dimmer {
 }
 
 impl Dimmer {
-    fn new(client: RiftMachClient) -> Self {
+    fn new(client: RiftMachClient, cid: ConnID) -> Self {
         Self {
             client,
-            // SAFETY: SLSMainConnectionID takes no arguments.
-            cid: SKYLIGHT.get().map_or(0, |skylight| unsafe { (skylight.main_connection_id)() }),
+            cid,
             dimmed: Arc::default(),
             space_by_display: HashMap::new(),
         }
@@ -230,12 +229,13 @@ fn set_brightness(cid: ConnID, changes: impl IntoIterator<Item = (WinID, f32)>) 
 }
 
 fn main() -> Result<()> {
-    SkyLight::load()?;
+    let skylight = SkyLight::load()?;
+    // SAFETY: SLSMainConnectionID takes no arguments.
+    let cid = unsafe { (skylight.main_connection_id)() };
     let client = RiftMachClient::connect()?;
     let events = client.subscribe(EventKind::All)?;
-    let mut dimmer = Dimmer::new(client);
+    let mut dimmer = Dimmer::new(client, cid);
 
-    let cid = dimmer.cid;
     let dimmed = Arc::clone(&dimmer.dimmed);
 
     ctrlc::set_handler(move || {

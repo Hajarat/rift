@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
-# The lint ratchet (foundation spec, appendix C): the counted lints may never rise.
+# The lint ratchet: the counted lints may never rise.
 #
 #   scripts/ratchet.sh            check the counts against lint-baseline.toml
 #   scripts/ratchet.sh --write    rewrite lint-baseline.toml with the current counts
 #
 # It counts each clippy and rustc warning once per source span, keyed by lint, plus
 # every #[allow(...)] and #[expect(...)] attribute in the Rust sources (a new one
-# silences a lint, so it raises a count instead). CI sets RATCHET_BASE_REF to the
-# commit the change builds on: a pull request's base branch, or the commit before a
-# push. No count may rise above that commit's baseline, so raising the numbers in the
+# silences a lint, so it raises a count instead). RATCHET_BASE_REF names the commit
+# to compare with (CI's workflow chooses it). No count may rise above that commit's
+# baseline, so raising the numbers in the
 # change's own copy does not help, and the lint levels in Cargo.toml and the options
 # in clippy.toml may not be weakened. The change's copy must also match the counts
 # exactly, so a fall is recorded in the same change.
@@ -114,39 +114,40 @@ if [ -n "$base" ]; then
     git show "$base_commit:$baseline" > "$work/base.toml"
     parse "$work/base.toml" > "$work/allowed.tsv"
     echo "comparing with the baseline on $base"
+
+    # Once the base has a baseline, the lint levels in Cargo.toml may not fall and
+    # clippy.toml may not change; the commit that sets the gates up may set them.
+    levels() {
+      awk '
+        /^\[/ { section = ($0 ~ /^\[(workspace\.)?lints\./) ? $0 : ""; next }
+        section != "" && /=/ {
+          name = $1; gsub(/"/, "", name)
+          level = $0
+          if (level ~ /level[[:space:]]*=/) sub(/.*level[[:space:]]*=[[:space:]]*"/, "", level)
+          else sub(/^[^=]*=[[:space:]]*"/, "", level)
+          sub(/".*/, "", level)
+          print section "\t" name "\t" level
+        }' | sort
+    }
+    rank() { case "$1" in forbid) echo 3 ;; deny) echo 2 ;; warn) echo 1 ;; *) echo 0 ;; esac; }
+    if git cat-file -e "$base_commit:Cargo.toml" 2>/dev/null; then
+      git show "$base_commit:Cargo.toml" | levels > "$work/base-levels.tsv"
+      levels < Cargo.toml > "$work/levels.tsv"
+      while IFS=$'\t' read -r section name level; do
+        now=$(awk -F'\t' -v s="$section" -v n="$name" '$1 == s && $2 == n { print $3 }' "$work/levels.tsv")
+        if [ "$(rank "$now")" -lt "$(rank "$level")" ]; then
+          echo "::error::Cargo.toml lowers $name in $section from $level to ${now:-nothing}"
+          failed=1
+        fi
+      done < "$work/base-levels.tsv"
+    fi
+    if ! diff -q <(git show "$base_commit:clippy.toml" 2>/dev/null || true) \
+        <(cat clippy.toml 2>/dev/null || true) > /dev/null; then
+      echo "::error::clippy.toml differs from $base; its options can switch lints off"
+      failed=1
+    fi
   else
     echo "$base has no $baseline yet; comparing with this tree's copy"
-  fi
-
-  # Lint levels in Cargo.toml may not fall, and clippy.toml may not change.
-  levels() {
-    awk '
-      /^\[/ { section = ($0 ~ /^\[(workspace\.)?lints\./) ? $0 : ""; next }
-      section != "" && /=/ {
-        name = $1; gsub(/"/, "", name)
-        level = $0
-        if (level ~ /level[[:space:]]*=/) sub(/.*level[[:space:]]*=[[:space:]]*"/, "", level)
-        else sub(/^[^=]*=[[:space:]]*"/, "", level)
-        sub(/".*/, "", level)
-        print section "\t" name "\t" level
-      }' | sort
-  }
-  rank() { case "$1" in forbid) echo 3 ;; deny) echo 2 ;; warn) echo 1 ;; *) echo 0 ;; esac; }
-  if git cat-file -e "$base_commit:Cargo.toml" 2>/dev/null; then
-    git show "$base_commit:Cargo.toml" | levels > "$work/base-levels.tsv"
-    levels < Cargo.toml > "$work/levels.tsv"
-    while IFS=$'\t' read -r section name level; do
-      now=$(awk -F'\t' -v s="$section" -v n="$name" '$1 == s && $2 == n { print $3 }' "$work/levels.tsv")
-      if [ "$(rank "$now")" -lt "$(rank "$level")" ]; then
-        echo "::error::Cargo.toml lowers $name in $section from $level to ${now:-nothing}"
-        failed=1
-      fi
-    done < "$work/base-levels.tsv"
-  fi
-  if ! diff -q <(git show "$base_commit:clippy.toml" 2>/dev/null || true) \
-      <(cat clippy.toml 2>/dev/null || true) > /dev/null; then
-    echo "::error::clippy.toml differs from $base; its options can switch lints off"
-    failed=1
   fi
 fi
 
