@@ -21,7 +21,9 @@ fn every_ipc_seed_decodes() {
 /// Fuzz target 2's invariant: a request that decodes encodes to one that decodes to the
 /// same request.
 fn round_trips(payload: &[u8]) -> Result<(), serde_json::Error> {
-    let Ok(request) = decode_request(payload) else { return Ok(()) };
+    let Ok(request) = decode_request(payload) else {
+        return Ok(());
+    };
     let encoded = serde_json::to_vec(&request)?;
     let again = decode_request(&encoded).map_err(|error| error.to_string());
     assert_eq!(

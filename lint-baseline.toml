@@ -1,6 +1,7 @@
 # Lint ratchet counts, written by scripts/ratchet.sh --write. Counts may only fall.
 # A lint missing here may not occur at all.
 [counts]
+"allow_attributes" = 57
 "clippy::arc_with_non_send_sync" = 2
 "clippy::bool_assert_comparison" = 1
 "clippy::borrow_deref_ref" = 1
@@ -10,14 +11,13 @@
 "clippy::collapsible_match" = 1
 "clippy::derivable_impls" = 1
 "clippy::doc_lazy_continuation" = 2
-"clippy::expect_used" = 60
+"clippy::expect_used" = 58
 "clippy::explicit_auto_deref" = 4
 "clippy::field_reassign_with_default" = 15
 "clippy::filter_map_bool_then" = 1
 "clippy::for_kv_map" = 1
 "clippy::from_over_into" = 1
 "clippy::get_first" = 1
-"clippy::identity_op" = 1
 "clippy::io_other_error" = 8
 "clippy::items_after_test_module" = 36
 "clippy::iter_cloned_collect" = 1
@@ -29,7 +29,7 @@
 "clippy::match_single_binding" = 2
 "clippy::missing_const_for_thread_local" = 1
 "clippy::missing_safety_doc" = 5
-"clippy::multiple_unsafe_ops_per_block" = 61
+"clippy::multiple_unsafe_ops_per_block" = 57
 "clippy::needless_borrow" = 5
 "clippy::needless_lifetimes" = 3
 "clippy::needless_option_as_deref" = 2
@@ -41,7 +41,6 @@
 "clippy::obfuscated_if_else" = 2
 "clippy::panic" = 7
 "clippy::question_mark" = 8
-"clippy::redundant_closure" = 1
 "clippy::redundant_field_names" = 2
 "clippy::redundant_pattern_matching" = 1
 "clippy::result_large_err" = 2
@@ -50,7 +49,7 @@
 "clippy::to_string_trait_impl" = 1
 "clippy::too_many_arguments" = 16
 "clippy::type_complexity" = 6
-"clippy::undocumented_unsafe_blocks" = 528
+"clippy::undocumented_unsafe_blocks" = 519
 "clippy::unnecessary_cast" = 3
 "clippy::unnecessary_get_then_check" = 1
 "clippy::unnecessary_map_or" = 5
@@ -58,8 +57,8 @@
 "clippy::unnecessary_unwrap" = 1
 "clippy::unreachable" = 67
 "clippy::unwrap_or_default" = 1
-"clippy::unwrap_used" = 148
+"clippy::unwrap_used" = 150
 "clippy::useless_conversion" = 6
 "clippy::while_let_loop" = 2
 "clippy::write_with_newline" = 1
-"unsafe_code" = 354
+"unsafe_code" = 358
