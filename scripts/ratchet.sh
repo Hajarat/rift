@@ -1,17 +1,24 @@
 #!/usr/bin/env bash
-# The lint ratchet: the counted lints may never rise.
+# The lint ratchet (foundation spec, appendix C): the crash-bar lints may never rise.
 #
 #   scripts/ratchet.sh            check the counts against lint-baseline.toml
 #   scripts/ratchet.sh --write    rewrite lint-baseline.toml with the current counts
 #
-# It counts each clippy and rustc warning once per source span, keyed by lint, plus
-# every #[allow(...)] and #[expect(...)] attribute in the Rust sources (a new one
-# silences a lint, so it raises a count instead). RATCHET_BASE_REF names the commit
-# to compare with (CI's workflow chooses it). No count may rise above that commit's
-# baseline, so raising the numbers in the
-# change's own copy does not help, and the lint levels in Cargo.toml and the options
-# in clippy.toml may not be weakened. The change's copy must also match the counts
-# exactly, so a fall is recorded in the same change.
+# Clippy runs with each counted lint at --force-warn, which no #[allow], #[expect],
+# cfg_attr, [lints] table, lint group or priority can lower, so every occurrence is
+# counted where it is, once per source span and macro call site; one beneath an
+# #[expect] counts too. unsafe_code is counted outside src/sys/ only, where each crate
+# allows it. What could still lower the counts is refused or cleared: RUSTFLAGS and
+# wrappers (cleared here), clippy.toml or .cargo/config anywhere but the root, a change
+# to either root file once the base has a baseline, and a local crate outside the
+# workspace, which clippy would not lint.
+#
+# RATCHET_BASE_REF names the commit to compare with (CI's workflow chooses it). No
+# count may rise above that commit's baseline, so raising the numbers in the change's
+# own copy does not help, and the change's copy must match the counts exactly, so a
+# fall is recorded in the same change. Counts depend on the clippy version, so the
+# baseline records the version that wrote it and the lint job pins that toolchain; a
+# change that bumps it may change nothing but the toolchain and the baseline.
 set -euo pipefail
 export LC_ALL=C
 
@@ -24,79 +31,37 @@ case "${1:-}" in
   *) echo "usage: $0 [--write]" >&2; exit 2 ;;
 esac
 
+counted=(
+  clippy::unwrap_used clippy::expect_used clippy::panic clippy::todo clippy::unimplemented
+  clippy::unreachable clippy::undocumented_unsafe_blocks clippy::multiple_unsafe_ops_per_block
+  clippy::allow_attributes_without_reason unsafe_code unsafe_op_in_unsafe_fn
+)
+
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
-
-# One line per warning: lint, then its span. Duplicates come from targets that compile
-# the same file twice (the library and its test harness). The whole span is the key:
-# x.unwrap().unwrap() gives two warnings that start at the same place.
-status=0
-cargo clippy --workspace --all-targets --locked --message-format=json --quiet \
-  > "$work/clippy.json" || status=$?
-if [ "$status" -ne 0 ]; then
-  jq -r 'select(.reason == "compiler-message") | .message
-    | select(.level == "error") | .rendered' "$work/clippy.json" >&2 || true
-  echo "cargo clippy failed (exit $status)" >&2
-  exit 1
-fi
-jq -r 'select(.reason == "compiler-message") | .message
-  | select(.level == "warning" and .code != null)
-  | (.spans[] | select(.is_primary)) as $s
-  | [.code.code, $s.file_name, $s.line_start, $s.column_start, $s.line_end, $s.column_end]
-  | @tsv' \
-  "$work/clippy.json" | sort -u > "$work/warnings.tsv"
-
-# Lint attributes in every Rust source git knows of or would add, build scripts too.
-# Comments are dropped first; the pattern takes #[allow(, #![allow(, spaces inside
-# the brackets and cfg_attr(..., allow(...)), and the same for expect.
-attributes() {
-  git ls-files -z --cached --others --exclude-standard -- '*.rs' \
-    | xargs -0 -r perl -0777 -e '
-        my $kind = shift;
-        my $n = 0;
-        for my $file (@ARGV) {
-          open(my $fh, "<", $file) or next;
-          local $/;
-          my $text = <$fh>;
-          $text =~ s{/\*.*?\*/}{}gs;
-          $text =~ s{//[^\n]*}{}g;
-          $n += () = $text =~ /#!?\[\s*(?:cfg_attr\s*\((?:[^()]|\([^()]*\))*?,\s*)?$kind\s*\(/g;
-        }
-        print "$n\n";' "$1"
-}
-
-{
-  cut -f1 "$work/warnings.tsv" | sort | uniq -c | awk '{ print $2 "\t" $1 }'
-  for kind in allow expect; do
-    count=$(attributes "$kind" | awk '{ n += $1 } END { print n + 0 }')
-    if [ "$count" -gt 0 ]; then printf '%s_attributes\t%s\n' "$kind" "$count"; fi
-  done
-} | sort > "$work/actual.tsv"
-
-render() {
-  echo "# Lint ratchet counts, written by scripts/ratchet.sh --write. Counts may only fall."
-  echo "# A lint missing here may not occur at all."
-  echo "[counts]"
-  awk -F'\t' '{ printf "\"%s\" = %s\n", $1, $2 }' "$1"
-}
-
-if [ "$mode" = write ]; then
-  render "$work/actual.tsv" > "$baseline"
-  echo "wrote $baseline"
-  exit 0
-fi
-
-# Reads a baseline file into "lint<TAB>count" lines.
-parse() { sed -nE 's/^"([^"]+)"[[:space:]]*=[[:space:]]*([0-9]+).*/\1\t\2/p' "$1" | sort; }
-
-[ -f "$baseline" ] || { echo "$baseline is missing; run $0 --write" >&2; exit 1; }
-parse "$baseline" > "$work/own.tsv"
-cp "$work/own.tsv" "$work/allowed.tsv"
-
 failed=0
+fail() { echo "::error::$*"; failed=1; }
+
+# Configuration that could lower a lint: only the root copies may exist.
+git ls-files -z --cached --others --exclude-standard > "$work/files"
+while IFS= read -r -d '' file; do
+  case "$file" in
+    */clippy.toml | .clippy.toml | */.clippy.toml)
+      fail "$file: only the root clippy.toml may configure clippy" ;;
+    */.cargo/config | */.cargo/config.toml)
+      fail "$file: only the root .cargo/config.toml may configure cargo" ;;
+  esac
+done < "$work/files"
+for config in .cargo/config .cargo/config.toml; do
+  if [ -f "$config" ] && grep -qiE 'rustflags|wrapper|clippy|lints' "$config"; then
+    fail "$config sets rustflags, a wrapper or a clippy option, which can switch lints off"
+  fi
+done
+
 base="${RATCHET_BASE_REF:-}"
 # GitHub gives an all-zero commit before a push that creates a branch: no base.
 if [[ "$base" =~ ^0+$ ]]; then base=""; fi
+base_commit=""
 if [ -n "$base" ]; then
   # A base that does not resolve fails closed: falling back to this tree's own
   # baseline would let a raised baseline through.
@@ -112,43 +77,107 @@ if [ -n "$base" ]; then
   fi
   if git cat-file -e "$base_commit:$baseline" 2>/dev/null; then
     git show "$base_commit:$baseline" > "$work/base.toml"
+    # Once the base has a baseline, the root configuration may not change; the commit
+    # that sets the gates up may set it.
+    for config in clippy.toml .cargo/config .cargo/config.toml; do
+      if ! diff -q <(git show "$base_commit:$config" 2>/dev/null || true) \
+          <(cat "$config" 2>/dev/null || true) > /dev/null; then
+        fail "$config differs from $base; its options can switch lints off"
+      fi
+    done
+  fi
+fi
+# Configuration that could switch lints off would also change what clippy reports.
+[ "$failed" -eq 0 ] || exit 1
+
+# One line per warning of a counted lint: lint, its span, and the macro call sites it
+# was expanded from. Duplicates come from targets that compile the same file twice
+# (the library and its test harness).
+version=$(cargo clippy --version)
+force=()
+for lint in "${counted[@]}"; do force+=(--force-warn "$lint"); done
+status=0
+env -u RUSTFLAGS -u RUSTC_WRAPPER -u CARGO_BUILD_RUSTFLAGS -u CARGO_BUILD_RUSTC_WRAPPER \
+  CARGO_ENCODED_RUSTFLAGS= CLIPPY_CONF_DIR="$PWD" \
+  cargo clippy --workspace --all-targets --locked --message-format=json --quiet \
+  -- "${force[@]}" > "$work/clippy.json" || status=$?
+if [ "$status" -ne 0 ]; then
+  jq -r 'select(.reason == "compiler-message") | .message
+    | select(.level == "error") | .rendered' "$work/clippy.json" >&2 || true
+  echo "cargo clippy failed (exit $status)" >&2
+  exit 1
+fi
+printf '%s\n' "${counted[@]}" | jq -R . | jq -s . > "$work/counted.json"
+jq -r --slurpfile counted "$work/counted.json" '
+  def calls: if .expansion == null then ""
+    else (.expansion.span | "\(.file_name):\(.line_start):\(.column_start) " + calls) end;
+  select(.reason == "compiler-message") | .message
+  | select(.level == "warning" and .code != null)
+  | .code.code as $lint | select($counted[0] | any(.[]; . == $lint))
+  | (.spans[] | select(.is_primary)) as $s
+  | select($lint != "unsafe_code" or ($s.file_name | test("(^|/)src/sys/") | not))
+  | [$lint, $s.file_name, $s.line_start, $s.column_start, $s.line_end, $s.column_end, ($s | calls)]
+  | @tsv' "$work/clippy.json" | sort -u > "$work/warnings.tsv"
+
+for lint in "${counted[@]}"; do
+  printf '%s\t%s\n' "$lint" "$(awk -F'\t' -v l="$lint" '$1 == l' "$work/warnings.tsv" | wc -l | tr -d ' ')"
+done | sort > "$work/actual.tsv"
+
+# A local crate that is not a workspace member is never linted.
+cargo metadata --format-version 1 --locked --quiet > "$work/metadata.json"
+jq -r '.workspace_members as $members | .packages[]
+  | select(.source == null and (.id as $id | $members | index($id) | not))
+  | .manifest_path' "$work/metadata.json" | while IFS= read -r manifest; do
+  echo "::error::$manifest is a local crate outside the workspace, so clippy does not lint it"
+  echo outside >> "$work/outside"
+done
+[ -s "$work/outside" ] && failed=1
+
+render() {
+  echo "# Lint ratchet counts, written by scripts/ratchet.sh --write. Counts may only fall."
+  echo "# clippy: $version"
+  echo "[counts]"
+  awk -F'\t' '{ printf "\"%s\" = %s\n", $1, $2 }' "$1"
+}
+
+if [ "$mode" = write ]; then
+  [ "$failed" -eq 0 ] || exit 1
+  render "$work/actual.tsv" > "$baseline"
+  echo "wrote $baseline"
+  exit 0
+fi
+
+# Reads a baseline file into "lint<TAB>count" lines, and its clippy version.
+parse() { sed -nE 's/^"([^"]+)"[[:space:]]*=[[:space:]]*([0-9]+).*/\1\t\2/p' "$1" | sort; }
+recorded_version() { sed -n 's/^# clippy: //p' "$1"; }
+
+[ -f "$baseline" ] || { echo "$baseline is missing; run $0 --write" >&2; exit 1; }
+parse "$baseline" > "$work/own.tsv"
+cp "$work/own.tsv" "$work/allowed.tsv"
+own_version=$(recorded_version "$baseline")
+if [ "$own_version" != "$version" ]; then
+  fail "$baseline was written by ${own_version:-an unrecorded clippy}, this is $version; the lint job must run the toolchain the baseline records"
+fi
+
+if [ -s "$work/base.toml" ]; then
+  base_version=$(recorded_version "$work/base.toml")
+  if [ "$base_version" = "$version" ]; then
     parse "$work/base.toml" > "$work/allowed.tsv"
     echo "comparing with the baseline on $base"
-
-    # Once the base has a baseline, the lint levels in Cargo.toml may not fall and
-    # clippy.toml may not change; the commit that sets the gates up may set them.
-    levels() {
-      awk '
-        /^\[/ { section = ($0 ~ /^\[(workspace\.)?lints\./) ? $0 : ""; next }
-        section != "" && /=/ {
-          name = $1; gsub(/"/, "", name)
-          level = $0
-          if (level ~ /level[[:space:]]*=/) sub(/.*level[[:space:]]*=[[:space:]]*"/, "", level)
-          else sub(/^[^=]*=[[:space:]]*"/, "", level)
-          sub(/".*/, "", level)
-          print section "\t" name "\t" level
-        }' | sort
-    }
-    rank() { case "$1" in forbid) echo 3 ;; deny) echo 2 ;; warn) echo 1 ;; *) echo 0 ;; esac; }
-    if git cat-file -e "$base_commit:Cargo.toml" 2>/dev/null; then
-      git show "$base_commit:Cargo.toml" | levels > "$work/base-levels.tsv"
-      levels < Cargo.toml > "$work/levels.tsv"
-      while IFS=$'\t' read -r section name level; do
-        now=$(awk -F'\t' -v s="$section" -v n="$name" '$1 == s && $2 == n { print $3 }' "$work/levels.tsv")
-        if [ "$(rank "$now")" -lt "$(rank "$level")" ]; then
-          echo "::error::Cargo.toml lowers $name in $section from $level to ${now:-nothing}"
-          failed=1
-        fi
-      done < "$work/base-levels.tsv"
-    fi
-    if ! diff -q <(git show "$base_commit:clippy.toml" 2>/dev/null || true) \
-        <(cat clippy.toml 2>/dev/null || true) > /dev/null; then
-      echo "::error::clippy.toml differs from $base; its options can switch lints off"
-      failed=1
-    fi
   else
-    echo "$base has no $baseline yet; comparing with this tree's copy"
+    # A toolchain bump changes what clippy finds, so its counts start afresh, from a
+    # change that touches nothing else.
+    merge_base=$(git merge-base "$base_commit" HEAD)
+    others=$({ git diff --name-only "$merge_base"; git ls-files --others --exclude-standard; } \
+      | grep -vxE "$baseline|\.github/workflows/[^/]+\.ya?ml|rust-toolchain(\.toml)?" || true)
+    if [ -n "$others" ]; then
+      fail "this change moves clippy from ${base_version:-an unrecorded version} to $version and also changes $(echo $others); bump the toolchain in a change of its own"
+    else
+      echo "notice: clippy moves from ${base_version:-an unrecorded version} to $version; the counts are this change's own"
+    fi
   fi
+elif [ -n "$base" ]; then
+  echo "$base has no $baseline yet; comparing with this tree's copy"
 fi
 
 # lint, actual, allowed (from the base branch), recorded (in this tree)
@@ -172,4 +201,4 @@ if [ "$failed" -ne 0 ]; then
   render "$work/actual.tsv"
   exit 1
 fi
-echo "ratchet: $(wc -l < "$work/actual.tsv" | tr -d ' ') counts, none above the baseline"
+echo "ratchet: ${#counted[@]} lints counted, none above the baseline"

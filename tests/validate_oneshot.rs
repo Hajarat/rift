@@ -32,7 +32,10 @@ fn validate(home: &Path, config: &Path) -> Option<i32> {
 #[test]
 fn validate_leaves_no_marker_and_always_exits() {
     let home = tempfile::tempdir().unwrap();
-    let state = home.path().join("Library/Application Support/rift");
+    let state = home
+        .path()
+        .join("Library/Application Support")
+        .join(rift_wm::common::PRODUCT_NAME);
 
     let bad = home.path().join("bad.toml");
     std::fs::write(&bad, "not = [toml").unwrap();
@@ -48,9 +51,15 @@ fn validate_leaves_no_marker_and_always_exits() {
         let code = validate(home.path(), &good);
         assert!(code.is_some(), "run {run} never exited");
     }
+    // No running marker, crash record or anything else of the crash guard's.
+    let left: Vec<_> = std::fs::read_dir(&state)
+        .map(|entries| {
+            entries.filter_map(|entry| entry.ok()).map(|entry| entry.file_name()).collect()
+        })
+        .unwrap_or_default();
     assert!(
-        !state.join("running").exists(),
-        "--validate leaves no running marker"
+        left.is_empty(),
+        "--validate left {left:?} in {}",
+        state.display()
     );
-    assert!(!state.join("crashes").exists(), "--validate records no crash");
 }

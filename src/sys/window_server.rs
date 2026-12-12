@@ -1,4 +1,5 @@
-// Modified in the Hajarat/rift fork, December 2026: reasons on its allow attributes, for the lint gates.
+// Modified in the Hajarat/rift fork, December 2026: reasons on its allow attributes, for the lint
+// gates; window queries switched off when macOS lacks part of their functions.
 #[cfg(test)]
 use std::cell::RefCell;
 use std::ffi::{CStr, c_int};
@@ -28,13 +29,13 @@ use crate::actor::app::WindowId;
 use crate::common::collections::{HashMap, HashSet};
 use crate::sys::app::pid_t;
 use crate::sys::axuielement::{AXUIElement, Error as AxError};
-use crate::sys::cg_ok;
 #[cfg(not(test))]
 use crate::sys::geometry::CGRectExt;
 use crate::sys::mach::mach_get_window_sub_level;
 use crate::sys::process::ProcessSerialNumber;
 use crate::sys::screen::{ScreenInfo, SpaceId};
 use crate::sys::skylight::*;
+use crate::sys::{cg_ok, private_api};
 
 static LAST_WINDOWSERVER_ACTIVITY_US: AtomicU64 = AtomicU64::new(0);
 #[cfg(test)]
@@ -148,6 +149,9 @@ impl WindowIterator {
 
     /// `flags` controls optional result decoding; bit 0 requests window titles.
     fn new_from_cfarray(cf_numbers: *mut CFArray<CFNumber>, flags: c_int) -> Option<Self> {
+        if !private_api::has_all(private_api::WINDOW_QUERY_BY_ID) {
+            return None;
+        }
         let query = unsafe { SLSWindowQueryWindows(*G_CONNECTION, cf_numbers, flags) };
         if query.is_null() {
             return None;
@@ -160,8 +164,15 @@ impl WindowIterator {
         Self::from_owned_iterator(iter)
     }
 
+    /// None when this macOS lacks any of the iterator functions: a missing one would
+    /// read as a real answer.
     fn from_owned_iterator(iter: *mut CFType) -> Option<Self> {
         if iter.is_null() {
+            return None;
+        }
+        if !private_api::has_all(private_api::WINDOW_ITERATOR) {
+            // SAFETY: the caller hands over its reference to `iter`.
+            unsafe { CFRelease(iter) };
             return None;
         }
         let iterator = Self { iter };
@@ -309,6 +320,9 @@ unsafe fn set_window_query_value<T: Type>(query: *mut CFType, key: usize, value:
 
 /// Run a native, server-side window query and return its z-ordered iterator.
 fn window_query_run(filter: &WindowQueryFilter<'_>) -> Option<WindowIterator> {
+    if !private_api::has_all(private_api::WINDOW_QUERY) {
+        return None;
+    }
     let keys = (*WINDOW_QUERY_KEYS)?;
     let uses_explicit_spaces = !filter.spaces.is_empty();
     if (uses_explicit_spaces && keys.spaces == 0)
@@ -998,6 +1012,10 @@ pub fn key_focused_window(space: SpaceId) -> Option<WindowId> {
         return None;
     }
 
+    // A Space id of 0 is no Space (`CGSGetActiveSpace` is missing).
+    if space.get() == 0 {
+        return None;
+    }
     let filter = WindowQueryFilter {
         owner,
         spaces: &[space.get()],

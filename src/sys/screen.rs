@@ -1,5 +1,5 @@
 // Modified in the Hajarat/rift fork, December 2026: reasons on its allow attributes, for the lint
-// gates; the unused diagnostic helpers removed.
+// gates; the unused diagnostic helpers removed; a menu bar height when macOS does not report one.
 use std::cmp::Ordering;
 use std::mem::MaybeUninit;
 use std::ptr::NonNull;
@@ -310,7 +310,16 @@ fn menu_bar_hidden() -> bool {
     status != 0
 }
 
-pub fn menu_bar_height(did: u32) -> f64 {
+/// The menu bar's height on macOS 11 and later, on a display without a notch.
+const STANDARD_MENU_BAR_HEIGHT: f64 = 24.0;
+
+/// The menu bar's height on display `did`. On a macOS without the function that
+/// reports it, the standard height, or the notch's on a notched display: 0 would put
+/// windows under the bar.
+pub fn menu_bar_height(did: u32, notch_height: f64) -> f64 {
+    if !super::private_api::has_all(super::private_api::MENU_BAR_HEIGHT) {
+        return STANDARD_MENU_BAR_HEIGHT.max(notch_height);
+    }
     let mut height: u32 = 0;
     unsafe { SLSGetDisplayMenubarHeight(did, &mut height) };
     height as f64
@@ -382,7 +391,11 @@ fn rects_intersect(a: &CGRect, b: &CGRect) -> bool {
 fn constrain_display_bounds(did: u32, raw: CGRect, notch_height: f64) -> CGRect {
     let mut frame = raw;
 
-    let menu_bar_inset = menu_bar_inset(menu_bar_hidden(), menu_bar_height(did), notch_height);
+    let menu_bar_inset = menu_bar_inset(
+        menu_bar_hidden(),
+        menu_bar_height(did, notch_height),
+        notch_height,
+    );
     if menu_bar_inset > 0.0 {
         frame.origin.y += menu_bar_inset;
         frame.size.height = (frame.size.height - menu_bar_inset).max(0.0);

@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Self-test of scripts/ratchet.sh: each case builds a throwaway crate in a git repo
 # with this workspace's lints, commits a base, changes it, and checks what the ratchet
-# says. CI runs it before the ratchet itself. Needs cargo clippy, git, jq and perl;
-# the crates have no dependencies, so it runs offline.
+# says. CI runs it before the ratchet itself. Needs cargo clippy, git and jq; the
+# crates have no dependencies, so it runs offline.
 set -euo pipefail
 export LC_ALL=C
 
@@ -14,14 +14,15 @@ export CARGO_TARGET_DIR=$scratch/target
 lints=$(awk '/^\[/{ p = /^\[workspace\.lints\./ } p' "$root/Cargo.toml")
 failures=0
 
-# new_repo NAME LIB_RS: a repo whose first commit, origin/main, holds LIB_RS and a
-# baseline written from it.
+# new_repo NAME LIB_RS: a repo whose first commit, origin/main, holds LIB_RS, the
+# root clippy.toml and a baseline written from them.
 new_repo() {
   repo=$scratch/$1
   mkdir -p "$repo/src"
   printf '[package]\nname = "%s"\nversion = "0.1.0"\nedition = "2024"\n\n[workspace]\n\n[lints]\nworkspace = true\n\n%s\n' \
     "$1" "$lints" > "$repo/Cargo.toml"
   printf '%s\n' "$2" > "$repo/src/lib.rs"
+  cp "$root/clippy.toml" "$repo/clippy.toml"
   git -C "$repo" init -q -b main
   git -C "$repo" config user.email selftest@example.invalid
   git -C "$repo" config user.name selftest
@@ -49,49 +50,114 @@ new_repo chained 'pub fn f(x: Option<Option<i32>>) -> i32 { let _ = x.unwrap(); 
 printf '%s\n' 'pub fn f(x: Option<Option<i32>>) -> i32 { x.unwrap().unwrap() }' > "$repo/src/lib.rs"
 expect "a chained unwrap counts twice" 1 'unwrap_used rose to 2 \(baseline 1\)'
 
-new_repo allowed 'pub fn f(x: Option<i32>) -> i32 { x.unwrap_or(0) }'
+new_repo silenced 'pub fn clean() -> i32 { 0 }'
 cat > "$repo/src/lib.rs" <<'EOF'
-#[allow(clippy::unwrap_used, reason = "bypass")]
+#![allow(clippy::unwrap_used, reason = "an inner allow")]
 pub fn a(x: Option<i32>) -> i32 { x.unwrap() }
-#[allow(clippy::todo, reason = "bypass")]
-pub fn b() -> i32 { todo!() }
-mod m {
-    #![allow(unsafe_code, reason = "bypass")]
-}
-EOF
-expect "every #[allow] and #![allow] counts" 1 'allow_attributes rose to 3 \(baseline 0\)'
-
-new_repo expects 'pub fn clean() -> i32 { 0 }'
-cat > "$repo/src/lib.rs" <<'EOF'
-#[ expect(clippy::unwrap_used, reason = "spaces")]
-pub fn a(x: Option<i32>) -> i32 { x.unwrap() }
-#[cfg_attr(all(), expect(clippy::unwrap_used, reason = "cfg_attr"))]
+#[expect(clippy::unwrap_used, reason = "an expect")]
 pub fn b(x: Option<i32>) -> i32 { x.unwrap() }
+#[cfg_attr(all(), cfg_attr(all(), allow(clippy::unwrap_used, reason = "nested cfg_attr")))]
+pub fn c(x: Option<i32>) -> i32 { x.unwrap() }
+#[allow(dead_code, clippy::unwrap_used, reason = "appended to an existing allow")]
+pub fn d(x: Option<i32>) -> i32 { x.unwrap() }
+#[path = "../elsewhere/e.rs"]
+mod e;
 EOF
+mkdir -p "$repo/elsewhere"
+printf '%s\n' '#[allow(clippy::unwrap_used, reason = "included by path")]' \
+  'pub fn e(x: Option<i32>) -> i32 { x.unwrap() }' > "$repo/elsewhere/e.rs"
 cat > "$repo/build.rs" <<'EOF'
 #[expect(clippy::unwrap_used, reason = "build scripts are linted too")]
 fn main() { let _ = std::env::var("CARGO_PKG_NAME").unwrap(); }
 EOF
-expect "#[expect] with spaces, in cfg_attr and in build.rs counts" 1 \
-  'expect_attributes rose to 3 \(baseline 0\)'
-rm "$repo/build.rs"
-printf '%s\n' '// A comment naming #[expect(clippy::unwrap_used)] or /* #[allow(x)] */ is no attribute.' \
-  'pub fn clean() -> i32 { 0 }' > "$repo/src/lib.rs"
-expect "attributes in comments do not count" 0 'none above the baseline'
+expect "no allow, expect, cfg_attr or #[path] hides an unwrap" 1 \
+  'unwrap_used rose to 6 \(baseline 0\)'
 
-new_repo report 'pub fn clean() -> i32 { 0 }'
-cat > "$repo/src/lib.rs" <<'EOF'
-#[expect(clippy::unwrap_used, reason = "counted")]
-pub fn a(x: Option<i32>) -> i32 { x.unwrap() }
-pub fn b() -> i32 {
-    let x = 1;
-    let ptr = &raw const x;
+new_repo manifest 'pub fn clean() -> i32 { 0 }'
+printf '%s\n' 'pub fn a(x: Option<i32>) -> i32 { if x.is_none() { todo!() } x.unwrap() }' \
+  > "$repo/src/lib.rs"
+sed -i.bak -e 's/^workspace = true$/unwrap_used = "allow"/' -e 's/^\[lints\]$/[lints.clippy]/' \
+  -e 's/^todo = "deny"/todo = "allow" # level = "deny"/' "$repo/Cargo.toml"
+printf '%s\n' '[workspace.lints.clippy.restriction]' 'level = "allow"' 'priority = 1' >> "$repo/Cargo.toml"
+expect "a [lints] table, a priority group or a comment does not lower a lint" 1 \
+  'clippy::todo rose to 1.*|unwrap_used rose to 1'
+expect "both lints are counted" 1 'unwrap_used rose to 1'
+mv "$repo/Cargo.toml.bak" "$repo/Cargo.toml"
+
+new_repo flags 'pub fn clean() -> i32 { 0 }'
+printf '%s\n' 'pub fn a(x: Option<i32>) -> i32 { x.unwrap() }' > "$repo/src/lib.rs"
+out=$(cd "$repo" && RUSTFLAGS="--cap-lints allow" RATCHET_BASE_REF=origin/main "$ratchet" 2>&1) || true
+if grep -q 'unwrap_used rose to 1' <<< "$out"; then
+  echo "ok   RUSTFLAGS cannot cap the lints"
+else
+  echo "FAIL RUSTFLAGS cannot cap the lints:"; sed 's/^/    /' <<< "$out"; failures=$((failures + 1))
+fi
+
+new_repo macros 'macro_rules! deref { ($x:expr) => { unsafe { let p = &raw const $x; *p } }; }
+pub fn f(x: i32) -> i32 { deref!(x) }'
+cat >> "$repo/src/lib.rs" <<'EOF'
+pub fn g(x: i32) -> i32 { deref!(x) }
+pub fn h(x: i32) -> i32 { deref!(x) }
+EOF
+expect "each macro call site counts" 1 'unsafe_code rose to 3 \(baseline 1\)'
+
+new_repo sys 'pub fn clean() -> i32 { 0 }'
+cat >> "$repo/src/lib.rs" <<'EOF'
+mod sys;
+mod other;
+EOF
+mkdir -p "$repo/src/sys"
+for module in sys/mod other; do
+  cat > "$repo/src/$module.rs" <<'EOF'
+#![allow(unsafe_code, reason = "test")]
+pub fn read(x: i32) -> i32 {
+    let p = &raw const x;
     // SAFETY: a valid local.
-    unsafe { *ptr }
+    unsafe { *p }
 }
 EOF
-expect "every risen lint is reported" 1 'unsafe_code rose to 1'
-expect "the expected baseline is printed" 1 'The counts at this commit'
+done
+expect "unsafe_code counts outside src/sys/ only" 1 'unsafe_code rose to 1 \(baseline 0\)'
+
+new_repo config 'pub fn clean() -> i32 { 0 }'
+mkdir -p "$repo/sub/.cargo"
+printf 'too-many-arguments-threshold = 100\n' > "$repo/sub/clippy.toml"
+printf '[build]\nrustflags = ["--cap-lints", "allow"]\n' > "$repo/sub/.cargo/config.toml"
+expect "a clippy.toml below the root is refused" 1 'sub/clippy.toml: only the root'
+expect "a .cargo/config below the root is refused" 1 'sub/.cargo/config.toml: only the root'
+rm -r "$repo/sub"
+mkdir -p "$repo/.cargo"
+printf '[env]\nCLIPPY_CONF_DIR = { value = "alt", relative = true, force = true }\n' \
+  > "$repo/.cargo/config.toml"
+expect "the root .cargo/config may not set clippy options" 1 '\.cargo/config.toml sets'
+printf '[env]\nRUST_TEST_THREADS = "1"\n' > "$repo/.cargo/config.toml"
+expect "the root .cargo/config may not change" 1 '\.cargo/config.toml differs'
+rm -r "$repo/.cargo"
+printf 'allow-unwrap-in-consts = true\n' >> "$repo/clippy.toml"
+expect "the root clippy.toml may not change" 1 'clippy.toml differs'
+
+new_repo localdep 'pub fn clean() -> i32 { 0 }'
+mkdir -p "$scratch/outside-crate/src"
+printf '[package]\nname = "outside"\nversion = "0.1.0"\nedition = "2024"\n' \
+  > "$scratch/outside-crate/Cargo.toml"
+printf '%s\n' 'pub fn o(x: Option<i32>) -> i32 { x.unwrap() }' > "$scratch/outside-crate/src/lib.rs"
+printf '\n[dependencies]\noutside = { path = "../outside-crate" }\n' >> "$repo/Cargo.toml"
+(cd "$repo" && cargo generate-lockfile --offline -q)
+expect "a local crate outside the workspace is refused" 1 'outside the workspace'
+
+new_repo toolchain 'pub fn f(x: Option<i32>) -> i32 { x.unwrap() }'
+sed -i.bak 's/^# clippy: .*/# clippy: clippy 0.0.0 (an older toolchain)/' "$repo/lint-baseline.toml"
+expect "a baseline from another clippy is refused" 1 'was written by clippy 0.0.0'
+mv "$repo/lint-baseline.toml.bak" "$repo/lint-baseline.toml"
+git -C "$repo" commit -qam "an older toolchain" --allow-empty
+sed -i.bak 's/^# clippy: .*/# clippy: clippy 0.0.0 (an older toolchain)/' "$repo/lint-baseline.toml"
+git -C "$repo" commit -qam "the base, on an older toolchain"
+git -C "$repo" update-ref refs/remotes/origin/main HEAD
+mv "$repo/lint-baseline.toml.bak" "$repo/lint-baseline.toml"
+expect "a toolchain bump on its own starts the counts afresh" 0 'clippy moves from'
+printf '%s\n' 'pub fn g(x: Option<i32>) -> i32 { x.unwrap() }' >> "$repo/src/lib.rs"
+(cd "$repo" && "$ratchet" --write > /dev/null)
+expect "a toolchain bump with other changes is refused" 1 'in a change of its own'
 
 new_repo baseref 'pub fn f(x: Option<i32>) -> i32 { x.unwrap_or(0) }'
 printf '%s\n' 'pub fn f(x: Option<i32>) -> i32 { x.unwrap() }' > "$repo/src/lib.rs"
@@ -103,20 +169,13 @@ expect "the pushed commit as its own base fails" 1 'is this commit' HEAD
 expect "a new branch (all-zero base) checks its own copy" 0 'none above the baseline' \
   0000000000000000000000000000000000000000
 
-new_repo levels 'pub fn f(x: Option<i32>) -> i32 { x.unwrap_or(0) }'
-sed -i.bak 's/^unwrap_used = "warn"/unwrap_used = "allow"/' "$repo/Cargo.toml"
-expect "a lint level may not fall" 1 'lowers unwrap_used'
-mv "$repo/Cargo.toml.bak" "$repo/Cargo.toml"
-printf 'allow-unwrap-in-consts = true\n' > "$repo/clippy.toml"
-expect "clippy.toml may not change" 1 'clippy.toml differs'
-
 # The commit that sets the gates up, on a base with no baseline, may set them.
 new_repo bootstrap 'pub fn f(x: Option<i32>) -> i32 { x.unwrap_or(0) }'
 git -C "$repo" rm -q lint-baseline.toml
 git -C "$repo" commit -qm "before the gates"
 git -C "$repo" update-ref refs/remotes/origin/main HEAD
 (cd "$repo" && "$ratchet" --write > /dev/null)
-printf 'allow-unwrap-in-consts = true\n' > "$repo/clippy.toml"
+printf 'allow-unwrap-in-consts = true\n' >> "$repo/clippy.toml"
 expect "a base with no baseline lets the gates be set up" 0 'has no lint-baseline.toml yet'
 
 if [ "$failures" -ne 0 ]; then

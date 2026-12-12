@@ -83,6 +83,48 @@ fn lookup(name: &'static str) -> usize {
     unsafe { dlsym(RTLD_DEFAULT, name.as_ptr().cast()) as usize }
 }
 
+/// Whether this macOS has every function of `group`. Some functions only mean
+/// something together: a window iterator is read through all of the iterator
+/// functions, and a missing one would read as a real answer (level 0 is an ordinary
+/// window, parent 0 a top-level one). Callers check the whole group at the entry
+/// point and switch the feature off when any member is missing.
+pub fn has_all(group: &[&Symbol]) -> bool { group.iter().all(|symbol| symbol.address() != 0) }
+
+/// The functions that read a window iterator.
+pub static WINDOW_ITERATOR: &[&Symbol] = &[
+    &symbols::SLSWindowIteratorAdvance,
+    &symbols::SLSWindowIteratorGetParentID,
+    &symbols::SLSWindowIteratorGetWindowID,
+    &symbols::SLSWindowIteratorGetTags,
+    &symbols::SLSWindowIteratorGetAttributes,
+    &symbols::SLSWindowIteratorGetLevel,
+    &symbols::SLSWindowIteratorGetCount,
+    &symbols::SLSWindowIteratorGetAttachedWindowCount,
+    &symbols::SLSWindowIteratorGetPID,
+    &symbols::SLSWindowIteratorGetBounds,
+    &symbols::SLSWindowIteratorCopyTitle,
+    &symbols::SLSWindowIteratorGetAlpha,
+    &symbols::SLSWindowIteratorGetConstraints,
+];
+
+/// The functions that build and run a filtered window query. Without
+/// `SLSWindowQuerySetValue` a query would run with no owner, Space or tag filter.
+pub static WINDOW_QUERY: &[&Symbol] = &[
+    &symbols::SLSWindowQueryCreate,
+    &symbols::SLSWindowQuerySetValue,
+    &symbols::SLSWindowQueryRun,
+    &symbols::SLSWindowQueryResultCopyWindows,
+];
+
+/// The functions that query windows by ID.
+pub static WINDOW_QUERY_BY_ID: &[&Symbol] = &[
+    &symbols::SLSWindowQueryWindows,
+    &symbols::SLSWindowQueryResultCopyWindows,
+];
+
+/// The function that reports the menu bar's height.
+pub static MENU_BAR_HEIGHT: &[&Symbol] = &[&symbols::SLSGetDisplayMenubarHeight];
+
 /// Looks up every private function now, so that each one missing is logged once at
 /// startup. Returns the missing ones.
 pub fn check_all() -> Vec<&'static Symbol> {
@@ -156,6 +198,8 @@ macro_rules! private_function {
 }
 
 // Each entry: [the feature that needs it, what a call returns when it is missing].
+// The window iterator and query functions are only called once their whole group
+// is present (`has_all`), so their values here are never read.
 private_functions! {
     ["window queries", AXError::Failure]
     unsafe fn _AXUIElementGetWindow(elem: *mut AXUIElement, wid: *mut CGWindowID) -> AXError;
@@ -169,6 +213,7 @@ private_functions! {
         value: *mut CFType,
     ) -> CGError;
     /// this does not work and we should not rely on it
+    /// 0 is no Space: `key_focused_window` finds no window in it.
     ["spaces", 0]
     unsafe fn CGSGetActiveSpace(cid: c_int) -> u64;
     ["spaces", std::ptr::null_mut()]
@@ -278,6 +323,7 @@ private_functions! {
     unsafe fn SLSSpaceGetType(cid: cid_t, sid: u64) -> c_int;
     ["menu bar and Dock geometry", K_CG_ERROR_FAILURE]
     unsafe fn SLSGetMenuBarAutohideEnabled(cid: cid_t, enabled: *mut i32) -> i32;
+    /// On a miss `menu_bar_height` uses the standard height instead.
     ["menu bar and Dock geometry", K_CG_ERROR_FAILURE]
     unsafe fn SLSGetDisplayMenubarHeight(did: u32, height: *mut u32) -> i32;
     ["menu bar and Dock geometry", false]
@@ -398,6 +444,35 @@ mod tests {
             assert_ne!(kind, 4, "Space {sid:#x} reads as a fullscreen Space");
         }
         MISSING.with(|missing| missing.borrow_mut().clear());
+    }
+
+    #[test]
+    fn one_missing_member_switches_its_whole_group_off() {
+        for group in [WINDOW_ITERATOR, WINDOW_QUERY, WINDOW_QUERY_BY_ID] {
+            assert!(has_all(group), "this macOS has every function of the group");
+            for member in group {
+                MISSING.with(|missing| missing.borrow_mut().push(member.name()));
+                assert!(!has_all(group), "{} is missing", member.name());
+                MISSING.with(|missing| missing.borrow_mut().clear());
+            }
+        }
+    }
+
+    #[test]
+    fn every_window_iterator_and_query_function_is_in_its_group() {
+        let grouped = |name: &str, group: &[&Symbol]| group.iter().any(|s| s.name() == name);
+        for symbol in PRIVATE_SYMBOLS {
+            let name = symbol.name();
+            if name.starts_with("SLSWindowIterator") {
+                assert!(grouped(name, WINDOW_ITERATOR), "{name}");
+            }
+            if name.starts_with("SLSWindowQuery") {
+                assert!(
+                    grouped(name, WINDOW_QUERY) || grouped(name, WINDOW_QUERY_BY_ID),
+                    "{name}"
+                );
+            }
+        }
     }
 
     #[test]

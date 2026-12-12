@@ -224,10 +224,10 @@ fn plist_contents() -> io::Result<String> {
 }
 
 /// A stop or restart asked for here is not a crash: the crash guard's running
-/// marker goes before launchd ends the agent.
+/// markers go before launchd ends the agent.
 fn forget_running_marker() {
     if let Some(dir) = CrashGuard::default_dir() {
-        CrashGuard::new(dir).forget_marker();
+        CrashGuard::new(dir).forget_markers();
     }
 }
 

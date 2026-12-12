@@ -185,15 +185,10 @@ fn main() {
         NSApplication::load();
     }
 
-    if let Some(guard) = guard {
-        if let Startup::SafeMode { recent_crashes } = guard.start(SystemTime::now(), process::id())
-        {
-            safe_mode::run(mtm, Reason::RepeatedCrashes { recent_crashes });
-        }
-        // A second instance leaves the first one's marker alone, on a signal too.
-        if guard.owns_marker(process::id()) {
-            rift_wm::sys::termination::remove_marker_on_terminate(&guard.marker_path());
-        }
+    if let Some(guard) = guard
+        && let Startup::SafeMode { recent_crashes } = crash_guard::start_process(guard)
+    {
+        safe_mode::run(mtm, Reason::RepeatedCrashes { recent_crashes });
     }
 
     unsafe { SLSWindowManagementBridgeSetDelegate(std::ptr::null_mut()) };

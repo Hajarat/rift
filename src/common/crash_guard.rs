@@ -1,20 +1,23 @@
 //! The crash guard (foundation spec, appendix D).
 //!
-//! At startup the app writes a running marker and deletes it on a clean shutdown. A
-//! marker still there at the next start means the previous run crashed, whatever
-//! killed it (a panic, a segfault, an Objective-C exception, SIGKILL), and one line
-//! goes into the crash record. The panic hook writes its own line, with the message,
-//! and removes the marker so the crash is not counted twice. Three crashes within
-//! five minutes start the app in safe mode, where it neither tiles nor hides
-//! anything, so launchd cannot restart a crashing app forever.
+//! Each running instance writes its own running marker, `running-<pid>`, and holds an
+//! exclusive lock on it for its whole life; the kernel drops the lock when the process
+//! ends, however it ends. A clean shutdown deletes the marker. A marker that is still
+//! there with nobody holding its lock means its process crashed, whatever killed it (a
+//! panic, a segfault, an Objective-C exception, SIGKILL): the next instance to start
+//! records one line for it in the crash record and deletes it. An instance only ever
+//! deletes its own marker, so a second instance started by hand cannot hide the
+//! daemon's crash, nor the daemon a second instance's. The panic hook writes its own
+//! line, with the message, and deletes the marker so the crash is not counted twice.
+//! Three crashes within five minutes start the app in safe mode, where it neither tiles
+//! nor hides anything, so launchd cannot restart a crashing app forever.
 
-use std::fs;
+use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::common::PRODUCT_NAME;
-use crate::sys::process;
 
 /// Crashes within this window count towards safe mode.
 pub const CRASH_WINDOW: Duration = Duration::from_secs(5 * 60);
@@ -23,8 +26,12 @@ pub const CRASH_LIMIT: usize = 3;
 /// The record keeps this many lines; older ones are dropped when it is written.
 const KEPT_LINES: usize = 32;
 
-const MARKER: &str = "running";
+/// Markers are `running-<pid>`.
+const MARKER_PREFIX: &str = "running-";
 const RECORD: &str = "crashes";
+/// Held while the record is read and rewritten, so two instances starting at once
+/// neither lose a line nor count one dead marker twice.
+const RECORD_LOCK: &str = "crashes.lock";
 
 /// What the app should do at startup.
 #[derive(Debug, PartialEq, Eq)]
@@ -36,105 +43,167 @@ pub enum Startup {
     },
 }
 
-/// The marker and record for one install, in one directory.
-#[derive(Debug, Clone)]
+/// This process's marker, open and locked for as long as the process runs.
+#[derive(Debug)]
+struct Marker {
+    path: PathBuf,
+    _lock: File,
+}
+
+/// The markers and record for one install, in one directory.
+#[derive(Debug)]
 pub struct CrashGuard {
     dir: PathBuf,
+    marker: OnceLock<Marker>,
 }
 
 impl CrashGuard {
-    pub fn new(dir: impl Into<PathBuf>) -> Self { Self { dir: dir.into() } }
+    pub fn new(dir: impl Into<PathBuf>) -> Self {
+        Self {
+            dir: dir.into(),
+            marker: OnceLock::new(),
+        }
+    }
 
     /// `~/Library/Application Support/<PRODUCT_NAME>`.
     pub fn default_dir() -> Option<PathBuf> {
         dirs::home_dir().map(|home| home.join("Library/Application Support").join(PRODUCT_NAME))
     }
 
-    pub fn marker_path(&self) -> PathBuf { self.dir.join(MARKER) }
+    /// The marker process `pid` writes.
+    pub fn marker_path(&self, pid: u32) -> PathBuf {
+        self.dir.join(format!("{MARKER_PREFIX}{pid}"))
+    }
 
     pub fn record_path(&self) -> PathBuf { self.dir.join(RECORD) }
 
-    /// Records a crash if the previous run left its marker, decides whether to start in
-    /// safe mode, and, unless it does, writes this run's marker. A marker whose process
-    /// is still running (the same pid and start time) belongs to another instance: it is
-    /// no crash, and it stays. Crash lines dated after `now` (the clock went back) are
-    /// dropped, so they cannot count once the clock catches up.
+    /// Whether this guard has written its marker and holds it.
+    pub fn has_marker(&self) -> bool { self.marker.get().is_some() }
+
+    /// Records one crash for each marker nobody holds, decides whether to start in safe
+    /// mode and, unless it does, writes and locks this run's marker. Markers other
+    /// instances hold are theirs and stay. Crash lines dated after `now` (the clock went
+    /// back) are dropped, so they cannot count once the clock catches up.
     pub fn start(&self, now: SystemTime, pid: u32) -> Startup {
-        self.prune(now);
-        let marker = fs::read_to_string(self.marker_path()).ok();
-        let another_instance = marker
-            .as_deref()
-            .and_then(Owner::parse)
-            .is_some_and(|owner| owner.pid != pid && owner.is_running());
-        if let Some(previous) = marker.filter(|_| !another_instance) {
-            let previous = previous.split_whitespace().collect::<Vec<_>>().join(" ");
-            self.append(
-                now,
-                pid,
-                &format!("previous run did not shut down cleanly ({previous})"),
-            );
+        if fs::create_dir_all(&self.dir).is_err() {
+            return Startup::Normal;
         }
-        let recent_crashes = self.recent_crashes(now);
-        if recent_crashes >= CRASH_LIMIT {
-            if !another_instance {
-                let _ = fs::remove_file(self.marker_path());
+        let recent_crashes = self.with_record(|| {
+            let mut lines = self.lines_until(unix_seconds(now));
+            for (path, previous) in self.dead_markers() {
+                let previous = previous.split_whitespace().collect::<Vec<_>>().join(" ");
+                lines.push(line(
+                    now,
+                    pid,
+                    &format!("previous run did not shut down cleanly ({previous})"),
+                ));
+                let _ = fs::remove_file(path);
             }
+            self.write_record(&lines);
+            count_recent(&lines, now)
+        });
+        if recent_crashes >= CRASH_LIMIT {
             return Startup::SafeMode { recent_crashes };
         }
-        if !another_instance {
-            self.write_marker(now, pid);
-        }
+        self.write_marker(now, pid);
         Startup::Normal
-    }
-
-    /// Whether the running marker is process `pid`'s own. Only its owner removes it.
-    pub fn owns_marker(&self, pid: u32) -> bool {
-        fs::read_to_string(self.marker_path())
-            .ok()
-            .as_deref()
-            .and_then(Owner::parse)
-            .is_some_and(|owner| owner.is(pid))
     }
 
     /// Called from the panic hook, before the process aborts.
     pub fn record_panic(&self, now: SystemTime, pid: u32, description: &str) {
-        self.append(now, pid, &format!("panic: {description}"));
-        if self.owns_marker(pid) {
-            let _ = fs::remove_file(self.marker_path());
+        let _ = fs::create_dir_all(&self.dir);
+        self.with_record(|| {
+            let mut lines = self.lines_until(unix_seconds(now));
+            lines.push(line(now, pid, &format!("panic: {description}")));
+            self.write_record(&lines);
+        });
+        self.remove_marker();
+    }
+
+    /// A clean shutdown: this run is not a crash.
+    pub fn clean_shutdown(&self) { self.remove_marker(); }
+
+    /// Removes every marker: `service stop` and `service restart`, which end the agent on
+    /// purpose from another process, so that launchd's kill is not counted as a crash.
+    pub fn forget_markers(&self) {
+        for path in self.markers() {
+            let _ = fs::remove_file(path);
         }
     }
 
-    /// A clean shutdown of process `pid`: its run is not a crash. A marker another
-    /// instance wrote stays; one that cannot be read goes.
-    pub fn clean_shutdown(&self, pid: u32) {
-        let Ok(text) = fs::read_to_string(self.marker_path()) else {
-            return;
-        };
-        if Owner::parse(&text).is_none_or(|owner| owner.is(pid)) {
-            let _ = fs::remove_file(self.marker_path());
-        }
-    }
-
-    /// Removes the marker whoever wrote it: `service stop` and `service restart`, which
-    /// end the agent on purpose.
-    pub fn forget_marker(&self) { let _ = fs::remove_file(self.marker_path()); }
-
-    /// "Restart" from safe mode: forget every crash.
+    /// "Restart" from safe mode after repeated crashes: forget every crash.
     pub fn clear(&self) {
-        let _ = fs::remove_file(self.record_path());
-        let _ = fs::remove_file(self.marker_path());
+        let _ = self.with_record(|| fs::remove_file(self.record_path()));
+        self.remove_marker();
     }
 
     /// Crashes recorded within `CRASH_WINDOW` before `now`. An unreadable record counts as
     /// empty, a line that does not parse is skipped, and a time after `now` is ignored.
     pub fn recent_crashes(&self, now: SystemTime) -> usize {
-        let now = unix_seconds(now);
-        let window = CRASH_WINDOW.as_secs();
-        self.lines_until(now)
-            .iter()
-            .filter_map(|line| line_time(line))
-            .filter(|&at| now - at <= window)
-            .count()
+        count_recent(&self.lines_until(unix_seconds(now)), now)
+    }
+
+    fn remove_marker(&self) {
+        if let Some(marker) = self.marker.get() {
+            let _ = fs::remove_file(&marker.path);
+        }
+    }
+
+    /// Writes the marker under a temporary name, locks it, then renames it: another
+    /// instance never sees an unlocked marker of a live process.
+    fn write_marker(&self, now: SystemTime, pid: u32) {
+        if self.has_marker() {
+            return;
+        }
+        let path = self.marker_path(pid);
+        let temporary = self.dir.join(format!(".{MARKER_PREFIX}{pid}"));
+        let Ok(file) = File::create(&temporary) else { return };
+        if file.try_lock().is_err()
+            || fs::write(&temporary, format!("pid {pid} started {}\n", unix_seconds(now))).is_err()
+            || fs::rename(&temporary, &path).is_err()
+        {
+            let _ = fs::remove_file(&temporary);
+            return;
+        }
+        let _ = self.marker.set(Marker { path, _lock: file });
+    }
+
+    fn markers(&self) -> Vec<PathBuf> {
+        let Ok(entries) = fs::read_dir(&self.dir) else {
+            return Vec::new();
+        };
+        entries
+            .filter_map(|entry| entry.ok())
+            .filter(|entry| entry.file_name().to_string_lossy().starts_with(MARKER_PREFIX))
+            .map(|entry| entry.path())
+            .collect()
+    }
+
+    /// Each marker whose lock is free, with what it says. Its process has ended.
+    fn dead_markers(&self) -> Vec<(PathBuf, String)> {
+        self.markers()
+            .into_iter()
+            .filter(|path| {
+                File::options()
+                    .read(true)
+                    .write(true)
+                    .open(path)
+                    .is_ok_and(|file| file.try_lock().is_ok())
+            })
+            .map(|path| {
+                let text = fs::read_to_string(&path).unwrap_or_default();
+                (path, text)
+            })
+            .collect()
+    }
+
+    /// Runs `f` holding the record's lock; without the lock (an unwritable directory)
+    /// it runs `f` anyway.
+    fn with_record<T>(&self, f: impl FnOnce() -> T) -> T {
+        let lock = File::create(self.dir.join(RECORD_LOCK)).ok().filter(|file| file.lock().is_ok());
+        let result = f();
+        drop(lock);
+        result
     }
 
     /// The record's lines dated at or before `now`; others, and an unreadable record,
@@ -150,71 +219,31 @@ impl CrashGuard {
             .unwrap_or_default()
     }
 
-    /// Rewrites the record without the lines `lines_until` leaves out.
-    fn prune(&self, now: SystemTime) {
-        let Ok(text) = fs::read_to_string(self.record_path()) else {
-            return;
-        };
-        let kept = self.lines_until(unix_seconds(now));
-        if kept.len() != text.lines().count() {
-            self.write_record(&kept);
-        }
-    }
-
-    fn append(&self, now: SystemTime, pid: u32, description: &str) {
-        let description: String = description
-            .chars()
-            .map(|c| if c.is_control() { ' ' } else { c })
-            .take(500)
-            .collect();
-        let now = unix_seconds(now);
-        let mut lines = self.lines_until(now);
-        lines.push(format!("{now}\t{pid}\t{description}"));
-        self.write_record(&lines);
-    }
-
     fn write_record(&self, lines: &[String]) {
         let keep = lines.len().saturating_sub(KEPT_LINES);
-        let _ = fs::create_dir_all(&self.dir);
         let text = lines[keep..].iter().map(|line| format!("{line}\n")).collect::<String>();
         let _ = fs::write(self.record_path(), text);
     }
-
-    /// The marker names this process by pid and start time. Without a start time (no
-    /// such process), the time the guard started stands in.
-    fn write_marker(&self, now: SystemTime, pid: u32) {
-        let started = process::start_time(pid).unwrap_or_else(|| unix_seconds(now) * 1_000_000);
-        let _ = fs::create_dir_all(&self.dir);
-        let _ = fs::write(self.marker_path(), format!("pid {pid} started {started}\n"));
-    }
 }
 
-/// The process a marker names: "pid <pid> started <microseconds since 1970>".
-struct Owner {
-    pid: u32,
-    started: u64,
+/// One record line: the time, the pid that wrote it, and what happened.
+fn line(now: SystemTime, pid: u32, description: &str) -> String {
+    let description: String = description
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .take(500)
+        .collect();
+    format!("{}\t{pid}\t{description}", unix_seconds(now))
 }
 
-impl Owner {
-    fn parse(marker: &str) -> Option<Self> {
-        match marker.split_whitespace().collect::<Vec<_>>().as_slice() {
-            ["pid", pid, "started", started] => Some(Self {
-                pid: pid.parse().ok()?,
-                started: started.parse().ok()?,
-            }),
-            _ => None,
-        }
-    }
-
-    /// The named process still runs: a process has the pid and started at that time. A
-    /// reused pid belongs to a process that started later.
-    fn is_running(&self) -> bool { process::start_time(self.pid) == Some(self.started) }
-
-    /// The marker is process `pid`'s. A process whose start time cannot be read is
-    /// matched by pid alone.
-    fn is(&self, pid: u32) -> bool {
-        self.pid == pid && process::start_time(pid).is_none_or(|started| started == self.started)
-    }
+fn count_recent(lines: &[String], now: SystemTime) -> usize {
+    let now = unix_seconds(now);
+    let window = CRASH_WINDOW.as_secs();
+    lines
+        .iter()
+        .filter_map(|line| line_time(line))
+        .filter(|&at| at <= now && now - at <= window)
+        .count()
 }
 
 /// The time at the start of a record line.
@@ -232,10 +261,18 @@ pub fn install(guard: CrashGuard) -> &'static CrashGuard { INSTALLED.get_or_init
 /// The guard `install` set, if any.
 pub fn installed() -> Option<&'static CrashGuard> { INSTALLED.get() }
 
+/// Starts `guard` for this process, as rift.rs does at launch: the SIGTERM and SIGINT
+/// handler that removes this process's marker goes in before the marker is written.
+pub fn start_process(guard: &CrashGuard) -> Startup {
+    let pid = std::process::id();
+    crate::sys::termination::remove_marker_on_terminate(&guard.marker_path(pid));
+    guard.start(SystemTime::now(), pid)
+}
+
 /// A clean shutdown of this process, if a guard is installed.
 pub fn clean_shutdown() {
     if let Some(guard) = installed() {
-        guard.clean_shutdown(std::process::id());
+        guard.clean_shutdown();
     }
 }
 
@@ -252,97 +289,135 @@ pub fn output_log(dir: &Path) -> PathBuf { dir.join(format!("{PRODUCT_NAME}.out.
 
 #[cfg(test)]
 mod tests {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::process::CommandExt;
+    use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+
+    use nix::sys::signal::{Signal, kill};
+    use nix::unistd::Pid;
+
     use super::*;
 
     fn at(seconds: u64) -> SystemTime { UNIX_EPOCH + Duration::from_secs(seconds) }
 
     /// Pids above macOS's limit, so no process has them.
-    const GONE: u32 = 9_000_001;
     const NEXT: u32 = 9_000_002;
+    const OTHER: u32 = 9_000_003;
 
-    fn guard() -> (tempfile::TempDir, CrashGuard) {
+    fn state() -> (tempfile::TempDir, PathBuf) {
         let dir = tempfile::tempdir().unwrap();
-        let guard = CrashGuard::new(dir.path().join("state"));
-        (dir, guard)
+        let state = dir.path().join("state");
+        (dir, state)
     }
 
-    /// One run that crashes without shutting down: its marker stays behind.
-    fn crash_at(guard: &CrashGuard, seconds: u64) -> Startup { guard.start(at(seconds), GONE) }
+    /// One run of an instance with `pid`. Dropping the guard ends the process: without
+    /// a clean shutdown first, that is a crash.
+    fn run(state: &Path, seconds: u64, pid: u32) -> (CrashGuard, Startup) {
+        let guard = CrashGuard::new(state);
+        let startup = guard.start(at(seconds), pid);
+        (guard, startup)
+    }
+
+    /// One run that crashes without shutting down: its marker stays behind, unlocked.
+    fn crash_at(state: &Path, seconds: u64) -> Startup { run(state, seconds, NEXT).1 }
+
+    fn markers(state: &Path) -> usize { CrashGuard::new(state).markers().len() }
 
     #[test]
     fn a_first_start_runs_normally_and_writes_the_marker() {
-        let (_dir, guard) = guard();
-        assert_eq!(guard.start(at(1_000), GONE), Startup::Normal);
-        assert!(guard.marker_path().exists());
+        let (_dir, state) = state();
+        let (guard, startup) = run(&state, 1_000, NEXT);
+        assert_eq!(startup, Startup::Normal);
+        assert!(guard.marker_path(NEXT).exists());
         assert_eq!(guard.recent_crashes(at(1_000)), 0);
     }
 
     #[test]
     fn a_leftover_running_marker_counts_as_a_crash() {
-        let (_dir, guard) = guard();
-        guard.start(at(1_000), GONE);
-        assert_eq!(guard.start(at(1_020), NEXT), Startup::Normal);
+        let (_dir, state) = state();
+        crash_at(&state, 1_000);
+        let (guard, startup) = run(&state, 1_020, OTHER);
+        assert_eq!(startup, Startup::Normal);
         assert_eq!(guard.recent_crashes(at(1_020)), 1);
+        assert!(!guard.marker_path(NEXT).exists(), "the dead marker is removed");
     }
 
     #[test]
     fn a_clean_shutdown_is_not_a_crash() {
-        let (_dir, guard) = guard();
-        guard.start(at(1_000), GONE);
-        guard.clean_shutdown(GONE);
-        guard.start(at(1_020), NEXT);
+        let (_dir, state) = state();
+        let (guard, _) = run(&state, 1_000, NEXT);
+        guard.clean_shutdown();
+        drop(guard);
+        let (guard, _) = run(&state, 1_020, NEXT);
         assert_eq!(guard.recent_crashes(at(1_020)), 0);
     }
 
     #[test]
     fn two_crashes_run_normally() {
-        let (_dir, guard) = guard();
-        crash_at(&guard, 1_000);
-        crash_at(&guard, 1_010);
-        assert_eq!(crash_at(&guard, 1_020), Startup::Normal);
-        assert_eq!(guard.recent_crashes(at(1_020)), 2);
+        let (_dir, state) = state();
+        crash_at(&state, 1_000);
+        crash_at(&state, 1_010);
+        assert_eq!(crash_at(&state, 1_020), Startup::Normal);
+        assert_eq!(CrashGuard::new(&state).recent_crashes(at(1_020)), 2);
     }
 
     #[test]
     fn three_crashes_within_five_minutes_start_safe_mode() {
-        let (_dir, guard) = guard();
-        crash_at(&guard, 1_000);
-        crash_at(&guard, 1_060);
-        crash_at(&guard, 1_120);
-        assert_eq!(crash_at(&guard, 1_180), Startup::SafeMode { recent_crashes: 3 });
-        assert!(!guard.marker_path().exists(), "safe mode leaves no marker");
+        let (_dir, state) = state();
+        crash_at(&state, 1_000);
+        crash_at(&state, 1_060);
+        crash_at(&state, 1_120);
+        assert_eq!(crash_at(&state, 1_180), Startup::SafeMode { recent_crashes: 3 });
+        assert_eq!(markers(&state), 0, "safe mode leaves no marker");
     }
 
     #[test]
     fn three_crashes_spread_over_six_minutes_run_normally() {
-        let (_dir, guard) = guard();
-        crash_at(&guard, 1_000);
-        crash_at(&guard, 1_180);
-        crash_at(&guard, 1_360);
+        let (_dir, state) = state();
+        crash_at(&state, 1_000);
+        crash_at(&state, 1_180);
+        crash_at(&state, 1_360);
         // The crash recorded at 1_180 is more than five minutes before 1_540.
-        assert_eq!(crash_at(&guard, 1_540), Startup::Normal);
+        assert_eq!(crash_at(&state, 1_540), Startup::Normal);
     }
 
     #[test]
-    fn a_running_instance_keeps_its_marker() {
-        let (_dir, guard) = guard();
-        // This test process is the instance that is still running.
-        let running = std::process::id();
-        guard.start(at(1_000), running);
-        assert_eq!(guard.start(at(1_010), NEXT), Startup::Normal);
-        assert_eq!(guard.recent_crashes(at(1_010)), 0, "no crash recorded");
-        guard.clean_shutdown(NEXT);
-        assert!(guard.marker_path().exists(), "the other instance's marker stays");
-        guard.clean_shutdown(running);
-        assert!(!guard.marker_path().exists());
+    fn a_running_instances_marker_is_no_crash_and_only_it_removes_it() {
+        let (_dir, state) = state();
+        let (first, _) = run(&state, 1_000, NEXT);
+        let (second, startup) = run(&state, 1_010, OTHER);
+        assert_eq!(startup, Startup::Normal);
+        assert_eq!(second.recent_crashes(at(1_010)), 0, "no crash recorded");
+        assert!(second.has_marker(), "the second instance is guarded too");
+
+        second.record_panic(at(1_020), OTHER, "src/x.rs:1: boom");
+        second.clean_shutdown();
+        second.clear();
+        assert!(
+            first.marker_path(NEXT).exists(),
+            "the first instance's marker stays"
+        );
+        first.clean_shutdown();
+        assert_eq!(markers(&state), 0);
+    }
+
+    #[test]
+    fn two_instances_starting_after_a_crash_count_it_once() {
+        let (_dir, state) = state();
+        crash_at(&state, 1_000);
+        let (_first, _) = run(&state, 1_010, OTHER);
+        let (second, _) = run(&state, 1_011, OTHER + 1);
+        assert_eq!(second.recent_crashes(at(1_011)), 1);
     }
 
     #[test]
     fn panics_are_recorded_once_with_their_message() {
-        let (_dir, guard) = guard();
-        guard.start(at(1_000), GONE);
-        guard.record_panic(at(1_005), GONE, "src/x.rs:1: boom\nsecond line");
-        assert_eq!(guard.start(at(1_015), NEXT), Startup::Normal);
+        let (_dir, state) = state();
+        let (guard, _) = run(&state, 1_000, NEXT);
+        guard.record_panic(at(1_005), NEXT, "src/x.rs:1: boom\nsecond line");
+        drop(guard);
+        let (guard, startup) = run(&state, 1_015, NEXT);
+        assert_eq!(startup, Startup::Normal);
         assert_eq!(guard.recent_crashes(at(1_015)), 1);
         let record = fs::read_to_string(guard.record_path()).unwrap();
         assert!(
@@ -353,19 +428,22 @@ mod tests {
 
     #[test]
     fn restart_clears_the_record() {
-        let (_dir, guard) = guard();
+        let (_dir, state) = state();
         for seconds in [1_000, 1_010, 1_020] {
-            crash_at(&guard, seconds);
+            crash_at(&state, seconds);
         }
-        assert!(matches!(crash_at(&guard, 1_030), Startup::SafeMode { .. }));
+        let (guard, startup) = run(&state, 1_030, NEXT);
+        assert!(matches!(startup, Startup::SafeMode { .. }));
         guard.clear();
-        assert_eq!(guard.start(at(1_040), NEXT), Startup::Normal);
+        drop(guard);
+        assert_eq!(run(&state, 1_040, NEXT).1, Startup::Normal);
     }
 
     #[test]
     fn a_corrupt_record_counts_as_empty() {
-        let (_dir, guard) = guard();
-        fs::create_dir_all(guard.record_path().parent().unwrap()).unwrap();
+        let (_dir, state) = state();
+        fs::create_dir_all(&state).unwrap();
+        let guard = CrashGuard::new(&state);
         fs::write(guard.record_path(), [0xff, 0xfe, 0x00, b'\n', b'x']).unwrap();
         assert_eq!(guard.recent_crashes(at(1_000)), 0);
         fs::write(guard.record_path(), "garbage\n\t\t\nnot-a-time\t1\tx\n").unwrap();
@@ -374,119 +452,320 @@ mod tests {
 
     #[test]
     fn future_timestamps_are_ignored() {
-        let (_dir, guard) = guard();
-        fs::create_dir_all(guard.record_path().parent().unwrap()).unwrap();
-        fs::write(guard.record_path(), "5000\t1\tx\n5001\t1\tx\n5002\t1\tx\n").unwrap();
+        let (_dir, state) = state();
+        fs::create_dir_all(&state).unwrap();
+        fs::write(state.join(RECORD), "5000\t1\tx\n5001\t1\tx\n5002\t1\tx\n").unwrap();
         // The clock now reads earlier than every recorded crash.
-        assert_eq!(guard.start(at(1_000), NEXT), Startup::Normal);
+        assert_eq!(run(&state, 1_000, NEXT).1, Startup::Normal);
     }
 
     #[test]
     fn the_record_keeps_only_recent_lines() {
-        let (_dir, guard) = guard();
+        let (_dir, state) = state();
+        let guard = CrashGuard::new(&state);
         for seconds in 0..100 {
             guard.record_panic(at(seconds), 1, "x");
         }
         assert_eq!(guard.lines_until(u64::MAX).len(), KEPT_LINES);
     }
 
-    /// Some process that is not the app and holds a stale marker's pid.
-    struct Unrelated(std::process::Child);
-
-    impl Drop for Unrelated {
-        fn drop(&mut self) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
-        }
-    }
-
-    fn unrelated_process() -> Unrelated {
-        Unrelated(std::process::Command::new("sleep").arg("120").spawn().unwrap())
-    }
-
-    /// A marker left by a run that died; its pid now names `pid`.
-    fn stale_marker(guard: &CrashGuard, pid: u32) {
-        fs::create_dir_all(guard.marker_path().parent().unwrap()).unwrap();
-        fs::write(guard.marker_path(), format!("pid {pid} started 900\n")).unwrap();
-    }
-
-    const DEAD: [u32; 4] = [9_000_011, 9_000_012, 9_000_013, 9_000_014];
-
-    #[test]
-    fn a_reused_pid_does_not_hide_the_previous_crash() {
-        let (_dir, guard) = guard();
-        let other = unrelated_process();
-        stale_marker(&guard, other.0.id());
-        assert_eq!(guard.start(at(1_000), DEAD[0]), Startup::Normal);
-        assert_eq!(
-            guard.recent_crashes(at(1_000)),
-            1,
-            "the leftover marker is a crash"
-        );
-        let marker = fs::read_to_string(guard.marker_path()).unwrap();
-        assert!(
-            marker.starts_with(&format!("pid {} ", DEAD[0])),
-            "this run owns the marker: {marker:?}"
-        );
-    }
-
-    #[test]
-    fn a_crash_loop_after_a_reused_pid_still_reaches_safe_mode() {
-        let (_dir, guard) = guard();
-        let other = unrelated_process();
-        stale_marker(&guard, other.0.id());
-        // The run that left the stale marker crashed, then two runs that die: the third
-        // start has seen three crashes.
-        assert_eq!(guard.start(at(1_000), DEAD[0]), Startup::Normal);
-        assert_eq!(guard.start(at(1_010), DEAD[1]), Startup::Normal);
-        assert_eq!(guard.start(at(1_020), DEAD[2]), Startup::SafeMode {
-            recent_crashes: 3
-        });
-    }
-
-    #[test]
-    fn a_marker_naming_pid_1_does_not_switch_the_guard_off() {
-        let (_dir, guard) = guard();
-        stale_marker(&guard, 1);
-        for (i, pid) in DEAD.iter().enumerate() {
-            guard.start(at(1_000 + 10 * i as u64), *pid);
-        }
-        assert!(guard.recent_crashes(at(1_030)) >= 3, "four runs died");
-    }
-
-    #[test]
-    fn a_second_instance_neither_owns_nor_removes_the_first_instances_marker() {
-        let (_dir, guard) = guard();
-        let first = std::process::id();
-        assert_eq!(guard.start(at(1_000), first), Startup::Normal);
-        assert!(guard.owns_marker(first));
-        assert_eq!(guard.start(at(1_010), NEXT), Startup::Normal);
-        // rift.rs installs the SIGTERM and SIGINT handler only for the marker's owner.
-        assert!(
-            !guard.owns_marker(NEXT),
-            "the second instance must not get the handler"
-        );
-        guard.record_panic(at(1_020), NEXT, "src/x.rs:1: boom");
-        assert!(
-            guard.marker_path().exists(),
-            "its panic keeps the first instance's marker"
-        );
-        guard.clean_shutdown(NEXT);
-        assert!(guard.marker_path().exists());
-    }
-
     #[test]
     fn future_lines_do_not_count_once_the_clock_catches_up() {
-        let (_dir, guard) = guard();
-        fs::create_dir_all(guard.record_path().parent().unwrap()).unwrap();
-        fs::write(guard.record_path(), "5000\t1\tx\n5001\t1\tx\n5002\t1\tx\n").unwrap();
-        let mut pid = NEXT;
+        let (_dir, state) = state();
+        fs::create_dir_all(&state).unwrap();
+        fs::write(state.join(RECORD), "5000\t1\tx\n5001\t1\tx\n5002\t1\tx\n").unwrap();
         for now in [1_000, 2_000, 3_000, 4_000] {
-            assert_eq!(guard.start(at(now), pid), Startup::Normal, "start at {now}");
-            guard.clean_shutdown(pid);
-            pid += 1;
+            let (guard, startup) = run(&state, now, NEXT);
+            assert_eq!(startup, Startup::Normal, "start at {now}");
+            guard.clean_shutdown();
         }
-        assert_eq!(guard.start(at(5_100), pid), Startup::Normal);
+        let (guard, startup) = run(&state, 5_100, NEXT);
+        assert_eq!(startup, Startup::Normal);
         assert_eq!(guard.recent_crashes(at(5_100)), 0);
+    }
+
+    /// A marker nobody holds is a crash whatever pid it names: a pid that now belongs
+    /// to another process, pid 1, or this very process (an image that exec'd without
+    /// a clean shutdown).
+    #[test]
+    fn an_unheld_marker_is_a_crash_whoever_has_its_pid_now() {
+        let mut unrelated = Command::new("sleep").arg("120").spawn().unwrap();
+        for pid in [unrelated.id(), 1, std::process::id()] {
+            let (_dir, state) = state();
+            fs::create_dir_all(&state).unwrap();
+            let guard = CrashGuard::new(&state);
+            fs::write(guard.marker_path(pid), format!("pid {pid} started 900\n")).unwrap();
+            assert_eq!(guard.start(at(1_000), NEXT), Startup::Normal);
+            assert_eq!(guard.recent_crashes(at(1_000)), 1, "marker naming pid {pid}");
+        }
+        let _ = unrelated.kill();
+        let _ = unrelated.wait();
+    }
+
+    #[test]
+    fn a_crash_loop_after_a_stale_marker_reaches_safe_mode() {
+        let (_dir, state) = state();
+        fs::create_dir_all(&state).unwrap();
+        fs::write(state.join("running-1"), "pid 1 started 900\n").unwrap();
+        // The run that left the stale marker crashed, then two runs that die: the third
+        // start has seen three crashes.
+        assert_eq!(crash_at(&state, 1_000), Startup::Normal);
+        assert_eq!(crash_at(&state, 1_010), Startup::Normal);
+        assert_eq!(crash_at(&state, 1_020), Startup::SafeMode { recent_crashes: 3 });
+    }
+
+    // The tests below run real instances: this test binary run again, as
+    // `helper_instance`, wired as rift.rs wires the app (`start_process`, then
+    // `clean_shutdown` and safe mode when startup fails), with real signals and a real
+    // exec for safe mode's Restart.
+
+    const HELPER_DIR: &str = "CRASH_GUARD_HELPER_DIR";
+    const HELPER_MODE: &str = "CRASH_GUARD_HELPER_MODE";
+
+    fn say(line: &str) {
+        println!("guard: {line}");
+        let _ = std::io::stdout().flush();
+    }
+
+    fn wait_forever() -> ! {
+        loop {
+            std::thread::sleep(Duration::from_secs(60));
+        }
+    }
+
+    /// src/ui/safe_mode.rs: Restart forgets the crashes only after repeated crashes,
+    /// then execs.
+    fn helper_safe_mode(repeated_crashes: bool) -> ! {
+        say(if repeated_crashes {
+            "safe-mode: repeated crashes"
+        } else {
+            "safe-mode: startup failed"
+        });
+        for line in std::io::stdin().lock().lines() {
+            if line.unwrap().trim() == "restart" {
+                if repeated_crashes && let Some(guard) = installed() {
+                    guard.clear();
+                }
+                let error = Command::new(std::env::current_exe().unwrap())
+                    .args(std::env::args_os().skip(1))
+                    .exec();
+                panic!("could not restart: {error}");
+            }
+        }
+        wait_forever()
+    }
+
+    /// Not a test: the body of a helper instance, which does nothing in a normal run.
+    /// Modes: `runs` keeps running; `fails-to-start` fails a startup step at once, as
+    /// every second instance does ("Another instance is already running"); `fails-late`
+    /// prints "starting" and fails when "fail" arrives on stdin, as the wait for the
+    /// Accessibility grant can.
+    #[test]
+    fn helper_instance() {
+        let (Some(dir), Ok(mode)) = (std::env::var_os(HELPER_DIR), std::env::var(HELPER_MODE))
+        else {
+            return;
+        };
+        let guard = install(CrashGuard::new(dir));
+        if let Startup::SafeMode { .. } = start_process(guard) {
+            helper_safe_mode(true);
+        }
+        if mode == "fails-late" {
+            say("starting");
+            let mut line = String::new();
+            std::io::stdin().lock().read_line(&mut line).unwrap();
+        }
+        if mode == "fails-to-start" || mode == "fails-late" {
+            clean_shutdown();
+            helper_safe_mode(false);
+        }
+        say("running");
+        wait_forever()
+    }
+
+    struct Instance {
+        child: Child,
+        stdin: ChildStdin,
+        stdout: BufReader<ChildStdout>,
+    }
+
+    impl Instance {
+        fn spawn(state: &Path, mode: &str) -> Self {
+            let module = module_path!().split_once("::").map_or(module_path!(), |(_, rest)| rest);
+            let mut child = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    &format!("{module}::helper_instance"),
+                    "--nocapture",
+                ])
+                .env(HELPER_DIR, state)
+                .env(HELPER_MODE, mode)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let stdin = child.stdin.take().unwrap();
+            let stdout = BufReader::new(child.stdout.take().unwrap());
+            Self { child, stdin, stdout }
+        }
+
+        fn pid(&self) -> u32 { self.child.id() }
+
+        /// The next line the instance says. The test harness may print its own text in
+        /// front of it on the same line.
+        fn line(&mut self) -> String {
+            loop {
+                let mut line = String::new();
+                assert!(
+                    self.stdout.read_line(&mut line).unwrap() > 0,
+                    "the instance ended"
+                );
+                if let Some((_, said)) = line.trim().split_once("guard: ") {
+                    return said.to_owned();
+                }
+            }
+        }
+
+        fn send(&mut self, line: &str) { writeln!(self.stdin, "{line}").unwrap(); }
+
+        fn signal(&mut self, signal: Signal) -> Option<i32> {
+            kill(Pid::from_raw(self.pid() as i32), signal).unwrap();
+            self.child.wait().unwrap().code()
+        }
+    }
+
+    impl Drop for Instance {
+        fn drop(&mut self) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+
+    #[test]
+    fn a_signal_to_a_second_instance_keeps_the_daemons_marker() {
+        for (mode, ready) in [
+            ("runs", "running"),
+            ("fails-to-start", "safe-mode: startup failed"),
+        ] {
+            for signal in [Signal::SIGTERM, Signal::SIGINT] {
+                let (_dir, state) = state();
+                // This test process is the daemon.
+                let daemon = std::process::id();
+                let guard = CrashGuard::new(&state);
+                assert_eq!(guard.start(SystemTime::now(), daemon), Startup::Normal);
+
+                let mut second = Instance::spawn(&state, mode);
+                assert_eq!(second.line(), ready);
+                assert_eq!(second.signal(signal), Some(0), "the handler exits 0");
+                assert!(
+                    guard.marker_path(daemon).exists(),
+                    "{signal} to a second instance ({mode})"
+                );
+                assert_eq!(markers(&state), 1, "the second instance removed its own marker");
+                assert_eq!(guard.recent_crashes(SystemTime::now()), 0);
+            }
+        }
+    }
+
+    #[test]
+    fn a_signal_to_an_instance_that_gave_up_its_marker_keeps_the_new_instances_marker() {
+        for signal in [Signal::SIGTERM, Signal::SIGINT] {
+            let (_dir, state) = state();
+            let mut failed = Instance::spawn(&state, "fails-to-start");
+            assert_eq!(failed.line(), "safe-mode: startup failed");
+            assert_eq!(markers(&state), 0, "start_failed removed its own marker");
+
+            // Another instance starts and runs: this test process.
+            let daemon = std::process::id();
+            let guard = CrashGuard::new(&state);
+            assert_eq!(guard.start(SystemTime::now(), daemon), Startup::Normal);
+
+            assert_eq!(failed.signal(signal), Some(0));
+            assert!(
+                guard.marker_path(daemon).exists(),
+                "{signal} to the instance in safe mode"
+            );
+        }
+    }
+
+    #[test]
+    fn restart_in_a_second_instances_safe_mode_keeps_the_daemons_marker_and_record() {
+        let (_dir, state) = state();
+        crash_at(&state, 1_000);
+        let now = SystemTime::now();
+        let daemon = std::process::id();
+        let guard = CrashGuard::new(&state);
+        guard.start(now, daemon);
+        let record = fs::read_to_string(guard.record_path()).unwrap();
+
+        let mut second = Instance::spawn(&state, "fails-to-start");
+        assert_eq!(second.line(), "safe-mode: startup failed");
+        second.send("restart");
+        // The restarted image fails the same way and is in safe mode again.
+        assert_eq!(second.line(), "safe-mode: startup failed");
+
+        assert!(guard.marker_path(daemon).exists());
+        assert_eq!(fs::read_to_string(guard.record_path()).unwrap(), record);
+    }
+
+    #[test]
+    fn a_daemon_crash_after_a_second_instances_restart_is_recorded() {
+        let (_dir, state) = state();
+        let mut daemon = Instance::spawn(&state, "runs");
+        assert_eq!(daemon.line(), "running");
+        let mut second = Instance::spawn(&state, "fails-to-start");
+        assert_eq!(second.line(), "safe-mode: startup failed");
+        second.send("restart");
+        assert_eq!(second.line(), "safe-mode: startup failed");
+
+        // SIGKILL: a crash by appendix D. launchd then starts the daemon again.
+        assert_eq!(daemon.signal(Signal::SIGKILL), None);
+        let (guard, _) = run(&state, unix_seconds(SystemTime::now()), NEXT);
+        assert_eq!(guard.recent_crashes(SystemTime::now()), 1);
+    }
+
+    /// A first instance is still starting (waiting for the Accessibility grant) when the
+    /// daemon starts; then the first one fails and waits in safe mode.
+    fn daemon_beside_a_failing_instance(state: &Path) -> (Instance, Instance) {
+        let mut first = Instance::spawn(state, "fails-late");
+        assert_eq!(first.line(), "starting");
+        let mut daemon = Instance::spawn(state, "runs");
+        assert_eq!(daemon.line(), "running");
+        first.send("fail");
+        assert_eq!(first.line(), "safe-mode: startup failed");
+        (first, daemon)
+    }
+
+    #[test]
+    fn a_daemon_started_beside_a_failing_instance_is_guarded() {
+        let (_dir, state) = state();
+        let (_first, mut daemon) = daemon_beside_a_failing_instance(&state);
+        assert_eq!(daemon.signal(Signal::SIGKILL), None);
+        let (guard, _) = run(&state, unix_seconds(SystemTime::now()), NEXT);
+        assert_eq!(
+            guard.recent_crashes(SystemTime::now()),
+            1,
+            "the daemon's crash is recorded"
+        );
+
+        let (_dir2, state2) = self::state();
+        let (_first, mut daemon) = daemon_beside_a_failing_instance(&state2);
+        assert_eq!(
+            daemon.signal(Signal::SIGTERM),
+            Some(0),
+            "the daemon has the handler"
+        );
+        assert_eq!(markers(&state2), 0);
+    }
+
+    #[test]
+    fn restart_of_a_lone_instance_records_no_crash() {
+        let (_dir, state) = state();
+        let mut lone = Instance::spawn(&state, "fails-to-start");
+        assert_eq!(lone.line(), "safe-mode: startup failed");
+        lone.send("restart");
+        assert_eq!(lone.line(), "safe-mode: startup failed");
+        assert_eq!(CrashGuard::new(&state).recent_crashes(SystemTime::now()), 0);
+        assert_eq!(markers(&state), 0);
     }
 }

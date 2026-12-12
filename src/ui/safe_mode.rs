@@ -89,7 +89,11 @@ pub fn run(mtm: MainThreadMarker, reason: Reason) -> ! {
         note(&line);
     }
     menu.add_separator();
-    menu.add(MenuItem::new(&ui, &format!("Restart {PRODUCT_NAME}")).on_activate(|_| restart()));
+    let repeated_crashes = matches!(reason, Reason::RepeatedCrashes { .. });
+    menu.add(
+        MenuItem::new(&ui, &format!("Restart {PRODUCT_NAME}"))
+            .on_activate(move |_| restart(repeated_crashes)),
+    );
     menu.add(MenuItem::new(&ui, "Show log").on_activate(|_| show_log()));
     menu.add_separator();
     menu.add(
@@ -107,9 +111,10 @@ pub fn run(mtm: MainThreadMarker, reason: Reason) -> ! {
     std::process::exit(0)
 }
 
-/// Forgets the crashes and starts the app again in this process.
-fn restart() {
-    if let Some(guard) = crash_guard::installed() {
+/// Starts the app again in this process. After repeated crashes it forgets them first;
+/// after a startup failure the record stays as it is.
+fn restart(repeated_crashes: bool) {
+    if repeated_crashes && let Some(guard) = crash_guard::installed() {
         guard.clear();
     }
     match std::env::current_exe() {
