@@ -8,8 +8,7 @@
 //! five minutes start the app in safe mode, where it neither tiles nor hides
 //! anything, so launchd cannot restart a crashing app forever.
 
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -143,14 +142,10 @@ impl CrashGuard {
 
     fn write_marker(&self, now: SystemTime, pid: u32) {
         let _ = fs::create_dir_all(&self.dir);
-        if let Ok(mut file) = OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .open(self.marker_path())
-        {
-            let _ = writeln!(file, "pid {pid} started {}", unix_seconds(now));
-        }
+        let _ = fs::write(
+            self.marker_path(),
+            format!("pid {pid} started {}\n", unix_seconds(now)),
+        );
     }
 }
 

@@ -1,19 +1,17 @@
 // Modified in the Hajarat/rift fork, December 2026: the About page loses the update check,
 // the upstream links and the sponsor credit; the Licenses page is added.
 use cgs::app::Application;
-use cgs::collection::SettingsList;
 use cgs::controls::{
     Button, ChipEdit, LayoutPreview, NumberField, Popup, PreviewAnimation, PreviewWindow,
     ValueChips,
 };
-use cgs::image::{ImageView, Symbol};
 use cgs::input::{KeyRecorder, ModifierRecorder, Modifiers};
-use cgs::layout::{Disclosure, GroupBox, HStack, Spacer, VStack};
+use cgs::layout::{Disclosure, HStack, Spacer, VStack};
 use cgs::settings::{Section, SettingsPage, SettingsRow, ValidationMessage};
 use cgs::style::Font;
 use cgs::tabs::TabSelector;
 use cgs::text::{Caption, Label, SubsectionTitle};
-use cgs::view::{Metrics, NativeControl, NativeView, WeakView};
+use cgs::view::{Metrics, NativeControl, NativeView};
 use cgs::{CGPoint, CGRect, CGSize, Insets, Ui};
 use objc2_app_kit::NSAccessibility;
 
@@ -160,25 +158,19 @@ fn about_identity(ui: &Ui) -> VStack {
 }
 
 fn about(ui: Ui) -> SettingsPage {
-    let caption = |text: &str| {
-        Label::new(&ui, text)
-            .wrapping()
-            .font(&Font::caption())
-            .color(&cgs::style::Color::secondary_label())
-    };
-    let credit = caption(
+    let credit = super::licenses::caption(
+        &ui,
         "A modified version of Rift by acsandmann, which began as glide by tmandry. \
          Settings > Licenses lists their licences and every open-source component.",
     );
     credit.ns_text_field().setAlignment(objc2_app_kit::NSTextAlignment::Center);
-    let footer = VStack::new(&ui).spacing(4.0).push(credit);
     let (top, bottom) = (Spacer::new(&ui), Spacer::new(&ui));
     top.height(8.0);
     bottom.min_height(8.0);
     let content = VStack::new(&ui)
         .spacing(0.0)
         .push(top)
-        .push(VStack::new(&ui).spacing(20.0).push(about_identity(&ui)).push(footer))
+        .push(VStack::new(&ui).spacing(20.0).push(about_identity(&ui)).push(credit))
         .push(bottom);
     let page = SettingsPage::new(&ui, "").content_width(648.0).section(content);
     let scroll = page.ns_scroll_view();

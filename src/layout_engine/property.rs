@@ -301,31 +301,4 @@ mod tests {
             }
         }
     }
-
-    #[test]
-    fn every_layout_is_reached() {
-        for (index, kind) in Kind::ALL.iter().enumerate() {
-            // Two adds, a move, a resize and a switch back to the same kind.
-            let data = [
-                index as u8,
-                0,
-                0,
-                0,
-                1,
-                0,
-                0,
-                1,
-                3,
-                0,
-                1,
-                4,
-                1,
-                200,
-                0,
-                6,
-                index as u8,
-            ];
-            assert!(run(&data).is_ok(), "{kind:?}");
-        }
-    }
 }

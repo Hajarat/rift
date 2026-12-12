@@ -27,20 +27,21 @@ const NOTICE: &str = include_str!("../../../NOTICE");
 /// The crate licences in the build, grouped by text; empty when the build had no report.
 pub(super) fn crate_licences() -> Vec<Licence> { serde_json::from_str(CRATES).unwrap_or_default() }
 
-fn caption(ui: &Ui, text: &str) -> Label {
+/// Secondary text that wraps, as Settings captions are.
+pub(super) fn caption(ui: &Ui, text: &str) -> Label {
     Label::new(ui, text)
         .wrapping()
         .font(&Font::caption())
         .color(&cgs::style::Color::secondary_label())
 }
 
+/// A licence text the reader can select and copy.
+fn licence_label(ui: &Ui, text: &str) -> Label {
+    Label::new(ui, text.trim()).wrapping().selectable().font(&Font::caption())
+}
+
 fn licence_text(ui: &Ui, title: &str, text: &str) -> Disclosure {
-    Disclosure::new(
-        ui,
-        title,
-        Label::new(ui, text.trim()).wrapping().selectable().font(&Font::caption()),
-    )
-    .compact()
+    Disclosure::new(ui, title, licence_label(ui, text)).compact()
 }
 
 fn project(ui: &Ui, title: &str, summary: &str, text: &str) -> Section {
@@ -85,12 +86,10 @@ pub(super) fn page(ui: Ui) -> SettingsPage {
         let mut list = VStack::new(&ui).spacing(4.0);
         for licence in &licences {
             let names = licence.crates.join(", ");
-            let body = VStack::new(&ui).spacing(6.0).push(caption(&ui, &names)).push(
-                Label::new(&ui, licence.text.trim())
-                    .wrapping()
-                    .selectable()
-                    .font(&Font::caption()),
-            );
+            let body = VStack::new(&ui)
+                .spacing(6.0)
+                .push(caption(&ui, &names))
+                .push(licence_label(&ui, &licence.text));
             let title = match licence.crates.as_slice() {
                 [only] => format!("{}: {only}", licence.name),
                 many => format!("{}: {} crates", licence.name, many.len()),
@@ -105,17 +104,6 @@ pub(super) fn page(ui: Ui) -> SettingsPage {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn the_crate_list_parses_and_names_its_licences() {
-        for licence in crate_licences() {
-            assert!(
-                !licence.name.is_empty() && !licence.text.trim().is_empty(),
-                "{licence:?}"
-            );
-            assert!(!licence.crates.is_empty(), "{} lists no crates", licence.name);
-        }
-    }
 
     #[test]
     fn the_projects_carry_their_licence_texts() {

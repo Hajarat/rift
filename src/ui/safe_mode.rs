@@ -13,8 +13,7 @@ use objc2_app_kit::NSApplication;
 use objc2_foundation::NSString;
 use tracing::{error, warn};
 
-use crate::common::PRODUCT_NAME;
-use crate::common::crash_guard::{self, CrashGuard};
+use crate::common::{PRODUCT_NAME, crash_guard};
 
 /// Why the app is in safe mode.
 pub enum Reason {
@@ -72,7 +71,7 @@ fn wrap(text: &str, width: usize, max_lines: usize) -> Vec<String> {
 
 /// Shows the safe-mode menu and runs the app's event loop until the user quits or
 /// restarts. Never returns.
-pub fn run(mtm: MainThreadMarker, guard: Option<&'static CrashGuard>, reason: Reason) -> ! {
+pub fn run(mtm: MainThreadMarker, reason: Reason) -> ! {
     warn!("starting in safe mode: {}", reason.headline());
     for line in reason.details() {
         warn!("  {line}");
@@ -90,9 +89,7 @@ pub fn run(mtm: MainThreadMarker, guard: Option<&'static CrashGuard>, reason: Re
         note(&line);
     }
     menu.add_separator();
-    menu.add(
-        MenuItem::new(&ui, &format!("Restart {PRODUCT_NAME}")).on_activate(move |_| restart(guard)),
-    );
+    menu.add(MenuItem::new(&ui, &format!("Restart {PRODUCT_NAME}")).on_activate(|_| restart()));
     menu.add(MenuItem::new(&ui, "Show log").on_activate(|_| show_log()));
     menu.add_separator();
     menu.add(
@@ -111,8 +108,8 @@ pub fn run(mtm: MainThreadMarker, guard: Option<&'static CrashGuard>, reason: Re
 }
 
 /// Forgets the crashes and starts the app again in this process.
-fn restart(guard: Option<&CrashGuard>) {
-    if let Some(guard) = guard {
+fn restart() {
+    if let Some(guard) = crash_guard::installed() {
         guard.clear();
     }
     match std::env::current_exe() {

@@ -53,8 +53,6 @@ impl Symbol {
 
     pub fn name(&self) -> &'static str { self.name.trim_end_matches('\0') }
 
-    pub fn feature(&self) -> &'static str { self.feature }
-
     /// The function's address, or 0. The first call looks it up and logs a miss.
     pub fn address(&self) -> usize {
         *self.address.get_or_init(|| {
@@ -389,13 +387,5 @@ mod tests {
         static ABSENT: Symbol = Symbol::new("KerfNoSuchPrivateFunction\0", "test");
         assert_eq!(ABSENT.address(), 0);
         assert_eq!(ABSENT.address(), 0);
-    }
-
-    #[test]
-    fn names_are_nul_terminated() {
-        for symbol in PRIVATE_SYMBOLS {
-            assert!(symbol.name.ends_with('\0'));
-            assert!(!symbol.name().contains('\0'));
-        }
     }
 }

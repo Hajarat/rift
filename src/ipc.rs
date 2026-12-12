@@ -179,8 +179,8 @@ impl IpcRequestHandler {
         let request = match rift_protocol::decode_request(payload) {
             Ok(request) => request,
             Err(error) => {
-                error!("Failed to decode IPC request: {error}");
-                send_error_response(header, &error.to_string());
+                error!("Failed to parse IPC request: {error}");
+                send_error_response(header, &format!("Invalid request format: {error}"));
                 return;
             }
         };

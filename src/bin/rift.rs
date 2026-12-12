@@ -170,7 +170,7 @@ fn main() {
     if let Some(guard) = guard {
         if let Startup::SafeMode { recent_crashes } = guard.start(SystemTime::now(), process::id())
         {
-            safe_mode::run(mtm, Some(guard), Reason::RepeatedCrashes { recent_crashes });
+            safe_mode::run(mtm, Reason::RepeatedCrashes { recent_crashes });
         }
         rift_wm::sys::termination::remove_marker_on_terminate(&guard.marker_path());
     }
@@ -476,7 +476,7 @@ Control), then choose Restart."
 fn start_failed(mtm: MainThreadMarker, message: String) -> ! {
     eprintln!("{message}");
     crash_guard::clean_shutdown();
-    safe_mode::run(mtm, crash_guard::installed(), Reason::StartupFailed(message))
+    safe_mode::run(mtm, Reason::StartupFailed(message))
 }
 
 #[cfg(panic = "unwind")]

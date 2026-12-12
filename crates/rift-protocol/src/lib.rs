@@ -30,6 +30,5 @@ pub use queries::{
 };
 pub use selectors::{DisplaySelector, RestoreScope, RestoreSource, WorkspaceSelector};
 pub use transport::{
-    JsonRiftResponse, RequestDecodeError, RiftRequest, RiftResponse, WindowClaimFlags,
-    decode_request,
+    JsonRiftResponse, RiftRequest, RiftResponse, WindowClaimFlags, decode_request,
 };

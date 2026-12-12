@@ -63,4 +63,3 @@
 "clippy::while_let_loop" = 2
 "clippy::write_with_newline" = 1
 "unsafe_code" = 354
-"unused_imports" = 5

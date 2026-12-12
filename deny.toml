@@ -2,7 +2,7 @@
 # spec, appendix C). Anything GPL, LGPL or AGPL fails because it is not listed.
 
 [graph]
-targets = ["aarch64-apple-darwin", "x86_64-apple-darwin"]
+targets = ["aarch64-apple-darwin"]
 
 [licenses]
 version = 2

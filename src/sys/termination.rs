@@ -7,14 +7,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::sync::atomic::{AtomicPtr, Ordering};
 
-const SIGINT: c_int = 2;
-const SIGTERM: c_int = 15;
-
-unsafe extern "C" {
-    fn signal(signum: c_int, handler: extern "C" fn(c_int)) -> usize;
-    fn unlink(path: *const c_char) -> c_int;
-    fn _exit(status: c_int) -> !;
-}
+use nix::libc::{_exit, SIGINT, SIGTERM, sighandler_t, signal, unlink};
 
 /// The marker path, leaked so the handler can read it without allocating.
 static MARKER: AtomicPtr<c_char> = AtomicPtr::new(std::ptr::null_mut());
@@ -38,6 +31,6 @@ pub fn remove_marker_on_terminate(marker: &Path) {
     MARKER.store(path.into_raw(), Ordering::Release);
     for signum in [SIGTERM, SIGINT] {
         // SAFETY: the handler only calls async-signal-safe functions.
-        unsafe { signal(signum, on_terminate) };
+        unsafe { signal(signum, on_terminate as extern "C" fn(c_int) as sighandler_t) };
     }
 }
