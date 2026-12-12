@@ -122,8 +122,16 @@ pub static WINDOW_QUERY_BY_ID: &[&Symbol] = &[
     &symbols::SLSWindowQueryResultCopyWindows,
 ];
 
-/// The function that reports the menu bar's height.
-pub static MENU_BAR_HEIGHT: &[&Symbol] = &[&symbols::SLSGetDisplayMenubarHeight];
+/// The functions that place the menu bar and the Dock on a display. Without one of
+/// them a display's usable frame would be computed with no menu bar or Dock.
+pub static SCREEN_GEOMETRY: &[&Symbol] = &[
+    &symbols::SLSGetMenuBarAutohideEnabled,
+    &symbols::SLSGetDisplayMenubarHeight,
+    &symbols::CoreDockGetAutoHideEnabled,
+    &symbols::CoreDockGetOrientationAndPinning,
+    &symbols::SLSGetDockRectWithReason,
+    &symbols::CGSCopyBestManagedDisplayForRect,
+];
 
 /// Looks up every private function now, so that each one missing is logged once at
 /// startup. Returns the missing ones.
@@ -323,7 +331,6 @@ private_functions! {
     unsafe fn SLSSpaceGetType(cid: cid_t, sid: u64) -> c_int;
     ["menu bar and Dock geometry", K_CG_ERROR_FAILURE]
     unsafe fn SLSGetMenuBarAutohideEnabled(cid: cid_t, enabled: *mut i32) -> i32;
-    /// On a miss `menu_bar_height` uses the standard height instead.
     ["menu bar and Dock geometry", K_CG_ERROR_FAILURE]
     unsafe fn SLSGetDisplayMenubarHeight(did: u32, height: *mut u32) -> i32;
     ["menu bar and Dock geometry", false]
@@ -448,7 +455,12 @@ mod tests {
 
     #[test]
     fn one_missing_member_switches_its_whole_group_off() {
-        for group in [WINDOW_ITERATOR, WINDOW_QUERY, WINDOW_QUERY_BY_ID] {
+        for group in [
+            WINDOW_ITERATOR,
+            WINDOW_QUERY,
+            WINDOW_QUERY_BY_ID,
+            SCREEN_GEOMETRY,
+        ] {
             assert!(has_all(group), "this macOS has every function of the group");
             for member in group {
                 MISSING.with(|missing| missing.borrow_mut().push(member.name()));

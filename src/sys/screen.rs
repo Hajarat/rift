@@ -1,5 +1,6 @@
 // Modified in the Hajarat/rift fork, December 2026: reasons on its allow attributes, for the lint
-// gates; the unused diagnostic helpers removed; a menu bar height when macOS does not report one.
+// gates; the unused diagnostic helpers removed; AppKit's visible frame when macOS lacks a function
+// that places the menu bar or the Dock.
 use std::cmp::Ordering;
 use std::mem::MaybeUninit;
 use std::ptr::NonNull;
@@ -251,12 +252,23 @@ impl<S: System> ScreenCache<S> {
             .map(|s| CoordinateConverter::from_height(s.bounds.max().y))
             .unwrap_or_default();
 
+        // Without every function that places the menu bar and the Dock, AppKit's
+        // visible frame stands in: computing the frame anyway would put windows under
+        // them.
+        let geometry = self.system.has_geometry_functions();
         let screens: Vec<ScreenInfo> = cg_screens
             .iter()
             .enumerate()
             .map(|(idx, &CGScreenInfo { cg_id, bounds })| {
                 let notch_height = self.system.notch_height(cg_id.as_u32());
-                let frame = constrain_display_bounds(cg_id.as_u32(), bounds, notch_height);
+                let visible = ns_screens
+                    .iter()
+                    .find(|s| s.cg_id == cg_id)
+                    .and_then(|s| converter.convert_rect(s.visible_frame));
+                let frame = match visible {
+                    Some(visible) if !geometry => visible,
+                    _ => constrain_display_bounds(cg_id.as_u32(), bounds, notch_height),
+                };
                 let display_uuid = uuid_strings[idx].clone();
                 ScreenInfo {
                     id: cg_id,
@@ -310,16 +322,7 @@ fn menu_bar_hidden() -> bool {
     status != 0
 }
 
-/// The menu bar's height on macOS 11 and later, on a display without a notch.
-const STANDARD_MENU_BAR_HEIGHT: f64 = 24.0;
-
-/// The menu bar's height on display `did`. On a macOS without the function that
-/// reports it, the standard height, or the notch's on a notched display: 0 would put
-/// windows under the bar.
-pub fn menu_bar_height(did: u32, notch_height: f64) -> f64 {
-    if !super::private_api::has_all(super::private_api::MENU_BAR_HEIGHT) {
-        return STANDARD_MENU_BAR_HEIGHT.max(notch_height);
-    }
+pub fn menu_bar_height(did: u32) -> f64 {
     let mut height: u32 = 0;
     unsafe { SLSGetDisplayMenubarHeight(did, &mut height) };
     height as f64
@@ -391,11 +394,7 @@ fn rects_intersect(a: &CGRect, b: &CGRect) -> bool {
 fn constrain_display_bounds(did: u32, raw: CGRect, notch_height: f64) -> CGRect {
     let mut frame = raw;
 
-    let menu_bar_inset = menu_bar_inset(
-        menu_bar_hidden(),
-        menu_bar_height(did, notch_height),
-        notch_height,
-    );
+    let menu_bar_inset = menu_bar_inset(menu_bar_hidden(), menu_bar_height(did), notch_height);
     if menu_bar_inset > 0.0 {
         frame.origin.y += menu_bar_inset;
         frame.size.height = (frame.size.height - menu_bar_inset).max(0.0);
@@ -498,6 +497,9 @@ pub trait System {
     fn ns_screens(&self) -> Vec<NSScreenInfo>;
     fn is_builtin(&self, _did: u32) -> bool { false }
     fn notch_height(&self, _did: u32) -> f64 { 0.0 }
+    fn has_geometry_functions(&self) -> bool {
+        super::private_api::has_all(super::private_api::SCREEN_GEOMETRY)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -897,6 +899,47 @@ mod test {
         fn ns_screens(&self) -> Vec<NSScreenInfo> { self.ns_screens.clone() }
 
         fn notch_height(&self, _did: u32) -> f64 { 0.0 }
+    }
+
+    /// A macOS that lacks one of the functions placing the menu bar and the Dock.
+    struct WithoutGeometry(Stub);
+    impl System for WithoutGeometry {
+        fn main_display_id(&self) -> u32 { self.0.main_display_id() }
+
+        fn cg_screens(&self) -> Result<Vec<CGScreenInfo>, CGError> { self.0.cg_screens() }
+
+        fn display_uuid(&self, screen: &CGScreenInfo) -> CFRetained<CFString> {
+            self.0.display_uuid(screen)
+        }
+
+        fn ns_screens(&self) -> Vec<NSScreenInfo> { self.0.ns_screens() }
+
+        fn has_geometry_functions(&self) -> bool { false }
+    }
+
+    #[test]
+    fn without_the_geometry_functions_the_visible_frame_is_used() {
+        let screen =
+            |x: f64, y: f64, w: f64, h: f64| CGRect::new(CGPoint::new(x, y), CGSize::new(w, h));
+        let stub = Stub {
+            main_id: 1,
+            cg_screens: vec![CGScreenInfo {
+                cg_id: ScreenId(1),
+                bounds: screen(0., 0., 1512., 982.),
+            }],
+            // AppKit's frames start at the bottom left: a 70 pt Dock at the bottom and
+            // a 33 pt menu bar at the top.
+            ns_screens: vec![NSScreenInfo {
+                cg_id: ScreenId(1),
+                frame: screen(0., 0., 1512., 982.),
+                visible_frame: screen(0., 70., 1512., 879.),
+                backing_scale: 2.0,
+                name: None,
+            }],
+        };
+        let mut sc = ScreenCache::new_with(WithoutGeometry(stub));
+        let (screens, _) = sc.refresh().unwrap();
+        assert_eq!(screens[0].frame, screen(0., 33., 1512., 879.));
     }
 
     struct SequenceSystem {
