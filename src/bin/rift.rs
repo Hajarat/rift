@@ -153,6 +153,24 @@ fn main() {
         // SAFETY: We are single threaded at this point.
         unsafe { std::env::set_var("RUST_BACKTRACE", "1") };
     }
+    // A one-shot check: no crash guard and no safe mode, so it leaves no running marker
+    // and a failure prints its error and exits 1.
+    if opt.validate {
+        if let Err(message) = read_config(&opt) {
+            eprintln!("{message}");
+            process::exit(1);
+        }
+        let path = restore_file();
+        match LayoutEngine::validate_file(path.clone()) {
+            Ok(_) => println!("Master file is valid: {}", path.display()),
+            Err(error) => {
+                eprintln!("Could not load master file at {}: {error}", path.display());
+                process::exit(1);
+            }
+        }
+        process::exit(0);
+    }
+
     log::init_logging();
     let guard = CrashGuard::default_dir().map(|dir| crash_guard::install(CrashGuard::new(dir)));
     install_panic_hook();
@@ -172,7 +190,10 @@ fn main() {
         {
             safe_mode::run(mtm, Reason::RepeatedCrashes { recent_crashes });
         }
-        rift_wm::sys::termination::remove_marker_on_terminate(&guard.marker_path());
+        // A second instance leaves the first one's marker alone, on a signal too.
+        if guard.owns_marker(process::id()) {
+            rift_wm::sys::termination::remove_marker_on_terminate(&guard.marker_path());
+        }
     }
 
     unsafe { SLSWindowManagementBridgeSetDelegate(std::ptr::null_mut()) };
@@ -201,46 +222,10 @@ Control), then choose Restart."
 
     rift_wm::sys::hotkey::refresh_virtual_keymap(mtm);
 
-    let config_path = opt.config.clone().unwrap_or_else(|| config_file());
-    let mut config = match Config::read(&config_path) {
-        Ok(config) => config,
-        Err(error)
-            if error
-                .downcast_ref::<std::io::Error>()
-                .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound)
-                && opt.config.is_none() =>
-        {
-            Config::default()
-        }
-        Err(error) => {
-            start_failed(mtm, format!("Could not read {}: {error}", config_path.display()))
-        }
-    };
-    let issues = config.validate();
-    if !issues.is_empty() {
-        start_failed(
-            mtm,
-            format!(
-                "Invalid configuration in {}:\n{}",
-                config_path.display(),
-                issues.join("\n")
-            ),
-        );
-    }
+    let config_path = opt.config.clone().unwrap_or_else(config_file);
+    let mut config = read_config(&opt).unwrap_or_else(|message| start_failed(mtm, message));
     config.settings.animate &= !opt.no_animate;
     config.settings.default_disable |= opt.default_disable;
-
-    if opt.validate {
-        let path = restore_file();
-        match LayoutEngine::validate_file(path.clone()) {
-            Ok(_) => println!("Master file is valid: {}", path.display()),
-            Err(error) => {
-                eprintln!("Could not load master file at {}: {error}", path.display());
-                process::exit(1);
-            }
-        }
-        process::exit(0);
-    }
 
     let startup_commands = config.settings.run_on_start.clone();
 
@@ -469,6 +454,32 @@ Control), then choose Restart."
             supervise("process_actor", process_actor.run()),
         );
     });
+}
+
+/// The configuration file, read and checked; the error says what is wrong with it.
+fn read_config(opt: &Cli) -> Result<Config, String> {
+    let config_path = opt.config.clone().unwrap_or_else(config_file);
+    let config = match Config::read(&config_path) {
+        Ok(config) => config,
+        Err(error)
+            if error
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+                && opt.config.is_none() =>
+        {
+            Config::default()
+        }
+        Err(error) => return Err(format!("Could not read {}: {error}", config_path.display())),
+    };
+    let issues = config.validate();
+    if !issues.is_empty() {
+        return Err(format!(
+            "Invalid configuration in {}:\n  {}",
+            config_path.display(),
+            issues.join("\n  ")
+        ));
+    }
+    Ok(config)
 }
 
 /// A startup failure never exits, so launchd does not restart a process that fails

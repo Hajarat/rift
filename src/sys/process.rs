@@ -1,8 +1,27 @@
-// Modified in the Hajarat/rift fork, December 2026: reasons on its allow attributes, for the lint gates.
+// Modified in the Hajarat/rift fork, December 2026: start_time for the crash guard; reasons on
+// its allow attributes, for the lint gates.
 use objc2_core_graphics::CGError;
 
 use super::app::pid_t;
 use crate::sys::cg_ok;
+
+/// When process `pid` started, in microseconds since 1970, or None when no process has
+/// that pid or its information cannot be read. A pid and its start time name one
+/// process: a pid alone may since belong to another.
+pub fn start_time(pid: u32) -> Option<u64> {
+    use nix::libc::{PROC_PIDTBSDINFO, c_int, proc_bsdinfo, proc_pidinfo};
+    let pid = c_int::try_from(pid).ok()?;
+    let size = c_int::try_from(size_of::<proc_bsdinfo>()).ok()?;
+    let mut info = std::mem::MaybeUninit::<proc_bsdinfo>::zeroed();
+    // SAFETY: the buffer is one proc_bsdinfo of `size` bytes, which PROC_PIDTBSDINFO fills.
+    let read = unsafe { proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, info.as_mut_ptr().cast(), size) };
+    if read != size {
+        return None;
+    }
+    // SAFETY: proc_pidinfo wrote all `size` bytes, and zeroed memory is a valid value too.
+    let info = unsafe { info.assume_init() };
+    info.pbi_start_tvsec.checked_mul(1_000_000)?.checked_add(info.pbi_start_tvusec)
+}
 
 pub struct ProcessInfo {
     pub is_xpc: bool,

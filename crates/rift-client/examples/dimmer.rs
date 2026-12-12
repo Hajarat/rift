@@ -1,10 +1,12 @@
+// Modified in the Hajarat/rift fork, December 2026: looks up its SkyLight functions at run time
+// instead of linking them.
 //! Dims every window in each active Rift workspace except the focused window.
 
 use std::collections::{HashMap, HashSet};
 use std::error::Error;
-use std::ffi::c_float;
+use std::ffi::{CStr, c_char, c_float, c_int, c_void};
 use std::io;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use rift_client::{EventKind, RiftEvent, RiftMachClient};
 
@@ -20,14 +22,63 @@ const NORMAL: f32 = 0.0;
 type DimmedBySpace = HashMap<u64, HashSet<WinID>>;
 
 unsafe extern "C" {
-    fn SLSMainConnectionID() -> ConnID;
+    fn dlopen(path: *const c_char, mode: c_int) -> *mut c_void;
+    fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+}
 
-    fn SLSSetWindowListBrightness(
+/// SkyLight's private functions, looked up by name when the example starts, so that a
+/// macOS without them gets an error instead of a binary that cannot launch.
+struct SkyLight {
+    main_connection_id: unsafe extern "C" fn() -> ConnID,
+    set_window_list_brightness: unsafe extern "C" fn(
         cid: ConnID,
         window_list: *const WinID,
         brightness_levels: *const c_float,
         count: isize,
-    ) -> CGError;
+    ) -> CGError,
+}
+
+static SKYLIGHT: OnceLock<SkyLight> = OnceLock::new();
+
+impl SkyLight {
+    fn load() -> Result<&'static Self> {
+        const PATH: &CStr = c"/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight";
+        const RTLD_LAZY: c_int = 0x1;
+        // SAFETY: the path is a NUL-terminated constant.
+        let handle = unsafe { dlopen(PATH.as_ptr(), RTLD_LAZY) };
+        if handle.is_null() {
+            return Err("could not load SkyLight".into());
+        }
+        let lookup = |name: &CStr| {
+            // SAFETY: the handle came from dlopen and the name is NUL-terminated.
+            let address = unsafe { dlsym(handle, name.as_ptr()) };
+            if address.is_null() {
+                Err(format!("this macOS lacks {}", name.to_string_lossy()))
+            } else {
+                Ok(address)
+            }
+        };
+        let main_connection_id = lookup(c"SLSMainConnectionID")?;
+        let set_window_list_brightness = lookup(c"SLSSetWindowListBrightness")?;
+        // Each address was looked up by its function's name, and each pointer type is the
+        // signature macOS gives it.
+        let skylight = SkyLight {
+            // SAFETY: see above.
+            main_connection_id: unsafe {
+                std::mem::transmute::<*mut c_void, unsafe extern "C" fn() -> ConnID>(
+                    main_connection_id,
+                )
+            },
+            // SAFETY: see above.
+            set_window_list_brightness: unsafe {
+                std::mem::transmute::<
+                    *mut c_void,
+                    unsafe extern "C" fn(ConnID, *const WinID, *const c_float, isize) -> CGError,
+                >(set_window_list_brightness)
+            },
+        };
+        Ok(SKYLIGHT.get_or_init(|| skylight))
+    }
 }
 
 struct Dimmer {
@@ -41,7 +92,8 @@ impl Dimmer {
     fn new(client: RiftMachClient) -> Self {
         Self {
             client,
-            cid: unsafe { SLSMainConnectionID() },
+            // SAFETY: SLSMainConnectionID takes no arguments.
+            cid: SKYLIGHT.get().map_or(0, |skylight| unsafe { (skylight.main_connection_id)() }),
             dimmed: Arc::default(),
             space_by_display: HashMap::new(),
         }
@@ -159,8 +211,15 @@ fn set_brightness(cid: ConnID, changes: impl IntoIterator<Item = (WinID, f32)>) 
         return Ok(());
     }
 
+    let skylight = SKYLIGHT.get().ok_or("SkyLight is not loaded")?;
+    // SAFETY: both lists hold `windows.len()` items and outlive the call.
     let result = unsafe {
-        SLSSetWindowListBrightness(cid, windows.as_ptr(), levels.as_ptr(), windows.len() as isize)
+        (skylight.set_window_list_brightness)(
+            cid,
+            windows.as_ptr(),
+            levels.as_ptr(),
+            windows.len() as isize,
+        )
     };
 
     if result == 0 {
@@ -171,6 +230,7 @@ fn set_brightness(cid: ConnID, changes: impl IntoIterator<Item = (WinID, f32)>) 
 }
 
 fn main() -> Result<()> {
+    SkyLight::load()?;
     let client = RiftMachClient::connect()?;
     let events = client.subscribe(EventKind::All)?;
     let mut dimmer = Dimmer::new(client);

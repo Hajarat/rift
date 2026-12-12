@@ -9,15 +9,17 @@ use std::sync::OnceLock;
 
 use objc2_application_services::{AXError, AXUIElement};
 use objc2_core_foundation::{
-    CFArray, CFData, CFDictionary, CFNumber, CFString, CFType, CGPoint, CGRect, CGSize,
+    CFArray, CFDictionary, CFNumber, CFString, CFType, CGPoint, CGRect, CGSize,
 };
 use objc2_core_graphics::{CGError, CGImage, CGWindowID};
 use objc2_foundation::NSArray;
 use tracing::error;
 
 use super::process::ProcessSerialNumber;
-use super::screen::SpaceId;
-use super::skylight::{CGSSpaceMask, cid_t};
+use super::skylight::cid_t;
+
+/// What `SLSSpaceGetType` returns when missing: no kind of Space macOS reports.
+const SPACE_TYPE_UNKNOWN: c_int = -1;
 
 /// `kCGErrorFailure`, for the functions that return their status as a plain integer.
 const K_CG_ERROR_FAILURE: i32 = 1000;
@@ -55,6 +57,10 @@ impl Symbol {
 
     /// The function's address, or 0. The first call looks it up and logs a miss.
     pub fn address(&self) -> usize {
+        #[cfg(test)]
+        if tests::MISSING.with(|missing| missing.borrow().contains(&self.name())) {
+            return 0;
+        }
         *self.address.get_or_init(|| {
             let address = lookup(self.name);
             if address == 0 {
@@ -156,8 +162,6 @@ macro_rules! private_function {
 private_functions! {
     ["window queries", AXError::Failure]
     unsafe fn _AXUIElementGetWindow(elem: *mut AXUIElement, wid: *mut CGWindowID) -> AXError;
-    ["hidden-window discovery", std::ptr::null_mut()]
-    unsafe fn _AXUIElementCreateWithRemoteToken(data: *mut CFData) -> *mut AXUIElement;
     ["window queries", K_CG_ERROR_FAILURE]
     unsafe fn CGSGetWindowBounds(cid: cid_t, wid: u32, frame: *mut CGRect) -> i32;
     ["WindowServer setup", CGError::Failure]
@@ -170,10 +174,6 @@ private_functions! {
     /// this does not work and we should not rely on it
     ["spaces", 0]
     unsafe fn CGSGetActiveSpace(cid: c_int) -> u64;
-    ["spaces", std::ptr::null_mut()]
-    unsafe fn CGSCopySpaces(cid: c_int, mask: CGSSpaceMask) -> *mut CFArray<SpaceId>;
-    ["spaces", std::ptr::null_mut()]
-    unsafe fn CGSCopyManagedDisplays(cid: c_int) -> *mut CFArray;
     ["spaces", std::ptr::null_mut()]
     unsafe fn CGSCopyManagedDisplaySpaces(cid: c_int) -> *mut NSArray;
     ["spaces", 1]
@@ -275,7 +275,9 @@ private_functions! {
         uuid: *mut CFString,
         repeat_uuid: *mut CFString,
     ) -> CGError;
-    ["spaces", 0]
+    /// 0 is a user desktop and 4 a fullscreen Space, so a miss returns neither: every
+    /// Space then reads as unknown, and the app manages none.
+    ["spaces", SPACE_TYPE_UNKNOWN]
     unsafe fn SLSSpaceGetType(cid: cid_t, sid: u64) -> c_int;
     ["menu bar and Dock geometry", K_CG_ERROR_FAILURE]
     unsafe fn SLSGetMenuBarAutohideEnabled(cid: cid_t, enabled: *mut i32) -> i32;
@@ -380,6 +382,25 @@ mod tests {
     fn every_private_function_exists_on_this_macos() {
         let missing: Vec<_> = check_all().iter().map(|symbol| symbol.name()).collect();
         assert!(missing.is_empty(), "missing private functions: {missing:?}");
+    }
+
+    thread_local! {
+        /// Functions this test thread treats as missing from macOS.
+        pub(super) static MISSING: std::cell::RefCell<Vec<&'static str>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    #[test]
+    fn a_missing_space_type_function_reads_as_neither_kind_of_space() {
+        MISSING.with(|missing| missing.borrow_mut().push("SLSSpaceGetType"));
+        // A user desktop's id, a native-fullscreen Space's, and one that is no Space.
+        for sid in [1, 0x4_0000_0001_u64, u64::MAX] {
+            // SAFETY: the function is missing, so nothing is called.
+            let kind = unsafe { SLSSpaceGetType(0, sid) };
+            assert_ne!(kind, 0, "Space {sid:#x} reads as a user desktop");
+            assert_ne!(kind, 4, "Space {sid:#x} reads as a fullscreen Space");
+        }
+        MISSING.with(|missing| missing.borrow_mut().clear());
     }
 
     #[test]

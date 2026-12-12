@@ -1,3 +1,5 @@
+// Modified in the Hajarat/rift fork, December 2026: legacy commands have a nesting limit, so
+// every decoded request decodes again after encoding.
 use std::path::PathBuf;
 
 use serde::de::Error as DeError;
@@ -393,8 +395,45 @@ impl<'de> Deserialize<'de> for RiftCommand {
     }
 }
 
+/// A legacy command is JSON inside a JSON string, so serde_json parses it with a fresh
+/// nesting budget. Re-encoded as a typed command it nests inside the request, so its
+/// own depth is capped well below serde_json's limit of 128: every request that decodes
+/// also decodes again after encoding.
+const LEGACY_COMMAND_MAX_DEPTH: usize = 96;
+
+/// The deepest nesting of arrays and objects in `json`, ignoring brackets in strings.
+fn nesting_depth(json: &str) -> usize {
+    let (mut depth, mut deepest, mut in_string, mut escaped) = (0usize, 0usize, false, false);
+    for byte in json.bytes() {
+        if in_string {
+            match byte {
+                _ if escaped => escaped = false,
+                b'\\' => escaped = true,
+                b'"' => in_string = false,
+                _ => {}
+            }
+            continue;
+        }
+        match byte {
+            b'"' => in_string = true,
+            b'[' | b'{' => {
+                depth += 1;
+                deepest = deepest.max(depth);
+            }
+            b']' | b'}' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    deepest
+}
+
 fn decode_legacy_command<E>(command: &str) -> Result<RiftCommand, E>
 where E: DeError {
+    if nesting_depth(command) > LEGACY_COMMAND_MAX_DEPTH {
+        return Err(E::custom(format!(
+            "invalid legacy command JSON: nested deeper than {LEGACY_COMMAND_MAX_DEPTH} levels"
+        )));
+    }
     match serde_json::from_str::<LegacyCommand>(command)
         .map_err(|error| E::custom(format!("invalid legacy command JSON: {error}")))?
     {

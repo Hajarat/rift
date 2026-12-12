@@ -1,25 +1,24 @@
-// Modified in the Hajarat/rift fork, December 2026: reasons on its allow attributes, for the lint gates.
+// Modified in the Hajarat/rift fork, December 2026: reasons on its allow attributes, for the lint
+// gates; the unused diagnostic helpers removed.
 use std::cmp::Ordering;
 use std::mem::MaybeUninit;
 use std::ptr::NonNull;
 
 use cgs::compositor::{G_CONNECTION, main_connection};
-use objc2::rc::Retained;
 use objc2::{ClassType, msg_send};
 use objc2_app_kit::NSScreen;
 use objc2_core_foundation::{
     CFArray, CFDictionary, CFNumber, CFRetained, CFString, CFType, CGPoint, CGRect, CGSize,
 };
 use objc2_core_graphics::{CGDisplayBounds, CGError, CGGetActiveDisplayList, CGMainDisplayID};
-use objc2_foundation::{MainThreadMarker, NSArray, NSNumber, ns_string};
+use objc2_foundation::{MainThreadMarker, NSNumber, ns_string};
 use serde::{Deserialize, Serialize};
 use tracing::{debug, warn};
 
 use super::skylight::{
     CFRelease, CFUUIDCreateFromString, CFUUIDCreateString, CGDisplayCreateUUIDFromDisplayID,
     CGDisplayGetDisplayIDFromUUID, CGSCopyBestManagedDisplayForRect, CGSCopyManagedDisplaySpaces,
-    CGSCopyManagedDisplays, CGSCopySpaces, CGSGetActiveSpace, CGSManagedDisplayGetCurrentSpace,
-    CGSSpaceMask, CoreDockGetAutoHideEnabled, CoreDockGetOrientationAndPinning,
+    CGSManagedDisplayGetCurrentSpace, CoreDockGetAutoHideEnabled, CoreDockGetOrientationAndPinning,
     SLSCopyActiveMenuBarDisplayIdentifier, SLSGetDisplayMenubarHeight, SLSGetDockRectWithReason,
     SLSGetMenuBarAutohideEnabled, SLSGetSpaceManagementMode,
 };
@@ -717,43 +716,6 @@ pub fn displays_have_separate_spaces() -> bool {
     }
 
     unsafe { SLSGetSpaceManagementMode(main_connection()) == 1 }
-}
-
-/// Utilities for querying the current system configuration. For diagnostic purposes only.
-#[allow(dead_code, reason = "diagnostic helpers used only when debugging")]
-pub mod diagnostic {
-    use objc2_core_foundation::CFArray;
-
-    use super::*;
-
-    pub fn cur_space() -> SpaceId { SpaceId(unsafe { CGSGetActiveSpace(main_connection()) }) }
-
-    pub fn visible_spaces() -> CFRetained<CFArray<SpaceId>> {
-        unsafe {
-            let arr = CGSCopySpaces(main_connection(), CGSSpaceMask::ALL_VISIBLE_SPACES);
-            CFRetained::from_raw(NonNull::new_unchecked(arr))
-        }
-    }
-
-    pub fn all_spaces() -> CFRetained<CFArray<SpaceId>> {
-        unsafe {
-            let arr = CGSCopySpaces(main_connection(), CGSSpaceMask::ALL_SPACES);
-            CFRetained::from_raw(NonNull::new_unchecked(arr))
-        }
-    }
-
-    pub fn managed_displays() -> CFRetained<CFArray> {
-        unsafe {
-            CFRetained::from_raw(NonNull::new_unchecked(CGSCopyManagedDisplays(main_connection())))
-        }
-    }
-
-    pub fn managed_display_spaces() -> Retained<NSArray> {
-        unsafe {
-            Retained::from_raw(CGSCopyManagedDisplaySpaces(main_connection()))
-                .expect("CGSCopyManagedDisplaySpaces returned null")
-        }
-    }
 }
 
 pub fn order_visible_spaces_by_position(

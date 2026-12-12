@@ -14,6 +14,7 @@ use std::sync::OnceLock;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::common::PRODUCT_NAME;
+use crate::sys::process;
 
 /// Crashes within this window count towards safe mode.
 pub const CRASH_WINDOW: Duration = Duration::from_secs(5 * 60);
@@ -55,20 +56,23 @@ impl CrashGuard {
 
     /// Records a crash if the previous run left its marker, decides whether to start in
     /// safe mode, and, unless it does, writes this run's marker. A marker whose process
-    /// is still running belongs to another instance: it is no crash, and it stays.
+    /// is still running (the same pid and start time) belongs to another instance: it is
+    /// no crash, and it stays. Crash lines dated after `now` (the clock went back) are
+    /// dropped, so they cannot count once the clock catches up.
     pub fn start(&self, now: SystemTime, pid: u32) -> Startup {
-        let mut another_instance = false;
-        if let Ok(previous) = fs::read_to_string(self.marker_path()) {
-            another_instance =
-                marker_pid(&previous).is_some_and(|other| other != pid && is_running(other));
-            if !another_instance {
-                let previous = previous.split_whitespace().collect::<Vec<_>>().join(" ");
-                self.append(
-                    now,
-                    pid,
-                    &format!("previous run did not shut down cleanly ({previous})"),
-                );
-            }
+        self.prune(now);
+        let marker = fs::read_to_string(self.marker_path()).ok();
+        let another_instance = marker
+            .as_deref()
+            .and_then(Owner::parse)
+            .is_some_and(|owner| owner.pid != pid && owner.is_running());
+        if let Some(previous) = marker.filter(|_| !another_instance) {
+            let previous = previous.split_whitespace().collect::<Vec<_>>().join(" ");
+            self.append(
+                now,
+                pid,
+                &format!("previous run did not shut down cleanly ({previous})"),
+            );
         }
         let recent_crashes = self.recent_crashes(now);
         if recent_crashes >= CRASH_LIMIT {
@@ -83,17 +87,30 @@ impl CrashGuard {
         Startup::Normal
     }
 
+    /// Whether the running marker is process `pid`'s own. Only its owner removes it.
+    pub fn owns_marker(&self, pid: u32) -> bool {
+        fs::read_to_string(self.marker_path())
+            .ok()
+            .as_deref()
+            .and_then(Owner::parse)
+            .is_some_and(|owner| owner.is(pid))
+    }
+
     /// Called from the panic hook, before the process aborts.
     pub fn record_panic(&self, now: SystemTime, pid: u32, description: &str) {
         self.append(now, pid, &format!("panic: {description}"));
-        let _ = fs::remove_file(self.marker_path());
+        if self.owns_marker(pid) {
+            let _ = fs::remove_file(self.marker_path());
+        }
     }
 
     /// A clean shutdown of process `pid`: its run is not a crash. A marker another
-    /// instance wrote stays.
+    /// instance wrote stays; one that cannot be read goes.
     pub fn clean_shutdown(&self, pid: u32) {
-        let owner = fs::read_to_string(self.marker_path()).ok().and_then(|text| marker_pid(&text));
-        if owner.is_none_or(|owner| owner == pid) {
+        let Ok(text) = fs::read_to_string(self.marker_path()) else {
+            return;
+        };
+        if Owner::parse(&text).is_none_or(|owner| owner.is(pid)) {
             let _ = fs::remove_file(self.marker_path());
         }
     }
@@ -109,22 +126,39 @@ impl CrashGuard {
     }
 
     /// Crashes recorded within `CRASH_WINDOW` before `now`. An unreadable record counts as
-    /// empty, a line that does not parse is skipped, and a time after `now` (the clock was
-    /// set back) is ignored.
+    /// empty, a line that does not parse is skipped, and a time after `now` is ignored.
     pub fn recent_crashes(&self, now: SystemTime) -> usize {
         let now = unix_seconds(now);
         let window = CRASH_WINDOW.as_secs();
-        self.read_lines()
+        self.lines_until(now)
             .iter()
-            .filter_map(|line| line.split('\t').next()?.parse::<u64>().ok())
-            .filter(|&at| at <= now && now - at <= window)
+            .filter_map(|line| line_time(line))
+            .filter(|&at| now - at <= window)
             .count()
     }
 
-    fn read_lines(&self) -> Vec<String> {
+    /// The record's lines dated at or before `now`; others, and an unreadable record,
+    /// are left out.
+    fn lines_until(&self, now: u64) -> Vec<String> {
         fs::read_to_string(self.record_path())
-            .map(|text| text.lines().map(str::to_owned).collect())
+            .map(|text| {
+                text.lines()
+                    .filter(|line| line_time(line).is_some_and(|at| at <= now))
+                    .map(str::to_owned)
+                    .collect()
+            })
             .unwrap_or_default()
+    }
+
+    /// Rewrites the record without the lines `lines_until` leaves out.
+    fn prune(&self, now: SystemTime) {
+        let Ok(text) = fs::read_to_string(self.record_path()) else {
+            return;
+        };
+        let kept = self.lines_until(unix_seconds(now));
+        if kept.len() != text.lines().count() {
+            self.write_record(&kept);
+        }
     }
 
     fn append(&self, now: SystemTime, pid: u32, description: &str) {
@@ -133,35 +167,58 @@ impl CrashGuard {
             .map(|c| if c.is_control() { ' ' } else { c })
             .take(500)
             .collect();
-        let mut lines = self.read_lines();
-        lines.push(format!("{}\t{pid}\t{description}", unix_seconds(now)));
+        let now = unix_seconds(now);
+        let mut lines = self.lines_until(now);
+        lines.push(format!("{now}\t{pid}\t{description}"));
+        self.write_record(&lines);
+    }
+
+    fn write_record(&self, lines: &[String]) {
         let keep = lines.len().saturating_sub(KEPT_LINES);
         let _ = fs::create_dir_all(&self.dir);
-        let _ = fs::write(self.record_path(), lines[keep..].join("\n") + "\n");
+        let text = lines[keep..].iter().map(|line| format!("{line}\n")).collect::<String>();
+        let _ = fs::write(self.record_path(), text);
     }
 
+    /// The marker names this process by pid and start time. Without a start time (no
+    /// such process), the time the guard started stands in.
     fn write_marker(&self, now: SystemTime, pid: u32) {
+        let started = process::start_time(pid).unwrap_or_else(|| unix_seconds(now) * 1_000_000);
         let _ = fs::create_dir_all(&self.dir);
-        let _ = fs::write(
-            self.marker_path(),
-            format!("pid {pid} started {}\n", unix_seconds(now)),
-        );
+        let _ = fs::write(self.marker_path(), format!("pid {pid} started {started}\n"));
     }
 }
 
-/// The pid in a marker written by `write_marker`.
-fn marker_pid(marker: &str) -> Option<u32> {
-    let mut words = marker.split_whitespace();
-    (words.next() == Some("pid")).then(|| words.next()?.parse().ok()).flatten()
+/// The process a marker names: "pid <pid> started <microseconds since 1970>".
+struct Owner {
+    pid: u32,
+    started: u64,
 }
 
-fn is_running(pid: u32) -> bool {
-    use nix::errno::Errno;
-    use nix::sys::signal::kill;
-    use nix::unistd::Pid;
-    let Ok(pid) = i32::try_from(pid) else { return false };
-    pid > 0 && kill(Pid::from_raw(pid), None) != Err(Errno::ESRCH)
+impl Owner {
+    fn parse(marker: &str) -> Option<Self> {
+        match marker.split_whitespace().collect::<Vec<_>>().as_slice() {
+            ["pid", pid, "started", started] => Some(Self {
+                pid: pid.parse().ok()?,
+                started: started.parse().ok()?,
+            }),
+            _ => None,
+        }
+    }
+
+    /// The named process still runs: a process has the pid and started at that time. A
+    /// reused pid belongs to a process that started later.
+    fn is_running(&self) -> bool { process::start_time(self.pid) == Some(self.started) }
+
+    /// The marker is process `pid`'s. A process whose start time cannot be read is
+    /// matched by pid alone.
+    fn is(&self, pid: u32) -> bool {
+        self.pid == pid && process::start_time(pid).is_none_or(|started| started == self.started)
+    }
 }
+
+/// The time at the start of a record line.
+fn line_time(line: &str) -> Option<u64> { line.split('\t').next()?.parse().ok() }
 
 fn unix_seconds(time: SystemTime) -> u64 {
     time.duration_since(UNIX_EPOCH).map(|elapsed| elapsed.as_secs()).unwrap_or(0)
@@ -330,6 +387,106 @@ mod tests {
         for seconds in 0..100 {
             guard.record_panic(at(seconds), 1, "x");
         }
-        assert_eq!(guard.read_lines().len(), KEPT_LINES);
+        assert_eq!(guard.lines_until(u64::MAX).len(), KEPT_LINES);
+    }
+
+    /// Some process that is not the app and holds a stale marker's pid.
+    struct Unrelated(std::process::Child);
+
+    impl Drop for Unrelated {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    fn unrelated_process() -> Unrelated {
+        Unrelated(std::process::Command::new("sleep").arg("120").spawn().unwrap())
+    }
+
+    /// A marker left by a run that died; its pid now names `pid`.
+    fn stale_marker(guard: &CrashGuard, pid: u32) {
+        fs::create_dir_all(guard.marker_path().parent().unwrap()).unwrap();
+        fs::write(guard.marker_path(), format!("pid {pid} started 900\n")).unwrap();
+    }
+
+    const DEAD: [u32; 4] = [9_000_011, 9_000_012, 9_000_013, 9_000_014];
+
+    #[test]
+    fn a_reused_pid_does_not_hide_the_previous_crash() {
+        let (_dir, guard) = guard();
+        let other = unrelated_process();
+        stale_marker(&guard, other.0.id());
+        assert_eq!(guard.start(at(1_000), DEAD[0]), Startup::Normal);
+        assert_eq!(
+            guard.recent_crashes(at(1_000)),
+            1,
+            "the leftover marker is a crash"
+        );
+        let marker = fs::read_to_string(guard.marker_path()).unwrap();
+        assert!(
+            marker.starts_with(&format!("pid {} ", DEAD[0])),
+            "this run owns the marker: {marker:?}"
+        );
+    }
+
+    #[test]
+    fn a_crash_loop_after_a_reused_pid_still_reaches_safe_mode() {
+        let (_dir, guard) = guard();
+        let other = unrelated_process();
+        stale_marker(&guard, other.0.id());
+        assert_eq!(guard.start(at(1_000), DEAD[0]), Startup::Normal);
+        assert_eq!(guard.start(at(1_010), DEAD[1]), Startup::Normal);
+        assert_eq!(guard.start(at(1_020), DEAD[2]), Startup::Normal);
+        assert!(matches!(
+            guard.start(at(1_030), DEAD[3]),
+            Startup::SafeMode { .. }
+        ));
+    }
+
+    #[test]
+    fn a_marker_naming_pid_1_does_not_switch_the_guard_off() {
+        let (_dir, guard) = guard();
+        stale_marker(&guard, 1);
+        for (i, pid) in DEAD.iter().enumerate() {
+            guard.start(at(1_000 + 10 * i as u64), *pid);
+        }
+        assert!(guard.recent_crashes(at(1_030)) >= 3, "four runs died");
+    }
+
+    #[test]
+    fn a_second_instance_neither_owns_nor_removes_the_first_instances_marker() {
+        let (_dir, guard) = guard();
+        let first = std::process::id();
+        assert_eq!(guard.start(at(1_000), first), Startup::Normal);
+        assert!(guard.owns_marker(first));
+        assert_eq!(guard.start(at(1_010), NEXT), Startup::Normal);
+        // rift.rs installs the SIGTERM and SIGINT handler only for the marker's owner.
+        assert!(
+            !guard.owns_marker(NEXT),
+            "the second instance must not get the handler"
+        );
+        guard.record_panic(at(1_020), NEXT, "src/x.rs:1: boom");
+        assert!(
+            guard.marker_path().exists(),
+            "its panic keeps the first instance's marker"
+        );
+        guard.clean_shutdown(NEXT);
+        assert!(guard.marker_path().exists());
+    }
+
+    #[test]
+    fn future_lines_do_not_count_once_the_clock_catches_up() {
+        let (_dir, guard) = guard();
+        fs::create_dir_all(guard.record_path().parent().unwrap()).unwrap();
+        fs::write(guard.record_path(), "5000\t1\tx\n5001\t1\tx\n5002\t1\tx\n").unwrap();
+        let mut pid = NEXT;
+        for now in [1_000, 2_000, 3_000, 4_000] {
+            assert_eq!(guard.start(at(now), pid), Startup::Normal, "start at {now}");
+            guard.clean_shutdown(pid);
+            pid += 1;
+        }
+        assert_eq!(guard.start(at(5_100), pid), Startup::Normal);
+        assert_eq!(guard.recent_crashes(at(5_100)), 0);
     }
 }

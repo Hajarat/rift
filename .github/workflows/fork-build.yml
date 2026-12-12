@@ -58,9 +58,13 @@ jobs:
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
+      - run: scripts/ratchet-selftest.sh
+      # The base is what this change would land on: a pull request's base branch, main
+      # for any other branch, and on main the commit before the push (HEAD~1 when run by
+      # hand), since origin/main is then this commit.
       - run: scripts/ratchet.sh
         env:
-          RATCHET_BASE_REF: origin/main
+          RATCHET_BASE_REF: "${{ github.event_name == 'pull_request' && format('origin/{0}', github.base_ref) || github.ref != 'refs/heads/main' && 'origin/main' || github.event_name == 'push' && github.event.before || 'HEAD~1' }}"
 
   # Licences, advisories and sources of every dependency (deny.toml).
   deny:
