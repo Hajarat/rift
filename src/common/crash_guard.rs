@@ -439,10 +439,9 @@ mod tests {
         // start has seen three crashes.
         assert_eq!(guard.start(at(1_000), DEAD[0]), Startup::Normal);
         assert_eq!(guard.start(at(1_010), DEAD[1]), Startup::Normal);
-        assert_eq!(
-            guard.start(at(1_020), DEAD[2]),
-            Startup::SafeMode { recent_crashes: 3 }
-        );
+        assert_eq!(guard.start(at(1_020), DEAD[2]), Startup::SafeMode {
+            recent_crashes: 3
+        });
     }
 
     #[test]
