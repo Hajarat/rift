@@ -1368,12 +1368,7 @@ fn hassans_setup_config_loads_unchanged() {
     const RULE: &str = r#"{ floating = true, workspace = "three" }"#;
     const TOGGLE: &str = r#""Ctrl + Alt + Space" = "toggle_workspace_floating""#;
     assert!(SETUP.contains(RULE) && SETUP.contains(TOGGLE));
-    let before = SETUP
-        .replace(RULE, r#"{ layout = "floating", workspace = "three" }"#)
-        .replace(
-            TOGGLE,
-            r#""Ctrl + Alt + Space" = { exec = ["/bin/bash", "-c", "/opt/homebrew/bin/rift-cli execute workspace set-layout floating"] }"#,
-        )
+    let before = SETUP.replace(RULE, r#"{ layout = "floating", workspace = "three" }"#)
         + "\n[settings.layout.traditional]\nequalize_nodes = true\n";
     let (old, warnings) = layout_parts(&before);
     assert!(old.validate().is_empty(), "{:?}", old.validate());

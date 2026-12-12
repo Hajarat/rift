@@ -166,7 +166,7 @@ fingers = 3
 # strip of windows
 propagate_to_workspace_swipe = false
 
-# Stacked groups (toggle_stack) inside the bsp and master_stack layouts.
+# Stacked windows: groups made with join_window, or by dropping one window onto another.
 [settings.layout.stack]
 # How much of each stacked window sticks out (in pixels)
 # Set to 0.0 to have them directly on top of each other.

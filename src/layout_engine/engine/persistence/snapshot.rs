@@ -337,7 +337,7 @@ impl LayoutEngine {
 const REMOVED_LAYOUTS: [&str; 3] = ["traditional", "stack", "floating"];
 
 /// The removed layout a layout file names, outside its strings: `layout_mode:stack`,
-/// `layout_system:traditional(..)` or the legacy `(kind:"floating",..)`.
+/// `layout_system:traditional(..)` or the legacy `(kind:"stack",..)`.
 pub(super) fn removed_layout(buf: &str) -> Option<&'static str> {
     let bytes = buf.as_bytes();
     let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';

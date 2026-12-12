@@ -10978,23 +10978,46 @@ fn stack_tabs_follow_focus_without_arranging_windows() {
 type Inbox<T> = actor::Receiver<T>;
 
 /// Three offset windows in a stack, with tab and broadcast events captured from the start.
+/// Master stack publishes stack tabs: all three windows sit in its master area, dropped into one
+/// group that runs along the area, so a master area on top gives a horizontal stack.
 fn stacked_reactor(
     horizontal: bool,
 ) -> (Apps, Reactor, Inbox<stack_line::Event>, Inbox<BroadcastEvent>) {
     let (mut apps, mut reactor) = test_context();
+    let space = SpaceId::new(1);
     let screen = CGRect::new(CGPoint::new(0., 0.), CGSize::new(1000., 1000.));
-    reactor.config.settings.layout.stack.stack_offset = 40.0;
-    reactor.handle_event(space_state_event(vec![screen], vec![Some(SpaceId::new(1))]));
+    let mut config = reactor.config.clone();
+    config.settings.layout.stack.stack_offset = 40.0;
+    if horizontal {
+        config.settings.layout.master_stack.master_side =
+            crate::common::config::MasterStackSide::Top;
+    }
+    reactor.handle_event(Event::ConfigUpdated(Box::new(config)));
+    reactor.handle_event(space_state_event(vec![screen], vec![Some(space)]));
     reactor.handle_events(apps.make_app(1, make_windows(3)));
     apps.simulate_until_quiet(&mut reactor);
     let (tabs_tx, tabs) = actor::channel();
     let (events_tx, events) = actor::channel();
     reactor.channels.stack_line_tx = Some(tabs_tx);
     reactor.channels.event_broadcaster = events_tx;
-    reactor.handle_test_layout_command(LayoutCommand::ToggleStack);
-    if horizontal {
-        reactor.handle_test_layout_command(LayoutCommand::ToggleOrientation);
-    }
+    reactor.handle_test_layout_command(LayoutCommand::SetWorkspaceLayout {
+        workspace: None,
+        mode: LayoutMode::MasterStack,
+    });
+    reactor.handle_test_layout_command(LayoutCommand::AdjustMasterCount { delta: 2 });
+    reactor.commit_test(|reactor, changes| {
+        for source in [2, 3] {
+            assert!(reactor.layout_manager.layout_engine.apply_window_drop(
+                crate::layout_engine::WindowDropRequest {
+                    source: WindowId::new(1, source),
+                    target: WindowId::new(1, 1),
+                    space,
+                    action: crate::layout_engine::WindowDropAction::Stack,
+                },
+            ));
+        }
+        changes.space(space).layout_changed = true;
+    });
     apps.simulate_until_quiet(&mut reactor);
     (apps, reactor, tabs, events)
 }
@@ -11086,12 +11109,15 @@ fn toggling_stack_tabs_reserves_and_publishes_only_while_enabled() {
             "IPC clients must receive stack data with the overlay enabled={enabled}"
         );
     }
-    reactor.handle_test_layout_command(LayoutCommand::ToggleStack);
+    reactor.handle_test_layout_command(LayoutCommand::SetWorkspaceLayout {
+        workspace: None,
+        mode: LayoutMode::Bsp,
+    });
     apps.simulate_until_quiet(&mut reactor);
     assert_eq!(
         last_groups(&mut tabs),
         Some(Vec::new()),
-        "unstacked spaces drop their bars"
+        "spaces without stacks drop their bars"
     );
 }
 

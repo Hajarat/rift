@@ -490,7 +490,7 @@ mod tests {
 
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 #[enum_dispatch(LayoutSystem)]
 pub enum LayoutSystemKind {
     Bsp(BspLayoutSystem),
@@ -508,14 +508,6 @@ impl LayoutSystemKind {
                 self.set_window_participation(window, false);
             }
         }
-    }
-
-    pub(crate) fn preview_clone(&self) -> Option<Self> {
-        Some(match self {
-            Self::Bsp(system) => Self::Bsp(system.clone()),
-            Self::MasterStack(system) => Self::MasterStack(system.clone()),
-            Self::Scrolling(system) => Self::Scrolling(system.clone()),
-        })
     }
 }
 

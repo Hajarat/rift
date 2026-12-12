@@ -466,7 +466,7 @@ impl LayoutEngine {
         target: WindowId,
         action: crate::layout_engine::WindowDropAction,
     ) -> Option<(LayoutSystemKind, Option<Vec<usize>>)> {
-        let mut tree = self.workspaces[workspace].layout_system.preview_clone()?;
+        let mut tree = self.workspaces[workspace].layout_system.clone();
         let before = tree.window_slot(layout, source);
         if before.is_none() {
             tree.update(WindowChange::Add(layout, source, None));
@@ -1367,9 +1367,10 @@ impl LayoutEngine {
             return;
         }
         let current = &self.workspaces[workspace];
-        if let Some(system) = current.layout_system.preview_clone() {
-            self.native_layouts.insert(workspace, (system, current.layout_state.clone()));
-        }
+        self.native_layouts.insert(
+            workspace,
+            (current.layout_system.clone(), current.layout_state.clone()),
+        );
     }
 
     pub(crate) fn begin_native_reconcile(
@@ -1503,9 +1504,7 @@ impl LayoutEngine {
         if original.is_disjoint(&desired) {
             return;
         }
-        let Some(mut system) = saved.preview_clone() else {
-            return;
-        };
+        let mut system = saved.clone();
         let mut state = state.clone();
         // Prune only a working copy: partial returns must share one original arrangement.
         for window in original.difference(&desired) {
@@ -3048,11 +3047,8 @@ impl LayoutEngine {
 
             let floating_windows = self.active_floating_windows_in_workspace(window_store, space);
             for wid in floating_windows {
-                let remembered = positions
-                    .get(&wid)
-                    .copied()
-                    .filter(|rect| !HiddenWindowPlacement::is_hidden(parking, *rect, all_screens));
-                let frame = remembered.unwrap_or_else(|| {
+                // Remembered frames were already moved off the parking spot above.
+                let frame = positions.get(&wid).copied().unwrap_or_else(|| {
                     let size =
                         get_window_frame(wid).map_or(CGSize::new(500.0, 500.0), |frame| frame.size);
                     let taken: Vec<_> = positions

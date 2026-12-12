@@ -26,8 +26,8 @@ pub(super) enum Target {
 }
 /// Canvas size of each layout tile’s illustration.
 const TILE: CGSize = CGSize::new(64.0, 40.0);
-/// Cache slots after the six layouts: Spacing, then Display overrides.
-const SHARED: usize = 6;
+/// Cache slots after the three layouts: Spacing, then Display overrides.
+const SHARED: usize = 3;
 
 /// One page answers, top to bottom: which layout is the default (the toolbar popup),
 /// which is being configured (the gallery’s selection), its own settings, the settings
@@ -53,7 +53,7 @@ pub(super) struct Inspector {
     selected: Cell<LayoutMode>,
     /// The (edited, default) pair the tiles and header currently show.
     shown: Cell<Option<(LayoutMode, LayoutMode)>>,
-    pages: RefCell<[Option<Page>; 3]>,
+    pages: RefCell<[Option<Page>; SHARED + 2]>,
 }
 impl Inspector {
     pub fn new(ui: Ui, model: &Rc<Model>) -> Rc<Self> {
@@ -74,7 +74,7 @@ impl Inspector {
                         "Shows {title}’s settings. Doesn’t change the default layout."
                     ))));
                 // Right-click a tile to make it the default or restore its settings.
-                let (menu, item, _) = layout_menu(&ui, weak, Some(mode));
+                let (menu, item) = layout_menu(&ui, weak, Some(mode));
                 // SAFETY: the menu is kept alive with the tile in `tile_menus`.
                 unsafe { tile.ns_button().setMenu(Some(menu.ns_menu())) };
                 default_items.push(item);
@@ -122,7 +122,7 @@ impl Inspector {
 
             let title = Label::new(&ui, "").font(&Font::title3());
             let summary = Caption::new(&ui, "").max_lines(2);
-            let (menu, use_as_default, _) = layout_menu(&ui, weak, None);
+            let (menu, use_as_default) = layout_menu(&ui, weak, None);
             let actions = Rc::new(Popup::actions(&ui, "Layout actions", menu));
             let heading = HStack::new(&ui)
                 .alignment(objc2_app_kit::NSLayoutAttribute::FirstBaseline)
@@ -449,11 +449,7 @@ impl NativeView for Inspector {
 
 /// A layout’s Use as Default and Restore Defaults… actions, for one layout or, with
 /// `None`, whichever layout is being edited.
-fn layout_menu(
-    ui: &Ui,
-    owner: &Weak<Inspector>,
-    mode: Option<LayoutMode>,
-) -> (Menu, WeakMenuItem, WeakMenuItem) {
+fn layout_menu(ui: &Ui, owner: &Weak<Inspector>, mode: Option<LayoutMode>) -> (Menu, WeakMenuItem) {
     let target = move |inspector: &Inspector| mode.unwrap_or(inspector.selected.get());
     let weak = owner.clone();
     let make_default = MenuItem::new(ui, "Use as Default Layout").on_click(move || {
@@ -467,12 +463,8 @@ fn layout_menu(
             inspector.confirm_restore(target(&inspector));
         }
     });
-    let items = (make_default.weak(), restore.weak());
-    (
-        Menu::new(ui).item(make_default).separator().item(restore),
-        items.0,
-        items.1,
-    )
+    let item = make_default.weak();
+    (Menu::new(ui).item(make_default).separator().item(restore), item)
 }
 
 /// A row divider aligned with the shared settings’ content.

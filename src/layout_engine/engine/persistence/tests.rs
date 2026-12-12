@@ -609,6 +609,9 @@ fn a_file_with_a_removed_layout_is_dropped_and_a_fresh_bsp_layout_starts() {
         let file = good.replacen("layout_mode:bsp", &format!("layout_mode:{removed}"), 1);
         assert_ne!(file, good);
         assert_rejected(&file, &format!("removed {removed} layout"));
+    }
+    // Files older than layout_system tags named the system with `kind`.
+    for removed in ["traditional", "stack"] {
         let legacy = format!("(kind:\"{removed}\",tiles:())");
         assert_eq!(super::snapshot::removed_layout(&legacy), Some(removed));
     }
