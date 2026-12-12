@@ -191,7 +191,7 @@ fn expand_schema(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
     Ok(quote! {
         impl crate::common::config::ConfigSchema for #name {
             fn fields() -> &'static [crate::common::config::ConfigField<Self>] {
-                #[allow(unused_imports)]
+                #[allow(unused_imports, reason = "not every expansion uses each helper")]
                 use crate::common::config::{ConfigField, FieldKind, FieldValue};
                 &[#(#descriptors),*]
             }

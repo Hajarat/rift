@@ -1,5 +1,5 @@
 pub use rift_wm::{actor, common, layout_engine, sys, ui};
-#[allow(dead_code, unused_imports)]
+#[allow(dead_code, unused_imports, reason = "the harness uses part of each module")]
 #[path = "../src/ui/settings/mod.rs"]
 mod settings;
 fn main() {

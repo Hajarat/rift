@@ -1130,7 +1130,7 @@ impl MenuActionHandler {
         }
     }
 
-    #[allow(deprecated)]
+    #[allow(deprecated, reason = "uses a deprecated AppKit call with no drop-in replacement")]
     fn restrict_to_layout_files(panel: &NSSavePanel) {
         let extension = NSString::from_str("ron");
         let extensions = NSArray::from_slice(&[&*extension]);
@@ -1819,7 +1819,7 @@ impl MenuBarPreview {
     }
 
     /// Render one example with the same drawing path as the menu bar indicator.
-    #[allow(deprecated)]
+    #[allow(deprecated, reason = "uses a deprecated AppKit call with no drop-in replacement")]
     pub fn choice_image(
         &self,
         style: WorkspaceDisplayStyle,

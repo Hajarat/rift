@@ -92,7 +92,7 @@ pub struct GroupContainerInfo {
 }
 
 #[derive(Debug, Clone)]
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg_attr(not(test), allow(dead_code, reason = "used by the tests"))]
 pub(crate) struct WindowLayoutInfo {
     pub(crate) window_id: WindowId,
     pub(crate) title: Option<String>,
@@ -116,7 +116,7 @@ pub enum LayoutEvent {
     /// Admit or update one window without making claims about any sibling window.
     WindowObserved(SpaceId, ResolvedWindow),
     #[cfg(test)]
-    #[allow(private_interfaces)]
+    #[allow(private_interfaces, reason = "the type is internal to this API")]
     TestWindowsObserved(SpaceId, Vec<WindowLayoutInfo>, Option<AppInfo>),
     AppClosed(pid_t),
     WindowAdded(SpaceId, WindowId),

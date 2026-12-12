@@ -115,7 +115,7 @@ impl AXUIElement {
     #[inline]
     pub fn retained(&self) -> CFRetained<RawAXUIElement> { self.inner.clone() }
 
-    #[allow(non_snake_case)]
+    #[allow(non_snake_case, reason = "mirrors the Apple names")]
     #[inline]
     pub fn as_concrete_TypeRef(&self) -> &RawAXUIElement { self.deref() }
 
@@ -364,7 +364,7 @@ impl AXUIElement {
 
     pub fn can_resize(&self) -> Result<bool> { self.is_settable("AXSize") }
 
-    #[allow(unused)]
+    #[allow(unused, reason = "kept for debugging")]
     pub fn element_at_position(point: CGPoint) -> Option<Self> {
         let mut out_ptr: *const RawAXUIElement = std::ptr::null();
         let status = unsafe {

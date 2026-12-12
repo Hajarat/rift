@@ -735,7 +735,7 @@ impl Apps {
                     events.push(Event::StackFinished(authority.generation));
                 }
                 Request::Focus(..) | Request::Stack(..) => {}
-                Request::CloseWindow(..) => todo!(),
+                Request::CloseWindow(..) => panic!("the test app does not close windows"),
             }
         }
         debug!(?events);

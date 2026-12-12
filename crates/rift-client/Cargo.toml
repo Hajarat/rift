@@ -13,3 +13,6 @@ thiserror = "2.0.17"
 
 [dev-dependencies]
 ctrlc = "3.5.2"
+
+[lints]
+workspace = true

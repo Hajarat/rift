@@ -477,7 +477,7 @@ impl CoordinateConverter {
     }
 }
 
-#[allow(private_interfaces)]
+#[allow(private_interfaces, reason = "the type is internal to this trait")]
 pub trait System {
     fn main_display_id(&self) -> u32 { CGMainDisplayID() }
     fn cg_screens(&self) -> Result<Vec<CGScreenInfo>, CGError>;
@@ -494,7 +494,7 @@ struct CGScreenInfo {
 }
 
 #[derive(Debug, Clone)]
-#[allow(dead_code)]
+#[allow(dead_code, reason = "fields mirror the system structure")]
 struct NSScreenInfo {
     frame: CGRect,
     visible_frame: CGRect,
@@ -506,7 +506,7 @@ struct NSScreenInfo {
 pub struct Actual {
     mtm: MainThreadMarker,
 }
-#[allow(private_interfaces)]
+#[allow(private_interfaces, reason = "the type is internal to this trait")]
 impl System for Actual {
     fn cg_screens(&self) -> Result<Vec<CGScreenInfo>, CGError> {
         const MAX_SCREENS: usize = 64;
@@ -592,7 +592,7 @@ impl System for Actual {
         for screen in screens {
             if let Ok(screen_id) = screen.get_number() {
                 if screen_id.as_u32() == did {
-                    #[allow(deprecated)]
+                    #[allow(deprecated, reason = "no drop-in replacement yet")]
                     let insets = screen.safeAreaInsets();
                     return insets.top;
                 }
@@ -719,7 +719,7 @@ pub fn displays_have_separate_spaces() -> bool {
 }
 
 /// Utilities for querying the current system configuration. For diagnostic purposes only.
-#[allow(dead_code)]
+#[allow(dead_code, reason = "diagnostic helpers used only when debugging")]
 pub mod diagnostic {
     use objc2_core_foundation::CFArray;
 

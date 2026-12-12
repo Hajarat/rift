@@ -17,7 +17,7 @@ use objc2_foundation::NSArray;
 use super::process::ProcessSerialNumber;
 use crate::sys::screen::SpaceId;
 
-#[allow(non_camel_case_types)]
+#[allow(non_camel_case_types, reason = "mirrors the SkyLight type name")]
 pub type cid_t = i32;
 
 bitflags! {
@@ -315,7 +315,7 @@ bitflags! {
 }
 
 unsafe extern "C" {
-    #[allow(clashing_extern_declarations)]
+    #[allow(clashing_extern_declarations, reason = "declared with another pointer type elsewhere")]
     pub fn CFRelease(cf: *mut CFType);
     pub fn CGRectMakeWithDictionaryRepresentation(
         dict: *mut CFDictionary,

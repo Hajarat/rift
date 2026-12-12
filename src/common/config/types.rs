@@ -1644,7 +1644,7 @@ pub struct ScrollingGestureSettings {
 }
 
 impl Default for ScrollingGestureSettings {
-    #[allow(deprecated)]
+    #[allow(deprecated, reason = "the default still fills the deprecated fields")]
     fn default() -> Self {
         Self {
             enabled: false,

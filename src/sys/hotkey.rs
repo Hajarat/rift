@@ -1253,7 +1253,7 @@ fn generate_virtual_keymap(_mtm: MainThreadMarker) -> StdHashMap<String, KeyCode
     const K_UC_NO_DEAD_KEYS: u32 = 1;
 
     let kbd_type: u32 = unsafe { LMGetKbdType() }.into();
-    #[allow(unused_assignments)]
+    #[allow(unused_assignments, reason = "the assignment documents the state reset")]
     let mut dead_key_state: u32 = 0;
     let mut chars = [0u16; 4];
     let mut actual_len: isize = 0;
@@ -1477,7 +1477,7 @@ mod tests {
         assert!(modifiers_from_str("").is_err());
     }
 
-    #[allow(unused)]
+    #[allow(unused, reason = "the test module shares its parent helpers")]
     use super::*;
 
     #[test]

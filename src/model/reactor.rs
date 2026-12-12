@@ -60,7 +60,7 @@ pub enum RefocusState {
 
 #[derive(Debug)]
 pub(crate) struct AppState {
-    #[allow(unused)]
+    #[allow(unused, reason = "kept for debugging output")]
     pub(crate) info: AppInfo,
     pub(crate) handle: AppThreadHandle,
 }

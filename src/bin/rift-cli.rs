@@ -752,7 +752,7 @@ fn build_execute_request(execute: ExecuteCommands) -> Result<RiftRequest, String
         ExecuteCommands::Serialize => {
             CliCommand::Reactor(reactor::Command::Reactor(reactor::ReactorCommand::Serialize))
         }
-        #[allow(deprecated)]
+        #[allow(deprecated, reason = "keeps the deprecated command working")]
         ExecuteCommands::ToggleSpaceActivated => {
             eprintln!("this command is deprecated, use rift-cli execute space toggle-activated");
             CliCommand::Reactor(reactor::Command::Reactor(

@@ -24,8 +24,8 @@ impl ProcessInfo {
 type FourCharCode = u32;
 type OSType = FourCharCode;
 
-#[allow(dead_code)]
-#[allow(non_snake_case)]
+#[allow(dead_code, reason = "fields mirror the system structure")]
+#[allow(non_snake_case, reason = "mirrors the Carbon field names")]
 #[repr(C, packed(2))]
 #[derive(Default)]
 struct ProcessInfoRec {

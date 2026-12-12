@@ -1,5 +1,5 @@
-#![allow(stable_features)]
-#![allow(non_upper_case_globals)]
+#![allow(stable_features, reason = "older toolchains need the feature gates")]
+#![allow(non_upper_case_globals, reason = "mirrors Apple constant names")]
 
 pub mod actor;
 pub mod common;

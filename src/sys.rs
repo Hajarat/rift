@@ -1,4 +1,5 @@
 //! Utilities for interfacing with OS-specific APIs.
+#![allow(unsafe_code, reason = "FFI lives here and nowhere else in the crate")]
 
 use objc2_core_graphics::CGError;
 

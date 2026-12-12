@@ -41,7 +41,7 @@ impl Record {
     pub fn new_for_test(temp: NamedTempFile) -> Self { Self { file: None, temp: Some(temp) } }
 
     #[cfg(test)]
-    #[allow(unused)]
+    #[allow(unused, reason = "used only by some test builds")]
     pub(super) fn temp(&mut self) -> Option<&mut NamedTempFile> { self.temp.as_mut() }
 
     fn file(&mut self) -> Option<&mut File> {

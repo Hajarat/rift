@@ -41,7 +41,7 @@ fn ax_is_trusted() -> bool {
     }
 }
 
-#[allow(unsafe_op_in_unsafe_fn)]
+#[allow(unsafe_op_in_unsafe_fn, reason = "FFI body; Brief 5 splits it up")]
 unsafe fn prompt_ax_trust_dialog() {
     autoreleasepool(|_| {
         let keys: [*mut AnyObject; 1] = [kAXTrustedCheckOptionPrompt as *mut AnyObject];
