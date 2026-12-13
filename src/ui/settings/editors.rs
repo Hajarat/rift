@@ -727,9 +727,8 @@ pub(super) fn set_workspace_layout(s: &mut ConfigSource, i: usize, mode: Option<
         s.virtual_workspaces.workspace_floats(i, &name, s.settings.layout.floating)
     };
     let floating = floats(s);
-    let picked = mode.is_some();
     edit_workspace_rule(s, i, |rule| &mut rule.layout, mode);
-    if picked
+    if mode.is_some()
         && floats(s) != floating
         && let Some(rule) = s
             .virtual_workspaces

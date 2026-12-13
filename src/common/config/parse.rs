@@ -386,7 +386,7 @@ enum LayoutFix {
     UseBsp,
     /// `settings.layout.mode = "floating"`: bsp, with workspaces floating unless a rule says not.
     FloatingDefault,
-    /// A workspace rule's `layout = "floating"` becomes `floating = true`.
+    /// A workspace rule's `layout = "floating"`, which the rule reads and writes itself.
     FloatingRule,
     /// A `set_workspace_layout` binding to floating becomes `set_workspace_floating`.
     FloatingCommand,
@@ -599,7 +599,6 @@ fn migrate_removed_layouts(text: &str, document: &mut toml::Value) -> bool {
                     floating_default = true;
                 }
             }
-            // A workspace rule reads and writes this spelling itself.
             LayoutFix::FloatingRule => {}
             LayoutFix::FloatingCommand => {
                 if let Some(command) = target {

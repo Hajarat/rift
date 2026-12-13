@@ -1184,9 +1184,9 @@ impl LayoutEngine {
                 )
             };
 
+        let tiled = visible(self, window_store, current);
         if is_floating {
             // A floating window moves focus by geometry, to floating and tiled windows alike.
-            let tiled = visible(self, window_store, current);
             let frame = |window: WindowId| window_store.window(window).map(|w| w.frame_monotonic);
             let candidates: Vec<_> = self
                 .active_floating_windows_in_workspace(window_store, space)
@@ -1206,7 +1206,6 @@ impl LayoutEngine {
                 return commit(self, window_store, current, window, raise);
             }
         }
-        let tiled = visible(self, window_store, current);
         if is_floating && !self.active_workspace_floating_at(space) && !tiled.is_empty() {
             // With nothing that way, a floating window over tiles cycles through the floating
             // windows sideways, and otherwise returns to the tiles. A floating workspace, or one
@@ -1603,7 +1602,11 @@ impl LayoutEngine {
         let removal = self.remove_window_layout_membership(window_store, wid);
 
         // A window that floated only for its workspace's flag does not take it along.
-        let flag_only = self.floats_only_for_flag(window_store, wid);
+        let flag_only = window_store
+            .workspace_for_window(wid)
+            .and_then(|workspace| self.workspaces.workspaces.get(workspace))
+            .is_some_and(|workspace| workspace.floating)
+            && !window_store.rule_floating(wid);
         if preserve_floating && !flag_only {
             self.floating.remove_active_for_window(wid);
         } else {
@@ -1622,15 +1625,6 @@ impl LayoutEngine {
         }
 
         removal.is_some()
-    }
-
-    /// The window floats because its workspace does, not by an app rule.
-    fn floats_only_for_flag(&self, window_store: &WindowStore, wid: WindowId) -> bool {
-        window_store
-            .workspace_for_window(wid)
-            .and_then(|workspace| self.workspaces.workspaces.get(workspace))
-            .is_some_and(|workspace| workspace.floating)
-            && !window_store.is_rule_floating(wid)
     }
 
     fn remove_window_layout_membership(
@@ -5229,23 +5223,8 @@ mod floating_workspace_tests {
             frames[&w(2)]
         );
     }
-}
 
-// Floating windows when focus crosses displays and when macOS moves windows between them.
-#[cfg(test)]
-mod floating_across_displays_tests {
-    use objc2_core_foundation::{CGPoint, CGRect, CGSize};
-
-    use super::*;
-    use crate::common::config::{LayoutSettings, VirtualWorkspaceSettings};
-    use crate::model::reactor::WindowState;
-
-    fn rect(x: f64, y: f64, w: f64, h: f64) -> CGRect {
-        CGRect::new(CGPoint::new(x, y), CGSize::new(w, h))
-    }
-
-    fn w(idx: u32) -> WindowId { WindowId::new(1, idx) }
-
+    /// Several displays side by side, driven the way the reactor drives the engine.
     struct Rig {
         engine: LayoutEngine,
         store: WindowStore,
@@ -5256,33 +5235,12 @@ mod floating_across_displays_tests {
     impl Rig {
         /// `displays` displays side by side, each 1440x900, every workspace bsp and tiled.
         fn new(displays: u64) -> Self {
-            let mut engine =
-                LayoutEngine::new(&VirtualWorkspaceSettings::default(), &LayoutSettings::default());
-            let mut store = WindowStore::default();
-            let spaces: Vec<_> = (1..=displays).map(SpaceId::new).collect();
-            engine.workspaces.ensure_visible_spaces(&spaces, spaces.len(), |_| None);
-            let mut frames = HashMap::default();
-            for (index, space) in spaces.iter().enumerate() {
-                let _ = engine.handle_event(
-                    &mut store,
-                    LayoutEvent::SpaceExposed(*space, CGSize::new(1440., 900.)),
-                );
-                frames.insert(*space, rect(1440. * index as f64, 0., 1440., 900.));
-            }
+            let (engine, store, spaces, frames) = fixture(displays);
             Self { engine, store, spaces, frames }
         }
 
         fn open(&mut self, space: SpaceId, window: WindowId, frame: CGRect) {
-            let mut state: WindowState =
-                crate::actor::reactor::testing::make_window_info(frame, None, "Window", None)
-                    .into();
-            state.is_manageable = true;
-            self.store.insert_window(window, state);
-            let info = super::tests::window_layout_info(window, frame.size);
-            let _ = self.engine.handle_event(
-                &mut self.store,
-                LayoutEvent::windows_observed(space, window.pid, vec![info], None),
-            );
+            open(&mut self.engine, &mut self.store, space, window, frame);
         }
 
         /// One layout pass per display, applied the way the reactor applies it.
@@ -5335,15 +5293,7 @@ mod floating_across_displays_tests {
 
         /// Turn the floating flag on for the workspace showing on `space`.
         fn float_workspace(&mut self, space: SpaceId) {
-            let response = self.engine.handle_virtual_workspace_command(
-                &mut self.store,
-                space,
-                &LayoutCommand::SetWorkspaceFloating {
-                    workspace: None,
-                    floating: true,
-                },
-            );
-            assert!(response.changed);
+            float(&mut self.engine, &mut self.store, space, None);
             assert!(self.engine.active_workspace_floating_at(space));
         }
 
@@ -5366,8 +5316,7 @@ mod floating_across_displays_tests {
 
         /// The engine calls the reactor makes when macOS reports `window` on another display's
         /// Space, as after a display goes away or comes back, or after a native "Move to
-        /// display" (`Reactor::reassign_window_to_authoritative_space`,
-        /// src/actor/reactor/window_lifecycle.rs:556-603): WindowRemovedPreserveFloating, then
+        /// display" (`Reactor::reassign_window_to_authoritative_space`): WindowRemovedPreserveFloating, then
         /// assign_window_to_workspace on the Space's showing workspace, then WindowAdded.
         fn macos_moves_window(&mut self, window: WindowId, space: SpaceId, frame: CGRect) {
             let destination = self.engine.workspaces.active_workspace(space).unwrap();
