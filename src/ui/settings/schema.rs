@@ -1,3 +1,4 @@
+// Modified in the Hajarat/rift fork, December 2026: reasons on its allow attributes, for the lint gates.
 //! Native controls generated from config metadata, using the same ConfigActor
 //! submission and sheet draft ownership as handcrafted Settings controls.
 use cgs::controls::{NumberField, NumberSlider, Popup, Slider, Switch};
@@ -73,7 +74,7 @@ impl FormBuilder {
     /// Use TabSelector for settings choices presented as tabs, matching Stack Tabs'
     /// placement controls. Custom (non-schema) choices can use TabSelector::choices directly.
     /// Symbols are optional for each choice.
-    #[allow(dead_code)]
+    #[allow(dead_code, reason = "part of the schema API that not every page uses")]
     pub(super) fn schema_segmented_field<T: ConfigSchema>(
         &mut self,
         field: &'static ConfigField<T>,

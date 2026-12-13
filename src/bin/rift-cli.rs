@@ -1,4 +1,5 @@
-// Modified in the Hajarat/rift fork, December 2026: three layouts (bsp, master_stack, scrolling) and a workspace floating flag.
+// Modified in the Hajarat/rift fork, December 2026: reasons on its allow attributes, for the lint gates.
+// Also three layouts (bsp, master_stack, scrolling) and a workspace floating flag.
 use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::{self};
@@ -755,7 +756,7 @@ fn build_execute_request(execute: ExecuteCommands) -> Result<RiftRequest, String
         ExecuteCommands::Serialize => {
             CliCommand::Reactor(reactor::Command::Reactor(reactor::ReactorCommand::Serialize))
         }
-        #[allow(deprecated)]
+        #[allow(deprecated, reason = "keeps the deprecated command working")]
         ExecuteCommands::ToggleSpaceActivated => {
             eprintln!("this command is deprecated, use rift-cli execute space toggle-activated");
             CliCommand::Reactor(reactor::Command::Reactor(

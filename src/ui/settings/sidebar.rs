@@ -1,3 +1,4 @@
+// Modified in the Hajarat/rift fork, December 2026: the Licenses page.
 //! Settings destinations and navigation behavior.
 use cgs::Ui;
 use cgs::settings::{SettingsBadge, SettingsDestination, SettingsNavigation};
@@ -19,7 +20,10 @@ impl SettingsSidebar {
                 title,
                 symbol,
                 badge: match id {
-                    Category::General | Category::Advanced | Category::About => SettingsBadge::Gray,
+                    Category::General
+                    | Category::Advanced
+                    | Category::About
+                    | Category::Licenses => SettingsBadge::Gray,
                     Category::Layouts => SettingsBadge::Blue,
                     Category::Workspaces => SettingsBadge::Violet,
                     Category::Rules => SettingsBadge::Brown,

@@ -1,7 +1,10 @@
-// Modified in the Hajarat/rift fork, December 2026: three layouts (bsp, master_stack, scrolling) and a workspace floating flag.
+// Modified in the Hajarat/rift fork, December 2026: the layout property harness module.
+// Also three layouts (bsp, master_stack, scrolling) and a workspace floating flag.
 pub mod engine;
 mod floating;
 pub(crate) mod graph;
+#[doc(hidden)]
+pub mod property;
 pub mod systems;
 pub mod utils;
 pub(crate) mod workspaces;

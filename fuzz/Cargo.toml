@@ -1,0 +1,48 @@
+# cargo-fuzz targets (foundation spec, appendix C). Its own workspace: it builds with
+# nightly and sanitizers, apart from the app.
+[package]
+name = "rift-fuzz"
+version = "0.0.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+rift-wm = { path = ".." }
+rift-protocol = { path = "../crates/rift-protocol" }
+serde_json = "1"
+
+[workspace]
+members = ["."]
+
+[[bin]]
+name = "config"
+path = "fuzz_targets/config.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ipc_request"
+path = "fuzz_targets/ipc_request.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "cgevent_data"
+path = "fuzz_targets/cgevent_data.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "layout_ops"
+path = "fuzz_targets/layout_ops.rs"
+test = false
+doc = false
+bench = false

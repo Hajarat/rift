@@ -1,4 +1,5 @@
-// Modified in the Hajarat/rift fork, December 2026: three layouts (bsp, master_stack, scrolling) and a workspace floating flag.
+// Modified in the Hajarat/rift fork, December 2026: a clean quit removes the crash guard marker.
+// Also three layouts (bsp, master_stack, scrolling) and a workspace floating flag.
 //! The Reactor's job is to maintain coherence between the system and model state.
 //!
 //! It takes events from the rest of the system and builds a coherent picture of
@@ -2410,6 +2411,7 @@ impl Reactor {
                     return Ok(());
                 }
                 self.layout_manager.parking_occluders.clear();
+                crate::common::crash_guard::clean_shutdown();
                 std::process::exit(0);
             }
             Event::Command(Command::Reactor(ReactorCommand::SaveLayout { path })) => {

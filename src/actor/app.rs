@@ -1,4 +1,5 @@
-// Modified in the Hajarat/rift fork, December 2026: see reconcile_frame.
+// Modified in the Hajarat/rift fork, December 2026: see reconcile_frame; reasons on its
+// allow attributes, for the lint gates.
 //! The app actor manages messaging to an application using the system
 //! accessibility APIs.
 //!
@@ -1202,7 +1203,7 @@ impl State {
                     break;
                 }
                 Ok(false) => (),
-                #[allow(non_upper_case_globals)]
+                #[allow(non_upper_case_globals, reason = "mirrors the Apple constant names")]
                 Err(AxError::Ax(AXError::CannotComplete)) if self.running_app.isTerminated() => {
                     warn!(?self.bundle_id, ?self.pid, "Application terminated without notification");
                     should_terminate = true;
@@ -1326,7 +1327,7 @@ impl State {
             loop {
                 match self.observer.add_notification_with_data(&self.app, notif, data) {
                     Ok(()) => break,
-                    #[allow(non_upper_case_globals)]
+                    #[allow(non_upper_case_globals, reason = "mirrors the Apple constant names")]
                     Err(AxError::Ax(AXError::NotificationAlreadyRegistered)) => {
                         debug!(
                             pid = ?self.pid,

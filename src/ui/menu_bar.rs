@@ -1,4 +1,6 @@
-// Modified in the Hajarat/rift fork, December 2026: three layouts (bsp, master_stack, scrolling) and a workspace floating flag.
+// Modified in the Hajarat/rift fork, December 2026: an About item in place of the upstream
+// links and sponsor item; reasons on its allow attributes, for the lint gates.
+// Also three layouts (bsp, master_stack, scrolling) and a workspace floating flag.
 // many ideas for how this works were taken from https://github.com/xiamaz/YabaiIndicator
 use std::borrow::Cow;
 use std::cell::RefCell;
@@ -77,12 +79,9 @@ pub enum MenuAction {
     },
     RestoreMasterFile(RestoreScope),
     RefreshLayoutFiles,
-    OpenGitHub,
-    OpenDocumentation,
-    OpenMatrix,
-    OpenSponsor,
     OpenConfig,
     OpenSettings,
+    OpenAbout,
     ReloadConfig,
     QuitRift,
 }
@@ -919,27 +918,13 @@ fn build_static_menu(mtm: MainThreadMarker, handler: &Rc<MenuActionHandler>) -> 
     settings_item.setKeyEquivalentModifierMask(NSEventModifierFlags::Command);
 
     add_separator(&menu);
-    let (_, help_menu) = add_submenu(&menu, mtm, "Help");
-    for (title, action) in [
-        (
-            "Documentation",
-            MenuActionHandler::on_open_documentation as MenuCallback,
-        ),
-        ("GitHub", MenuActionHandler::on_open_github),
-        ("Matrix", MenuActionHandler::on_open_matrix),
-    ] {
-        add_action_item(&help_menu, mtm, handler, title, action);
-    }
-
-    add_separator(&menu);
-    let sponsor_item = add_action_item(
+    add_action_item(
         &menu,
         mtm,
         handler,
-        "Sponsor Rift on GitHub",
-        MenuActionHandler::on_open_sponsor,
+        &format!("About {}", crate::common::PRODUCT_NAME),
+        MenuActionHandler::on_open_about,
     );
-    sponsor_item.setSubtitle(Some(&NSString::from_str("help fund continued development")));
 
     add_separator(&menu);
     let quit_item =
@@ -1140,7 +1125,10 @@ impl MenuActionHandler {
         }
     }
 
-    #[allow(deprecated)]
+    #[allow(
+        deprecated,
+        reason = "uses a deprecated AppKit call with no drop-in replacement"
+    )]
     fn restrict_to_layout_files(panel: &NSSavePanel) {
         let extension = NSString::from_str("ron");
         let extensions = NSArray::from_slice(&[&*extension]);
@@ -1292,15 +1280,7 @@ impl MenuActionHandler {
         self.emit(MenuAction::OpenSettings);
     }
 
-    fn on_open_documentation(&self, _sender: Option<&NSMenuItem>) {
-        self.emit(MenuAction::OpenDocumentation);
-    }
-
-    fn on_open_github(&self, _sender: Option<&NSMenuItem>) { self.emit(MenuAction::OpenGitHub); }
-
-    fn on_open_matrix(&self, _sender: Option<&NSMenuItem>) { self.emit(MenuAction::OpenMatrix); }
-
-    fn on_open_sponsor(&self, _sender: Option<&NSMenuItem>) { self.emit(MenuAction::OpenSponsor); }
+    fn on_open_about(&self, _sender: Option<&NSMenuItem>) { self.emit(MenuAction::OpenAbout); }
 
     fn on_reload_config(&self, _sender: Option<&NSMenuItem>) {
         self.emit(MenuAction::ReloadConfig);
@@ -1824,7 +1804,10 @@ impl MenuBarPreview {
     }
 
     /// Render one example with the same drawing path as the menu bar indicator.
-    #[allow(deprecated)]
+    #[allow(
+        deprecated,
+        reason = "uses a deprecated AppKit call with no drop-in replacement"
+    )]
     pub fn choice_image(
         &self,
         style: WorkspaceDisplayStyle,

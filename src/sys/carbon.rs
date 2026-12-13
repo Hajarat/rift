@@ -1,4 +1,8 @@
-#![allow(clippy::missing_safety_doc)]
+// Modified in the Hajarat/rift fork, December 2026: reasons on its allow attributes, for the lint gates.
+#![allow(
+    clippy::missing_safety_doc,
+    reason = "FFI wrappers; Brief 5 adds the safety docs"
+)]
 
 use std::ffi::c_void;
 use std::ptr;
@@ -11,7 +15,7 @@ pub type EventTargetRef = *mut c_void;
 
 const NO_ERR: OSStatus = 0;
 
-#[allow(non_snake_case)]
+#[allow(non_snake_case, reason = "mirrors the Carbon names")]
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct EventType {

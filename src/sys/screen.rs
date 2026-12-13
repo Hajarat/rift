@@ -1,24 +1,25 @@
+// Modified in the Hajarat/rift fork, December 2026: reasons on its allow attributes, for the lint
+// gates; the unused diagnostic helpers removed; AppKit's visible frame when macOS lacks a function
+// that places the menu bar or the Dock.
 use std::cmp::Ordering;
 use std::mem::MaybeUninit;
 use std::ptr::NonNull;
 
 use cgs::compositor::{G_CONNECTION, main_connection};
-use objc2::rc::Retained;
 use objc2::{ClassType, msg_send};
 use objc2_app_kit::NSScreen;
 use objc2_core_foundation::{
     CFArray, CFDictionary, CFNumber, CFRetained, CFString, CFType, CGPoint, CGRect, CGSize,
 };
 use objc2_core_graphics::{CGDisplayBounds, CGError, CGGetActiveDisplayList, CGMainDisplayID};
-use objc2_foundation::{MainThreadMarker, NSArray, NSNumber, ns_string};
+use objc2_foundation::{MainThreadMarker, NSNumber, ns_string};
 use serde::{Deserialize, Serialize};
 use tracing::{debug, warn};
 
 use super::skylight::{
     CFRelease, CFUUIDCreateFromString, CFUUIDCreateString, CGDisplayCreateUUIDFromDisplayID,
     CGDisplayGetDisplayIDFromUUID, CGSCopyBestManagedDisplayForRect, CGSCopyManagedDisplaySpaces,
-    CGSCopyManagedDisplays, CGSCopySpaces, CGSGetActiveSpace, CGSManagedDisplayGetCurrentSpace,
-    CGSSpaceMask, CoreDockGetAutoHideEnabled, CoreDockGetOrientationAndPinning,
+    CGSManagedDisplayGetCurrentSpace, CoreDockGetAutoHideEnabled, CoreDockGetOrientationAndPinning,
     SLSCopyActiveMenuBarDisplayIdentifier, SLSGetDisplayMenubarHeight, SLSGetDockRectWithReason,
     SLSGetMenuBarAutohideEnabled, SLSGetSpaceManagementMode,
 };
@@ -251,12 +252,26 @@ impl<S: System> ScreenCache<S> {
             .map(|s| CoordinateConverter::from_height(s.bounds.max().y))
             .unwrap_or_default();
 
+        // Without every function that places the menu bar and the Dock, AppKit's
+        // visible frame stands in: computing the frame anyway would put windows under
+        // them.
+        let geometry = self.system.has_geometry_functions();
         let screens: Vec<ScreenInfo> = cg_screens
             .iter()
             .enumerate()
             .map(|(idx, &CGScreenInfo { cg_id, bounds })| {
                 let notch_height = self.system.notch_height(cg_id.as_u32());
-                let frame = constrain_display_bounds(cg_id.as_u32(), bounds, notch_height);
+                let visible = ns_screens
+                    .iter()
+                    .find(|s| s.cg_id == cg_id)
+                    .and_then(|s| converter.convert_rect(s.visible_frame));
+                let frame = match (geometry, visible) {
+                    (true, _) => constrain_display_bounds(cg_id.as_u32(), bounds, notch_height),
+                    (false, Some(visible)) => visible,
+                    // A display AppKit does not list yet (just plugged in): its bounds,
+                    // until the next refresh.
+                    (false, None) => bounds,
+                };
                 let display_uuid = uuid_strings[idx].clone();
                 ScreenInfo {
                     id: cg_id,
@@ -477,7 +492,7 @@ impl CoordinateConverter {
     }
 }
 
-#[allow(private_interfaces)]
+#[allow(private_interfaces, reason = "the type is internal to this trait")]
 pub trait System {
     fn main_display_id(&self) -> u32 { CGMainDisplayID() }
     fn cg_screens(&self) -> Result<Vec<CGScreenInfo>, CGError>;
@@ -485,6 +500,9 @@ pub trait System {
     fn ns_screens(&self) -> Vec<NSScreenInfo>;
     fn is_builtin(&self, _did: u32) -> bool { false }
     fn notch_height(&self, _did: u32) -> f64 { 0.0 }
+    fn has_geometry_functions(&self) -> bool {
+        super::private_api::has_all(super::private_api::SCREEN_GEOMETRY)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -494,7 +512,7 @@ struct CGScreenInfo {
 }
 
 #[derive(Debug, Clone)]
-#[allow(dead_code)]
+#[allow(dead_code, reason = "fields mirror the system structure")]
 struct NSScreenInfo {
     frame: CGRect,
     visible_frame: CGRect,
@@ -506,7 +524,7 @@ struct NSScreenInfo {
 pub struct Actual {
     mtm: MainThreadMarker,
 }
-#[allow(private_interfaces)]
+#[allow(private_interfaces, reason = "the type is internal to this trait")]
 impl System for Actual {
     fn cg_screens(&self) -> Result<Vec<CGScreenInfo>, CGError> {
         const MAX_SCREENS: usize = 64;
@@ -592,7 +610,7 @@ impl System for Actual {
         for screen in screens {
             if let Ok(screen_id) = screen.get_number() {
                 if screen_id.as_u32() == did {
-                    #[allow(deprecated)]
+                    #[allow(deprecated, reason = "no drop-in replacement yet")]
                     let insets = screen.safeAreaInsets();
                     return insets.top;
                 }
@@ -716,43 +734,6 @@ pub fn displays_have_separate_spaces() -> bool {
     }
 
     unsafe { SLSGetSpaceManagementMode(main_connection()) == 1 }
-}
-
-/// Utilities for querying the current system configuration. For diagnostic purposes only.
-#[allow(dead_code)]
-pub mod diagnostic {
-    use objc2_core_foundation::CFArray;
-
-    use super::*;
-
-    pub fn cur_space() -> SpaceId { SpaceId(unsafe { CGSGetActiveSpace(main_connection()) }) }
-
-    pub fn visible_spaces() -> CFRetained<CFArray<SpaceId>> {
-        unsafe {
-            let arr = CGSCopySpaces(main_connection(), CGSSpaceMask::ALL_VISIBLE_SPACES);
-            CFRetained::from_raw(NonNull::new_unchecked(arr))
-        }
-    }
-
-    pub fn all_spaces() -> CFRetained<CFArray<SpaceId>> {
-        unsafe {
-            let arr = CGSCopySpaces(main_connection(), CGSSpaceMask::ALL_SPACES);
-            CFRetained::from_raw(NonNull::new_unchecked(arr))
-        }
-    }
-
-    pub fn managed_displays() -> CFRetained<CFArray> {
-        unsafe {
-            CFRetained::from_raw(NonNull::new_unchecked(CGSCopyManagedDisplays(main_connection())))
-        }
-    }
-
-    pub fn managed_display_spaces() -> Retained<NSArray> {
-        unsafe {
-            Retained::from_raw(CGSCopyManagedDisplaySpaces(main_connection()))
-                .expect("CGSCopyManagedDisplaySpaces returned null")
-        }
-    }
 }
 
 pub fn order_visible_spaces_by_position(
@@ -921,6 +902,47 @@ mod test {
         fn ns_screens(&self) -> Vec<NSScreenInfo> { self.ns_screens.clone() }
 
         fn notch_height(&self, _did: u32) -> f64 { 0.0 }
+    }
+
+    /// A macOS that lacks one of the functions placing the menu bar and the Dock.
+    struct WithoutGeometry(Stub);
+    impl System for WithoutGeometry {
+        fn main_display_id(&self) -> u32 { self.0.main_display_id() }
+
+        fn cg_screens(&self) -> Result<Vec<CGScreenInfo>, CGError> { self.0.cg_screens() }
+
+        fn display_uuid(&self, screen: &CGScreenInfo) -> CFRetained<CFString> {
+            self.0.display_uuid(screen)
+        }
+
+        fn ns_screens(&self) -> Vec<NSScreenInfo> { self.0.ns_screens() }
+
+        fn has_geometry_functions(&self) -> bool { false }
+    }
+
+    #[test]
+    fn without_the_geometry_functions_the_visible_frame_is_used() {
+        let screen =
+            |x: f64, y: f64, w: f64, h: f64| CGRect::new(CGPoint::new(x, y), CGSize::new(w, h));
+        let stub = Stub {
+            main_id: 1,
+            cg_screens: vec![CGScreenInfo {
+                cg_id: ScreenId(1),
+                bounds: screen(0., 0., 1512., 982.),
+            }],
+            // AppKit's frames start at the bottom left: a 70 pt Dock at the bottom and
+            // a 33 pt menu bar at the top.
+            ns_screens: vec![NSScreenInfo {
+                cg_id: ScreenId(1),
+                frame: screen(0., 0., 1512., 982.),
+                visible_frame: screen(0., 70., 1512., 879.),
+                backing_scale: 2.0,
+                name: None,
+            }],
+        };
+        let mut sc = ScreenCache::new_with(WithoutGeometry(stub));
+        let (screens, _) = sc.refresh().unwrap();
+        assert_eq!(screens[0].frame, screen(0., 33., 1512., 879.));
     }
 
     struct SequenceSystem {

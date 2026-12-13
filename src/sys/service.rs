@@ -1,3 +1,5 @@
+// Modified in the Hajarat/rift fork, December 2026: ThrottleInterval, logs in ~/Library/Logs, and a
+// SIGTERM before a restart, so that the crash guard sees a clean shutdown.
 // ported from https://github.com/koekeishiya/yabai/blob/master/src/misc/service.h
 
 use std::os::unix::process::ExitStatusExt;
@@ -7,10 +9,13 @@ use std::time::{Duration, Instant};
 use std::{env, fs, io};
 
 use clap::Subcommand;
-use nix::unistd::getuid;
+use nix::sys::signal::kill;
+use nix::unistd::{Pid, getuid};
+
+use crate::common::{BUNDLE_ID, crash_guard};
 
 const LAUNCHCTL_PATH: &str = "/bin/launchctl";
-const RIFT_PLIST: &str = "git.acsandmann.rift";
+const RIFT_PLIST: &str = BUNDLE_ID;
 
 #[derive(Subcommand)]
 pub enum ServiceCommands {
@@ -151,10 +156,18 @@ fn escape_plist_string(value: &str) -> io::Result<String> {
 }
 
 fn plist_contents() -> io::Result<String> {
-    let user =
-        env::var("USER").map_err(|_| io::Error::new(io::ErrorKind::Other, "env USER not set"))?;
     let path_env =
         env::var("PATH").map_err(|_| io::Error::new(io::ErrorKind::Other, "env PATH not set"))?;
+
+    let logs = crash_guard::log_dir()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::Other, "no home directory"))?;
+    let out_log = crash_guard::output_log(&logs);
+    let err_log = crash_guard::error_log(&logs);
+    let log_str = |path: &Path| {
+        path.to_str()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::Other, "non-UTF8 log path"))
+            .and_then(escape_plist_string)
+    };
 
     let agent_exe = find_rift_executable()?;
     let exe_str = agent_exe
@@ -188,10 +201,12 @@ fn plist_contents() -> io::Result<String> {
         <key>Crashed</key>
         <true/>
     </dict>
+    <key>ThrottleInterval</key>
+    <integer>10</integer>
     <key>StandardOutPath</key>
-    <string>/tmp/rift_{user}.out.log</string>
+    <string>{out_log}</string>
     <key>StandardErrorPath</key>
-    <string>/tmp/rift_{user}.err.log</string>
+    <string>{err_log}</string>
     <key>ProcessType</key>
     <string>Interactive</string>
     <key>LimitLoadToSessionType</key>
@@ -204,13 +219,46 @@ fn plist_contents() -> io::Result<String> {
         name = RIFT_PLIST,
         exe = escape_plist_string(exe_str)?,
         path_env = escape_plist_string(&path_env)?,
-        user = escape_plist_string(&user)?
+        out_log = log_str(&out_log)?,
+        err_log = log_str(&err_log)?,
     ))
+}
+
+/// Ends the agent's process with SIGTERM, which its handler turns into a clean
+/// shutdown (its crash guard marker goes), and waits up to 10 s for it to exit. A
+/// process still running then is killed by `kickstart -k` and counted as a crash: it
+/// ignored SIGTERM for 10 s. A stop leaves this to bootout, which sends SIGTERM itself.
+fn end_process(target: &str) -> io::Result<()> {
+    let Some(pid) = service_pid(target) else {
+        return Ok(());
+    };
+    launchctl(&["kill", "15", target])?;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while kill(Pid::from_raw(pid), None).is_ok() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    Ok(())
+}
+
+/// The agent's running process, from `launchctl print`.
+fn service_pid(target: &str) -> Option<i32> {
+    let output = Command::new(LAUNCHCTL_PATH)
+        .args(["print", target])
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("pid = ")?.parse().ok())
 }
 
 fn write_plist(path: &Path, contents: &str) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
+    }
+    // launchd opens the log files but does not create their directory.
+    if let Some(logs) = crash_guard::log_dir() {
+        fs::create_dir_all(logs)?;
     }
     fs::write(path, contents)
 }
@@ -348,6 +396,7 @@ fn start_or_restart(restart: bool) -> io::Result<()> {
         launchctl(&["bootstrap", &domain, path_str])?;
     }
     if restart && loaded {
+        end_process(&target)?;
         launchctl(&["kickstart", "-k", &target])
     } else {
         launchctl(&["kickstart", &target])

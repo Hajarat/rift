@@ -1,3 +1,4 @@
+// Modified in the Hajarat/rift fork, December 2026: cgevent_data_round_trip, the entry point of its fuzz target.
 // references:
 // https://github.com/mgbowen/FasterSwiper
 // https://github.com/jurplel/InstantSpaceSwitcher/issues/72
@@ -331,6 +332,27 @@ fn deserialize_cgevent_data(mut data: &[u8]) -> Option<CGEventData> {
     }
 
     Some(CGEventData { version, fields })
+}
+
+/// Fuzz target 3: decodes CGEvent data as the space switcher does and encodes it back.
+/// Whatever decodes must encode, and encoding must be stable: the bytes decode to the
+/// same fields and encode to the same bytes again.
+#[doc(hidden)]
+pub fn cgevent_data_round_trip(data: &[u8]) -> Result<(), String> {
+    let Some(decoded) = deserialize_cgevent_data(data) else {
+        return Ok(());
+    };
+    let fields = decoded.fields.len();
+    let first = serialize_cgevent_data(decoded).ok_or("decoded data did not encode")?;
+    let again = deserialize_cgevent_data(&first).ok_or("encoded data did not decode")?;
+    if again.fields.len() != fields {
+        return Err(format!("{fields} fields came back as {}", again.fields.len()));
+    }
+    let second = serialize_cgevent_data(again).ok_or("re-decoded data did not encode")?;
+    if first != second {
+        return Err(format!("encoding is not stable: {first:?} then {second:?}"));
+    }
+    Ok(())
 }
 
 fn serialize_cgevent_data(event_data: CGEventData) -> Option<Vec<u8>> {

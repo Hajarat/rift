@@ -1,3 +1,4 @@
+// Modified in the Hajarat/rift fork, December 2026: reasons on its allow attributes, for the lint gates.
 use std::cell::RefCell;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Write};
@@ -41,7 +42,7 @@ impl Record {
     pub fn new_for_test(temp: NamedTempFile) -> Self { Self { file: None, temp: Some(temp) } }
 
     #[cfg(test)]
-    #[allow(unused)]
+    #[allow(unused, reason = "used only by some test builds")]
     pub(super) fn temp(&mut self) -> Option<&mut NamedTempFile> { self.temp.as_mut() }
 
     fn file(&mut self) -> Option<&mut File> {

@@ -1,3 +1,4 @@
+// Modified in the Hajarat/rift fork, December 2026: reasons on its allow attributes, for the lint gates.
 //! Installed application discovery from bundle metadata, safe to run off the main thread.
 use std::path::Path;
 
@@ -41,7 +42,10 @@ fn scan(directory: &Path, depth: usize, apps: &mut Vec<(String, String)>) {
     }
 }
 
-#[allow(deprecated)]
+#[allow(
+    deprecated,
+    reason = "uses a deprecated Foundation call with no drop-in replacement"
+)]
 fn bundle(path: &Path) -> Option<(String, String)> {
     let file = NSString::from_str(&path.join("Contents/Info.plist").to_string_lossy());
     let info = unsafe { NSDictionary::<NSString, AnyObject>::dictionaryWithContentsOfFile(&file) }?;

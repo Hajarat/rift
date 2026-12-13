@@ -1,3 +1,4 @@
+// Modified in the Hajarat/rift fork, December 2026: decode_request, shared by the IPC server and its fuzz target.
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -29,6 +30,11 @@ impl std::ops::BitOr for WindowClaimFlags {
     type Output = Self;
 
     fn bitor(self, rhs: Self) -> Self { Self(self.0 | rhs.0) }
+}
+
+/// Decodes one IPC request payload as the server receives it: UTF-8 JSON.
+pub fn decode_request(payload: &[u8]) -> Result<RiftRequest, serde_json::Error> {
+    serde_json::from_slice(payload)
 }
 
 /// A request accepted by Rift's Mach IPC server.

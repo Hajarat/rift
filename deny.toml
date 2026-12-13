@@ -1,0 +1,52 @@
+# cargo-deny: the licences and sources every shipped crate must have (foundation
+# spec, appendix C). Anything GPL, LGPL or AGPL fails because it is not listed.
+
+[graph]
+targets = ["aarch64-apple-darwin"]
+
+[licenses]
+version = 2
+allow = [
+  "Apache-2.0",
+  "MIT",
+  "BSD-2-Clause",
+  "BSD-3-Clause",
+  "ISC",
+  "Zlib",
+  "Unicode-3.0",
+  "MPL-2.0",
+]
+confidence-threshold = 0.93
+
+# Git dependencies carry no registry metadata, so each one is named here with the
+# licence its repository declares.
+[[licenses.clarify]]
+crate = "dispatchr"
+expression = "MIT OR Apache-2.0"
+license-files = []
+
+# Each exception names one crate whose licence is not on the list, decided by Hassan
+# on 2026-12-12. cgs (acsandmann's UI crate) is GPL-3.0: it must be replaced before
+# the first customer build. notify is CC0-1.0, a public-domain dedication.
+[[licenses.exceptions]]
+crate = "cgs"
+allow = ["GPL-3.0"]
+
+[[licenses.exceptions]]
+crate = "notify"
+allow = ["CC0-1.0"]
+
+[licenses.private]
+ignore = true
+
+[advisories]
+version = 2
+
+[bans]
+multiple-versions = "allow"
+wildcards = "allow"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-git = ["https://github.com/drewcrawford/dispatchr"]

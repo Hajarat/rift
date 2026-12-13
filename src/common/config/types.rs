@@ -1,4 +1,5 @@
-// Modified in the Hajarat/rift fork, December 2026: three layouts (bsp, master_stack, scrolling) and a workspace floating flag.
+// Modified in the Hajarat/rift fork, December 2026: reasons on its allow attributes, for the lint gates.
+// Also three layouts (bsp, master_stack, scrolling) and a workspace floating flag.
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -1629,7 +1630,7 @@ pub struct ScrollingGestureSettings {
 }
 
 impl Default for ScrollingGestureSettings {
-    #[allow(deprecated)]
+    #[allow(deprecated, reason = "the default still fills the deprecated fields")]
     fn default() -> Self {
         Self {
             enabled: false,

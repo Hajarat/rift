@@ -1,3 +1,4 @@
+// Modified in the Hajarat/rift fork, December 2026: reports a missing permission instead of exiting; lint reasons.
 use std::ffi::c_void;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -41,7 +42,7 @@ fn ax_is_trusted() -> bool {
     }
 }
 
-#[allow(unsafe_op_in_unsafe_fn)]
+#[allow(unsafe_op_in_unsafe_fn, reason = "FFI body; Brief 5 splits it up")]
 unsafe fn prompt_ax_trust_dialog() {
     autoreleasepool(|_| {
         let keys: [*mut AnyObject; 1] = [kAXTrustedCheckOptionPrompt as *mut AnyObject];
@@ -58,9 +59,11 @@ unsafe fn prompt_ax_trust_dialog() {
     });
 }
 
-pub fn ensure_accessibility_permission() {
+/// Prompts for the Accessibility permission if it is missing and waits for it for a
+/// while. Returns whether the app has it.
+pub fn ensure_accessibility_permission() -> bool {
     if ax_is_trusted() {
-        return;
+        return true;
     }
 
     info!("Accessibility permission is not granted; prompting user for permission now.");
@@ -71,7 +74,7 @@ pub fn ensure_accessibility_permission() {
     loop {
         if ax_is_trusted() {
             info!("Accessibility permission granted");
-            return;
+            return true;
         }
 
         if start.elapsed() >= AX_POLL_TIMEOUT {
@@ -81,9 +84,5 @@ pub fn ensure_accessibility_permission() {
         thread::sleep(AX_POLL_INTERVAL);
     }
 
-    println!(
-        "Rift still does not have accessibility permission. Enable it in System Settings > Privacy & Security > Accessibility, then restart Rift."
-    );
-
-    std::process::exit(1);
+    false
 }

@@ -1,23 +1,17 @@
+// Modified in the Hajarat/rift fork, December 2026: private SkyLight functions moved to private_api, looked up on first use.
 // credits
 // https://github.com/asmagill/hs._asm.undocumented.spaces/blob/master/CGSSpace.h.
 // https://github.com/koekeishiya/yabai/blob/d55a647913ab72d8d8b348bee2d3e59e52ce4a5d/src/misc/extern.h.
 
-use std::ffi::{c_int, c_uint, c_void};
+use std::ffi::{c_int, c_void};
 use std::fmt;
 
 use bitflags::bitflags;
 use num_enum::{IntoPrimitive, TryFromPrimitive};
-use objc2_application_services::{AXError, AXUIElement};
-use objc2_core_foundation::{
-    CFArray, CFData, CFDictionary, CFNumber, CFString, CFType, CGPoint, CGRect, CGSize,
-};
-use objc2_core_graphics::{CGError, CGEventSourceStateID, CGImage, CGWindowID};
-use objc2_foundation::NSArray;
+use objc2_core_foundation::{CFDictionary, CFString, CFType, CGPoint, CGRect};
+use objc2_core_graphics::{CGError, CGEventSourceStateID};
 
-use super::process::ProcessSerialNumber;
-use crate::sys::screen::SpaceId;
-
-#[allow(non_camel_case_types)]
+#[allow(non_camel_case_types, reason = "mirrors the SkyLight type name")]
 pub type cid_t = i32;
 
 bitflags! {
@@ -314,16 +308,19 @@ bitflags! {
     }
 }
 
+// The private SkyLight functions live in private_api, looked up on first use.
+pub use super::private_api::*;
+
 unsafe extern "C" {
-    #[allow(clashing_extern_declarations)]
+    #[allow(
+        clashing_extern_declarations,
+        reason = "declared with another pointer type elsewhere"
+    )]
     pub fn CFRelease(cf: *mut CFType);
     pub fn CGRectMakeWithDictionaryRepresentation(
         dict: *mut CFDictionary,
         rect: *mut CGRect,
     ) -> bool;
-
-    pub fn _AXUIElementGetWindow(elem: *mut AXUIElement, wid: *mut CGWindowID) -> AXError;
-    pub fn _AXUIElementCreateWithRemoteToken(data: *mut CFData) -> *mut AXUIElement;
 
     pub fn CGEventCreate(source: *mut CFType) -> *mut CFType;
     pub fn CGEventSourceCreate(state: CGEventSourceStateID) -> *mut CFType;
@@ -332,22 +329,6 @@ unsafe extern "C" {
     pub fn CGEventPost(tapLocation: CGEventTapLocation, event: *mut CFType);
     pub fn CGWarpMouseCursorPosition(point: CGPoint) -> CGError;
     pub fn CGEventSourceSetLocalEventsSuppressionInterval(source: *mut CFType, interval: f64);
-
-    pub fn CGSGetWindowBounds(cid: cid_t, wid: u32, frame: *mut CGRect) -> i32;
-    pub fn CGSSetConnectionProperty(
-        cid: cid_t,
-        target_cid: cid_t,
-        key: *mut CFString,
-        value: *mut CFType,
-    ) -> CGError;
-    // this does not work and we should not rely on it
-    pub fn CGSGetActiveSpace(cid: c_int) -> u64;
-    pub fn CGSCopySpaces(cid: c_int, mask: CGSSpaceMask) -> *mut CFArray<SpaceId>;
-    pub fn CGSCopyManagedDisplays(cid: c_int) -> *mut CFArray;
-    pub fn CGSCopyManagedDisplaySpaces(cid: c_int) -> *mut NSArray;
-    pub fn SLSGetSpaceManagementMode(cid: cid_t) -> c_int;
-    pub fn CGSManagedDisplayGetCurrentSpace(cid: c_int, uuid: *mut CFString) -> u64;
-    pub fn CGSCopyBestManagedDisplayForRect(cid: c_int, rect: CGRect) -> *mut CFString;
     pub fn CGDisplayCreateUUIDFromDisplayID(did: u32) -> *mut CFType;
     pub fn CFUUIDCreateFromString(
         allocator: *mut c_void,
@@ -362,144 +343,8 @@ unsafe extern "C" {
         callback: Option<unsafe extern "C" fn(u32, u32, *mut c_void)>,
         user_info: *mut c_void,
     );
-
     pub safe fn CGSetLocalEventsSuppressionInterval(int: f32);
     pub safe fn CGEnableEventStateCombining(enable: bool);
-
-    pub fn SLSServerPort(zero: *mut c_void) -> u32;
-    pub fn SLSWindowManagementBridgeSetDelegate(delegate: *mut c_void) -> CGError;
-    pub safe fn SLSDisableUpdate(cid: cid_t) -> i32;
-    pub safe fn SLSReenableUpdate(cid: cid_t) -> i32;
-    pub fn _SLPSSetFrontProcessWithOptions(
-        psn: *const ProcessSerialNumber,
-        wid: u32,
-        mode: u32,
-    ) -> CGError;
-    pub fn _SLPSGetFrontProcess(psn: *mut ProcessSerialNumber) -> CGError;
-    pub fn SLPSGetKeyFocusProcess(psn: *mut ProcessSerialNumber, fallback_flag: *mut u8)
-    -> CGError;
-    pub fn SLPSPostEventRecordTo(psn: *const ProcessSerialNumber, bytes: *const u8) -> CGError;
-    pub fn SLSFindWindowAndOwner(
-        cid: c_int,
-        zero: c_int,
-        one: c_int,
-        zero_again: c_int,
-        screen_point: *mut CGPoint,
-        window_point: *mut CGPoint,
-        wid: *mut u32,
-        wcid: *mut c_int,
-    ) -> i32;
-    pub fn SLSGetCurrentCursorLocation(cid: cid_t, point: *mut CGPoint) -> CGError;
-    pub fn SLSWindowIsOrderedIn(cid: cid_t, wid: u32, ordered: *mut u8) -> CGError;
-    pub fn SLSRegisterConnectionNotifyProc(
-        cid: cid_t,
-        callback: extern "C" fn(u32, *mut c_void, usize, *mut c_void, cid_t),
-        event: u32,
-        data: *mut c_void,
-    ) -> i32;
-    pub fn SLSRegisterNotifyProc(
-        callback: extern "C" fn(u32, *mut c_void, usize, *mut c_void, cid_t),
-        event: u32,
-        data: *mut c_void,
-    ) -> i32;
-    // window_count must be below 1024
-    pub fn SLSRequestNotificationsForWindows(
-        cid: cid_t,
-        window_list: *const u32,
-        window_count: i32,
-    ) -> i32;
-    pub fn SLSCopyWindowsWithOptionsAndTags(
-        cid: c_int,
-        owner: c_uint,
-        spaces: *mut CFArray<CFNumber>,
-        options: c_uint,
-        set_tags: *mut u64,
-        clear_tags: *mut u64,
-    ) -> *mut CFArray<CFNumber>;
-    pub fn SLSManagedDisplaysCopyRoleWindows(
-        cid: c_int,
-        display_uuids: *mut CFArray<CFString>,
-        role: u64,
-    ) -> *mut CFArray<CFNumber>;
-    pub fn SLSCopyAssociatedWindows(cid: cid_t, wid: u32) -> *mut CFArray<CFNumber>;
-    pub fn SLSManagedDisplayGetCurrentSpace(cid: cid_t, uuid: *mut CFString) -> u64;
-    pub fn SLSCopyActiveMenuBarDisplayIdentifier(cid: cid_t) -> *mut CFString;
-    pub fn SLSSetActiveMenuBarDisplayIdentifier(
-        cid: cid_t,
-        uuid: *mut CFString,
-        repeat_uuid: *mut CFString,
-    ) -> CGError;
-    pub fn SLSSpaceGetType(cid: cid_t, sid: u64) -> c_int;
-    pub fn SLSGetMenuBarAutohideEnabled(cid: cid_t, enabled: *mut i32) -> i32;
-    pub fn SLSGetDisplayMenubarHeight(did: u32, height: *mut u32) -> i32;
-    pub fn CoreDockGetAutoHideEnabled() -> bool;
-    pub fn CoreDockGetOrientationAndPinning(orientation: *mut i32, pinning: *mut i32) -> bool;
-    pub fn SLSGetDockRectWithReason(cid: cid_t, rect: *mut CGRect, reason: *mut i32) -> bool;
     pub fn CGDisplayIsBuiltin(did: u32) -> bool;
     pub fn CGDisplayGetDisplayIDFromUUID(uuid: *mut CFType) -> u32;
-
-    pub fn SLSWindowQueryWindows(
-        cid: c_int,
-        windows: *mut CFArray<CFNumber>,
-        flags: c_int,
-    ) -> *mut CFType;
-    pub fn SLSWindowQueryCreate(initial_values: *mut CFDictionary) -> *mut CFType;
-    pub fn SLSWindowQuerySetValue(query: *mut CFType, key: *mut CFString, value: *mut CFType);
-    pub fn SLSWindowQueryRun(cid: c_int, query: *mut CFType, flags: c_int) -> *mut CFType;
-    pub fn SLSWindowQueryResultCopyWindows(query: *mut CFType) -> *mut CFType;
-    pub fn SLSGetWindowLevel(cid: cid_t, wid: u32, level: *mut i32) -> CGError;
-
-    pub fn SLSWindowIteratorAdvance(iterator: *mut CFType) -> bool;
-    pub fn SLSWindowIteratorGetParentID(iterator: *mut CFType) -> u32;
-    pub fn SLSWindowIteratorGetWindowID(iterator: *mut CFType) -> u32;
-    pub fn SLSWindowIteratorGetTags(iterator: *mut CFType) -> u64;
-    pub fn SLSWindowIteratorGetAttributes(iterator: *mut CFType) -> u64;
-    pub fn SLSWindowIteratorGetLevel(iterator: *mut CFType) -> c_int;
-    pub fn SLSWindowIteratorGetCount(iterator: *mut CFType) -> c_int;
-    pub fn SLSWindowIteratorGetAttachedWindowCount(iterator: *mut CFType) -> c_int;
-    pub fn SLSWindowIteratorGetPID(iterator: *mut CFType) -> c_int;
-    pub fn SLSWindowIteratorGetBounds(iterator: *mut CFType) -> CGRect;
-    pub fn SLSWindowIteratorCopyTitle(iterator: *mut CFType) -> *mut CFString;
-    pub fn SLSWindowIteratorGetAlpha(iterator: *mut CFType) -> f32;
-    pub fn SLSWindowIteratorGetConstraints(
-        iterator: *mut CFType,
-        min: *mut CGSize,
-        max: *mut CGSize,
-        cur: *mut CGSize,
-    ) -> CGError;
-    pub fn SLSPackagesGetWindowConstraints(
-        cid: cid_t,
-        wid: u32,
-        min: *mut CGSize,
-        max: *mut CGSize,
-        cur: *mut CGSize,
-    ) -> CGError;
-
-    pub fn SLSCopySpacesForWindows(
-        cid: cid_t,
-        selector: u32,
-        windows: *mut CFArray<CFNumber>,
-    ) -> *mut CFArray<CFNumber>;
-
-    pub fn SLSGetConnectionIDForPSN(
-        cid: cid_t,
-        psn: *const ProcessSerialNumber,
-        out_cid: *mut c_int,
-    ) -> c_int;
-
-    pub fn SLSHWCaptureWindowList(
-        cid: cid_t,
-        window_list: *const u32,
-        window_count: c_int,
-        options: u32,
-    ) -> *mut CFArray<CGImage>;
-
-    pub fn SLSSetWindowShadowParameters(
-        cid: cid_t,
-        wid: u32,
-        std: f64,
-        density: f64,
-        x_offset: u32,
-        y_offset: u32,
-    ) -> CGError;
 }

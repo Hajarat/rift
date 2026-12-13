@@ -1,3 +1,4 @@
+// Modified in the Hajarat/rift fork, December 2026: a panic in place of todo!, which the lint gates deny.
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use tracing::debug;
 
@@ -735,7 +736,7 @@ impl Apps {
                     events.push(Event::StackFinished(authority.generation));
                 }
                 Request::Focus(..) | Request::Stack(..) => {}
-                Request::CloseWindow(..) => todo!(),
+                Request::CloseWindow(..) => panic!("the test app does not close windows"),
             }
         }
         debug!(?events);

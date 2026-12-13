@@ -1,11 +1,18 @@
+// Modified in the Hajarat/rift fork, December 2026: reasons on its allow attributes, for the lint gates.
 // this is a mess and needs a heavy cleanup
 
-#![allow(non_camel_case_types)]
-#![allow(dead_code)]
-#![allow(improper_ctypes)]
-#![allow(unsafe_op_in_unsafe_fn)]
-#![allow(non_snake_case)]
-#![allow(clippy::missing_safety_doc)]
+#![allow(non_camel_case_types, reason = "mirrors the Mach type names")]
+#![allow(dead_code, reason = "the Mach bindings cover more than the app uses")]
+#![allow(
+    improper_ctypes,
+    reason = "the Mach structures are passed as opaque pointers"
+)]
+#![allow(unsafe_op_in_unsafe_fn, reason = "FFI bodies; Brief 5 splits them up")]
+#![allow(non_snake_case, reason = "mirrors the Mach names")]
+#![allow(
+    clippy::missing_safety_doc,
+    reason = "FFI wrappers; Brief 5 adds the safety docs"
+)]
 
 use core::mem::{MaybeUninit, size_of, zeroed};
 use core::ptr::{addr_of_mut, copy_nonoverlapping, null, null_mut};
@@ -113,7 +120,7 @@ struct CFMachPortContext {
     info: *mut c_void,
     retain: Option<extern "C" fn(*const c_void) -> *const c_void>,
     release: Option<extern "C" fn(*const c_void)>,
-    #[allow(non_snake_case)]
+    #[allow(non_snake_case, reason = "mirrors the CoreFoundation field name")]
     copyDescription: Option<extern "C" fn(*const c_void) -> CFStringRef>,
 }
 
@@ -1514,7 +1521,10 @@ pub unsafe fn send_mach_reply(
     true
 }
 
-#[allow(static_mut_refs)]
+#[allow(
+    static_mut_refs,
+    reason = "single-threaded Mach server state; Brief 5 replaces the static"
+)]
 /// Installs the Mach receive source on the current thread's CFRunLoop without
 /// starting or blocking that run loop. The caller must keep `context` valid for
 /// as long as the server can receive messages.
@@ -1540,7 +1550,10 @@ pub unsafe fn mach_server_install(
     mach_server_begin(&mut SERVER, context, handler, dead_name_handler)
 }
 
-#[allow(static_mut_refs)]
+#[allow(
+    static_mut_refs,
+    reason = "single-threaded Mach server state; Brief 5 replaces the static"
+)]
 pub unsafe fn mach_server_run(context: *mut c_void, handler: mach_handler) -> bool {
     static mut SERVER: mach_server = mach_server {
         is_running: false,

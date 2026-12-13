@@ -1,4 +1,6 @@
-// Modified in the Hajarat/rift fork, December 2026: three layouts (bsp, master_stack, scrolling) and a workspace floating flag.
+// Modified in the Hajarat/rift fork, December 2026: run_about checks the About and Licenses
+// pages; the update check is removed.
+// Also three layouts (bsp, master_stack, scrolling) and a workspace floating flag.
 use cgs::controls::SheetActions;
 use cgs::layout::VStack;
 use cgs::settings::Section;
@@ -2038,11 +2040,10 @@ fn interface_controls(
     settings.router.navigate(Category::General);
 }
 
-/// Exercise the real About controls without network access, including a completion
-/// delivered after teardown. This catches lost/strong callbacks and stuck checking UI.
+/// The About page has no update check and no upstream links, and the Licenses page
+/// names Rift and glide with their licence texts.
 pub fn run_about(ui: Ui) {
-    use objc2_app_kit::NSTextField;
-    let (model, env, page, button, status, pending_update) = autoreleasepool(|_| {
+    autoreleasepool(|_| {
         let (requests, mut pending) = tokio::sync::mpsc::unbounded_channel();
         let settings = Settings::new(
             ui,
@@ -2053,80 +2054,41 @@ pub fn run_about(ui: Ui) {
             requests,
             || {},
         );
-        settings.router.navigate(Category::About);
-        assert!(
-            pending.try_recv().is_err(),
-            "opening About never checks the network"
-        );
-        let page = settings.router.pages.borrow()[Category::About.index()]
-            .as_ref()
-            .unwrap()
-            .view
-            .clone();
-        let button = named::<NSButton>(page.ns_view(), "Check for Updates…").unwrap();
-        let status = named::<NSTextField>(page.ns_view(), "Update status").unwrap();
-        assert_eq!(status.stringValue().to_string(), "Not checked yet");
-        for (result, expected) in [
-            (Ok(updates::Release::Current), "Rift is up to date."),
-            (
-                Ok(updates::Release::Available("0.7.0".into())),
-                "Version 0.7.0 is available.",
-            ),
-            (
-                Err("Couldn’t connect. Try again.".into()),
-                "Couldn’t connect. Try again.",
-            ),
-        ] {
-            assert!(unsafe { button.sendAction_to(button.action(), button.target().as_deref()) });
-            assert!(!button.isEnabled(), "one check at a time");
-            assert_eq!(status.stringValue().to_string(), "Checking for updates…");
-            let request = pending.try_recv().expect("a user-initiated update request");
-            let Action::CheckUpdates(done) = request.action else {
-                panic!("update action")
-            };
-            done(result);
-            (request.finish)(Ok(()));
-            assert!(button.isEnabled(), "success and failure both allow retry");
-            assert_eq!(status.stringValue().to_string(), expected);
-            assert!(
-                pending.try_recv().is_err(),
-                "completion never starts another check"
-            );
+        let page = |category: Category| {
+            settings.router.navigate(category);
+            settings.router.pages.borrow()[category.index()].as_ref().unwrap().view.clone()
+        };
+        let texts = |category: Category| {
+            let mut texts = Vec::new();
+            collect_texts(page(category).ns_view(), &mut texts);
+            texts.join("\n")
+        };
+        let about = texts(Category::About);
+        assert!(named::<NSButton>(page(Category::About).ns_view(), "Check for Updates…").is_none());
+        for gone in ["Sponsor", "Matrix", "Documentation", "made with"] {
+            assert!(!about.contains(gone), "About still shows {gone:?}");
         }
-        // A second request stays pending while its entire Settings hierarchy closes.
-        assert!(unsafe { button.sendAction_to(button.action(), button.target().as_deref()) });
-        let request = pending.try_recv().unwrap();
-        let weak = (
-            Rc::downgrade(settings.model()),
-            Rc::downgrade(&settings.model().env),
-            objc2::rc::Weak::new(page.ns_view()),
-            objc2::rc::Weak::new(&*button),
-            objc2::rc::Weak::new(&*status),
-        );
+        settings.open_page("licenses");
+        assert_eq!(settings.router.current(), Category::Licenses);
+        let licenses = texts(Category::Licenses);
+        for expected in ["Rift", "glide", "acsandmann", "tmandry"] {
+            assert!(licenses.contains(expected), "Licenses lacks {expected:?}");
+        }
+        assert!(pending.try_recv().is_err(), "neither page sends a request");
         settings.window.ns_window().close();
-        drop(settings);
-        (weak.0, weak.1, weak.2, weak.3, weak.4, request)
     });
-    assert!(model.upgrade().is_none());
-    assert!(
-        env.upgrade().is_none(),
-        "pending update work must not retain the environment"
-    );
-    autoreleasepool(|_| {
-        objc2_foundation::NSRunLoop::currentRunLoop()
-            .runUntilDate(&objc2_foundation::NSDate::dateWithTimeIntervalSinceNow(0.05));
-    });
-    assert!(
-        page.load().is_none(),
-        "pending update work must not retain the page"
-    );
-    assert!(button.load().is_none());
-    assert!(status.load().is_none());
-    let Action::CheckUpdates(done) = pending_update.action else {
-        panic!("update action")
-    };
-    done(Err("A late result after Settings closed".into()));
-    (pending_update.finish)(Ok(()));
+}
+
+fn collect_texts(view: &objc2_app_kit::NSView, out: &mut Vec<String>) {
+    if let Some(field) = view.downcast_ref::<objc2_app_kit::NSTextField>() {
+        out.push(field.stringValue().to_string());
+    }
+    if let Some(button) = view.downcast_ref::<NSButton>() {
+        out.push(button.title().to_string());
+    }
+    for child in view.subviews().iter() {
+        collect_texts(&child, out);
+    }
 }
 
 /// Profiling only: repeatedly constructs and closes hidden Settings windows.
@@ -2171,18 +2133,7 @@ pub fn run_lifecycle(ui: Ui) {
             let discovery = pending.try_recv().unwrap();
             assert!(matches!(discovery.action, Action::RefreshRuntime));
             completions.push(discovery);
-            settings.router.navigate(Category::About);
-            let about = settings.router.pages.borrow()[Category::About.index()]
-                .as_ref()
-                .unwrap()
-                .view
-                .clone();
-            let check =
-                named::<objc2_app_kit::NSButton>(about.ns_view(), "Check for Updates…").unwrap();
-            assert_eq!(check.title().to_string(), "Check for Updates…");
-            assert!(unsafe { check.sendAction_to(check.action(), check.target().as_deref()) });
-            completions.push(pending.try_recv().unwrap());
-            // Leave discovery and update completions pending and a sheet open during teardown.
+            // Leave discovery pending and a sheet open during teardown.
             settings.router.navigate(Category::Workspaces);
             let page = settings.router.pages.borrow()[Category::Workspaces.index()]
                 .as_ref()
@@ -2243,9 +2194,6 @@ pub fn run_lifecycle(ui: Ui) {
         assert!(draft.upgrade().is_none(), "release the open sheet's draft");
         // Late asynchronous completions must remain safe after native and Rust teardown.
         for request in completions {
-            if let Action::CheckUpdates(done) = request.action {
-                done(Ok(updates::Release::Current));
-            }
             (request.finish)(Ok(()));
         }
         autoreleasepool(|_| {

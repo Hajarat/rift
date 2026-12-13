@@ -1,9 +1,10 @@
+// Modified in the Hajarat/rift fork, December 2026: reasons on its allow attributes, for the lint gates.
 //! A small, synchronous Rust client for Rift's Mach IPC API.
 //!
 //! The client talks to the same bootstrap service as `rift-cli` and includes
 //! the public request and response wire types.
 
-#![cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#![cfg_attr(not(target_os = "macos"), allow(dead_code, reason = "macOS only"))]
 
 #[cfg(not(target_os = "macos"))]
 compile_error!("rift-client only supports macOS");

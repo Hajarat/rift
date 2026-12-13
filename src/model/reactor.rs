@@ -1,3 +1,4 @@
+// Modified in the Hajarat/rift fork, December 2026: reasons on its allow attributes, for the lint gates.
 use objc2_core_foundation::CGRect;
 pub use rift_protocol::{DisplaySelector, ReactorCommand};
 use serde::{Deserialize, Serialize};
@@ -60,7 +61,7 @@ pub enum RefocusState {
 
 #[derive(Debug)]
 pub(crate) struct AppState {
-    #[allow(unused)]
+    #[allow(unused, reason = "kept for debugging output")]
     pub(crate) info: AppInfo,
     pub(crate) handle: AppThreadHandle,
 }
