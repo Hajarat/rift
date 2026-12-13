@@ -1092,7 +1092,9 @@ impl WorkspaceStore {
     }
 
     pub(crate) fn resolve_floating_for_workspace(&self, index: usize, name: &str) -> bool {
-        self.settings.workspace_floats(index, name, self.layout_settings.floating)
+        self.matching_rules(index, name)
+            .find_map(|rule| rule.floating)
+            .unwrap_or(self.layout_settings.floating)
     }
 
     fn resolve_layout_for_workspace(&self, index: usize, name: &str) -> (LayoutMode, bool) {
@@ -2041,7 +2043,6 @@ mod tests {
                             workspace: WorkspaceSelector::Index(index),
                             layout: None,
                             display: Some(vec!["a".into()]),
-                            from_floating_layout: false,
                         })
                         .collect()
                 } else {
@@ -2980,8 +2981,8 @@ mod tests {
     }
 
     #[test]
-    fn migrated_floating_yields_to_tiled_rules_as_before() {
-        // Case A: old config had default mode = "floating" and an explicit tiled rule for workspace 0.
+    fn old_floating_layouts_mean_the_flag_whatever_rules_follow() {
+        // Case A: an old default mode = "floating" with a tiled rule for workspace 0.
         let config_a = crate::common::config::Config::parse(
             r#"[settings.layout]
 mode = "floating"
@@ -3002,15 +3003,16 @@ workspace_rules = [
         let space = SpaceId::new(1);
         let ws_a = store_a.list_workspaces(space);
         assert!(
-            !store_a[ws_a[0].0].floating,
-            "workspace 0 had an explicit layout = \"bsp\" rule and must stay tiled"
+            store_a[ws_a[0].0].floating,
+            "a layout rule does not turn off an old floating default"
         );
+        assert_eq!(store_a[ws_a[0].0].layout_mode, LayoutMode::Bsp);
         assert!(
             store_a[ws_a[1].0].floating,
             "workspace 1 had no rule and must inherit floating default"
         );
 
-        // Case B: old config had two rules for workspace "three", last rule wins -> tiled bsp.
+        // Case B: an old floating rule for workspace "three", then a tiled one.
         let config_b = crate::common::config::Config::parse(
             r#"[settings]
 [virtual_workspaces]
@@ -3030,9 +3032,10 @@ workspace_rules = [
         );
         let ws_b = store_b.list_workspaces(space);
         assert!(
-            !store_b[ws_b[2].0].floating,
-            "a later layout = \"bsp\" rule overrides an earlier layout = \"floating\""
+            store_b[ws_b[2].0].floating,
+            "a later layout = \"bsp\" rule does not turn off layout = \"floating\""
         );
+        assert_eq!(store_b[ws_b[2].0].layout_mode, LayoutMode::Bsp);
     }
 
     #[test]

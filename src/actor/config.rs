@@ -480,7 +480,6 @@ mod tests {
                     workspace: WorkspaceSelector::Index(1),
                     layout: Some(LayoutMode::Scrolling),
                     display: None,
-                    from_floating_layout: false,
                 });
                 s.virtual_workspaces.app_rules.push(AppWorkspaceRule {
                     app_id: Some("com.apple.Safari".into()),
@@ -732,5 +731,107 @@ mod tests {
                 "{label}: no-op ApplySource broadcast ConfigChanged"
             );
         }
+    }
+
+    #[test]
+    fn changing_the_default_layout_from_floating_writes_no_floating_key() {
+        use crate::common::config::{LayoutMode, removed_layout_warnings};
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("config.toml");
+        let toml = "[settings.layout]\nmode = \"floating\"\n[keys]\n[virtual_workspaces]\ndefault_workspace_count = 3\nworkspace_names = [\"one\", \"two\", \"three\"]\n";
+        std::fs::write(&path, toml).unwrap();
+        let (reactor, _updates) = actor::channel();
+        let (events, _changes) = actor::channel();
+        let mut actor =
+            ConfigActor::load(Config::read(&path).unwrap(), reactor, events, path.clone());
+
+        let wire = |s: &ConfigSource| -> ConfigSource {
+            serde_json::from_value(serde_json::to_value(s).unwrap()).unwrap()
+        };
+
+        let snap0 = actor.source_snapshot().unwrap();
+        let mut s1 = wire(&snap0.source);
+        assert!(
+            !s1.settings.layout.floating,
+            "the editable source never holds the old floating default"
+        );
+
+        // Mirrors Settings Layouts -> Use as Default (src/ui/settings/layouts.rs:259).
+        s1.settings.layout.mode = LayoutMode::Scrolling;
+        let snap1 = actor.apply_source(snap0.revision, wire(&s1)).unwrap();
+
+        // Any subsequent Settings edit using the returned snapshot leaks `floating = true`.
+        let mut s2 = wire(&snap1.source);
+        s2.settings.animate = !s2.settings.animate;
+        let _snap2 = actor.apply_source(snap1.revision, wire(&s2)).unwrap();
+
+        let saved = std::fs::read_to_string(&path).unwrap();
+        let warnings = removed_layout_warnings(&saved);
+        assert!(
+            !saved.contains("floating = true") && warnings.is_empty(),
+            "Settings wrote settings.layout.floating = true to disk after changing default layout from \"floating\" (snap1.source.settings.layout.floating={}, warnings={warnings:?}):\n{saved}",
+            snap1.source.settings.layout.floating,
+        );
+    }
+
+    #[test]
+    fn changing_the_default_layout_from_floating_then_picking_a_layout_tiles() {
+        use crate::common::config::LayoutMode;
+        use crate::model::virtual_workspace::WorkspaceStore;
+        use crate::sys::screen::SpaceId;
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("config.toml");
+        let toml = "[settings.layout]\nmode = \"floating\"\n[keys]\n[virtual_workspaces]\ndefault_workspace_count = 3\nworkspace_names = [\"one\", \"two\", \"three\"]\n";
+        std::fs::write(&path, toml).unwrap();
+        let (reactor, _updates) = actor::channel();
+        let (events, _changes) = actor::channel();
+        let mut actor =
+            ConfigActor::load(Config::read(&path).unwrap(), reactor, events, path.clone());
+
+        let wire = |s: &ConfigSource| -> ConfigSource {
+            serde_json::from_value(serde_json::to_value(s).unwrap()).unwrap()
+        };
+
+        let snap0 = actor.source_snapshot().unwrap();
+        let mut s1 = wire(&snap0.source);
+        s1.settings.layout.mode = LayoutMode::Scrolling;
+        let snap1 = actor.apply_source(snap0.revision, wire(&s1)).unwrap();
+        assert!(!actor.config.settings.layout.floating);
+
+        // Mirrors set_workspace_layout(s, 0, Some(LayoutMode::Bsp)) on the returned snapshot.
+        let s2 = wire(&snap1.source);
+        assert!(
+            !s2.settings.layout.floating,
+            "returned snapshot still reports workspaces as floating after default mode changed to scrolling"
+        );
+        let reloaded = Config::read(&path).unwrap();
+        let mut store = WorkspaceStore::new_with_config(
+            &reloaded.virtual_workspaces,
+            &reloaded.settings.layout,
+        );
+        let ws = store.list_workspaces(SpaceId::new(1));
+        assert!(!store[ws[0].0].floating);
+    }
+
+    #[test]
+    fn config_set_rejects_settings_layout_floating() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("config.toml");
+        std::fs::write(&path, "[settings.layout]\nmode = \"bsp\"\n[keys]\n").unwrap();
+        let (reactor, _updates) = actor::channel();
+        let (events, _changes) = actor::channel();
+        let mut actor = ConfigActor::load(Config::read(&path).unwrap(), reactor, events, path);
+
+        let result = actor.handle_config_command(ConfigCommand::Set {
+            key: "settings.layout.floating".into(),
+            value: serde_json::json!(true),
+        });
+        assert!(
+            result.is_err(),
+            "ConfigCommand::Set accepted settings.layout.floating = true and wrote it to the document:\n{}",
+            actor.document
+        );
     }
 }

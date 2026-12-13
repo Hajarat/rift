@@ -284,9 +284,20 @@ fn patch(
                     // Edit the same rule in place: retain its indentation, comments,
                     // selector spelling and field order instead of reserializing it.
                     let mut updated = old_table.clone();
+                    let mut before = old_values.unwrap()[old_index].as_table().unwrap().clone();
+                    // An edited rule drops the old `layout = "floating"` spelling: its floating
+                    // and layout are written from the edited values.
+                    if old_table.get("layout").and_then(|layout| layout.as_str())
+                        == Some("floating")
+                    {
+                        updated.remove("layout");
+                        updated.remove("floating");
+                        before.remove("layout");
+                        before.remove("floating");
+                    }
                     patch(
                         &mut updated,
-                        old_values.unwrap()[old_index].as_table().unwrap(),
+                        &before,
                         new_values[index].as_table().unwrap(),
                         "workspace_rules",
                         None,

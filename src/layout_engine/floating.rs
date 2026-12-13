@@ -23,6 +23,9 @@ pub(crate) struct FloatingManager {
     last_floating_focus: Option<WindowId>,
     #[serde(skip)]
     fullscreen_windows: HashMap<WindowId, FloatingFullscreenKind>,
+    /// Floating windows that float only because their workspace's flag floated them.
+    #[serde(skip)]
+    for_flag: HashSet<WindowId>,
 }
 
 impl FloatingManager {
@@ -52,10 +55,23 @@ impl FloatingManager {
 
     pub(crate) fn add_floating(&mut self, window_id: WindowId) {
         self.floating_windows.insert(window_id);
+        self.for_flag.remove(&window_id);
+    }
+
+    /// Float a window for its workspace's flag; one already floating keeps its reason.
+    pub(crate) fn add_floating_for_flag(&mut self, window_id: WindowId) {
+        if self.floating_windows.insert(window_id) {
+            self.for_flag.insert(window_id);
+        }
+    }
+
+    pub(crate) fn floats_for_flag(&self, window_id: WindowId) -> bool {
+        self.for_flag.contains(&window_id)
     }
 
     pub(crate) fn remove_floating(&mut self, window_id: WindowId) {
         self.floating_windows.remove(&window_id);
+        self.for_flag.remove(&window_id);
         self.fullscreen_windows.remove(&window_id);
         self.remove_active_entries(window_id);
         if self.last_floating_focus == Some(window_id) {

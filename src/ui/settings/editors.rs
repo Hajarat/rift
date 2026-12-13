@@ -700,7 +700,6 @@ fn edit_workspace_rule<T>(
                 workspace: WorkspaceSelector::Name(name),
                 layout: None,
                 display: None,
-                from_floating_layout: false,
             };
             *property(&mut rule) = Some(value);
             rules.push(rule);
@@ -718,28 +717,9 @@ fn edit_workspace_rule<T>(
     }
 }
 
-/// Give workspace `i` its own layout, or let it follow the default with `None`. Picking a
-/// layout leaves floating as it was, also where floating came from an old floating layout that
-/// a layout rule would replace.
+/// Give workspace `i` its own layout, or let it follow the default with `None`.
 pub(super) fn set_workspace_layout(s: &mut ConfigSource, i: usize, mode: Option<LayoutMode>) {
-    let name = s.virtual_workspaces.workspace_name(i);
-    let floats = |s: &ConfigSource| {
-        s.virtual_workspaces.workspace_floats(i, &name, s.settings.layout.floating)
-    };
-    let floating = floats(s);
     edit_workspace_rule(s, i, |rule| &mut rule.layout, mode);
-    if mode.is_some()
-        && floats(s) != floating
-        && let Some(rule) = s
-            .virtual_workspaces
-            .workspace_rules
-            .iter_mut()
-            .rev()
-            .find(|r| selector_matches(&r.workspace, i, Some(&name)))
-    {
-        rule.floating = Some(floating);
-        rule.from_floating_layout = false;
-    }
 }
 
 /// Set ordered display intent; an empty collection removes the display property.
@@ -2560,6 +2540,64 @@ workspace_rules = [
         assert!(
             after[ws[2].0].floating,
             "setting layout on workspace \"three\" silently unfloated it because a display-only rule followed layout = \"floating\":\n{doc}"
+        );
+    }
+
+    #[test]
+    fn resetting_a_layout_to_default_keeps_floating_unchanged() {
+        use crate::model::virtual_workspace::WorkspaceStore;
+        use crate::sys::screen::SpaceId;
+
+        let toml = r#"[settings.layout]
+mode = "bsp"
+[keys]
+[virtual_workspaces]
+default_workspace_count = 3
+workspace_names = ["one", "two", "three"]
+workspace_rules = [
+    { workspace = "three", layout = "floating" },
+    { workspace = "three", layout = "bsp" },
+]
+"#;
+        let (mut doc, initial) = ConfigDocument::load(toml).unwrap();
+        let mut before =
+            WorkspaceStore::new_with_config(&initial.virtual_workspaces, &initial.settings.layout);
+        let ws = before.list_workspaces(SpaceId::new(1));
+        assert!(before[ws[2].0].floating, "workspace \"three\" starts floating");
+
+        let updated = doc.update(|s| set_workspace_layout(s, 2, None)).unwrap();
+        let mut after =
+            WorkspaceStore::new_with_config(&updated.virtual_workspaces, &updated.settings.layout);
+        let ws = after.list_workspaces(SpaceId::new(1));
+        assert!(
+            after[ws[2].0].floating,
+            "resetting workspace \"three\"'s layout to Default changed its floating:\n{doc}"
+        );
+        assert_eq!(after[ws[2].0].layout_mode, LayoutMode::Bsp);
+    }
+
+    #[test]
+    fn picking_a_layout_on_an_old_floating_rule_reads_back_unchanged() {
+        let toml = r#"[settings.layout]
+mode = "bsp"
+[keys]
+[virtual_workspaces]
+default_workspace_count = 3
+workspace_names = ["one", "two", "three"]
+workspace_rules = [
+    { workspace = "three", layout = "floating" },
+]
+"#;
+        let (doc, _) = ConfigDocument::load(toml).unwrap();
+        let mut source = doc.source().unwrap();
+        set_workspace_layout(&mut source, 2, Some(LayoutMode::Scrolling));
+        let json = serde_json::to_value(&source).unwrap();
+        let roundtripped: ConfigSource = serde_json::from_value(json).unwrap();
+        assert!(
+            roundtripped == source,
+            "set_workspace_layout left stale from_floating_layout = true on a rule with layout = Some(Scrolling), breaking ConfigSource JSON round-trip equality (orig={:?}, rt={:?})",
+            source.virtual_workspaces.workspace_rules,
+            roundtripped.virtual_workspaces.workspace_rules,
         );
     }
 }

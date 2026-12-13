@@ -147,8 +147,9 @@ impl Config {
     pub(crate) fn parse(buf: &str) -> anyhow::Result<Config> {
         // Attempt to deserialize. If it fails, and the error indicates an unknown enum
         // variant, attempt to provide a helpful suggestion.
-        match parse_config_file(buf) {
-            Ok(mut c) => {
+        match parse_with_floating_default(buf) {
+            Ok((mut c, floating_default)) => {
+                c.settings.layout.floating = floating_default;
                 if c.binding_modes.contains_key("default") {
                     bail!("`default` is reserved and cannot be defined in [binding_modes]");
                 }
@@ -386,7 +387,8 @@ enum LayoutFix {
     UseBsp,
     /// `settings.layout.mode = "floating"`: bsp, with workspaces floating unless a rule says not.
     FloatingDefault,
-    /// A workspace rule's `layout = "floating"`, which the rule reads and writes itself.
+    /// A workspace rule's `layout = "floating"` becomes `floating = true`, unless the rule
+    /// already sets floating.
     FloatingRule,
     /// A `set_workspace_layout` binding to floating becomes `set_workspace_floating`.
     FloatingCommand,
@@ -433,20 +435,12 @@ fn find_removed_layouts(text: &str) -> Vec<RemovedLayout> {
     };
 
     let layout = root.get("settings").and_then(|settings| settings.get("layout"));
-    if let Some(floating) = layout.and_then(|layout| layout.get("floating")) {
-        push(
-            vec![key("settings"), key("layout"), key("floating")],
-            LayoutFix::Ignore,
-            (floating, None),
-            "settings.layout.floating is not a setting; a workspace floats with floating = true in workspace_rules".into(),
-        );
-    }
     if let Some(mode) = layout.and_then(|layout| layout.get("mode"))
         && let Some(name) = mode.as_str()
     {
         let path = vec![key("settings"), key("layout"), key("mode")];
         if name == "floating" {
-            push(path, LayoutFix::FloatingDefault, (mode, None), "settings.layout.mode = \"floating\" is now a workspace flag; using \"bsp\" with every workspace floating".into());
+            push(path, LayoutFix::FloatingDefault, (mode, None), "settings.layout.mode = \"floating\" is now a workspace flag; using \"bsp\" with every workspace floating unless its rule sets floating = false".into());
         } else if REMOVED_LAYOUTS.contains(&name) {
             push(
                 path,
@@ -491,12 +485,12 @@ fn find_removed_layouts(text: &str) -> Vec<RemovedLayout> {
                 Segment::Index(index),
             ];
             if name == "floating" {
-                push(
-                    path,
-                    LayoutFix::FloatingRule,
-                    (layout, None),
-                    "workspace rule layout = \"floating\" is now floating = true".into(),
-                );
+                let message = if rule.get("floating").is_some() {
+                    "workspace rule layout = \"floating\" was removed; the rule's floating setting applies"
+                } else {
+                    "workspace rule layout = \"floating\" is now floating = true, which a later layout rule no longer turns off"
+                };
+                push(path, LayoutFix::FloatingRule, (layout, None), message.into());
             } else if REMOVED_LAYOUTS.contains(&name) {
                 let mut path = path;
                 path.push(key("layout"));
@@ -599,7 +593,12 @@ fn migrate_removed_layouts(text: &str, document: &mut toml::Value) -> bool {
                     floating_default = true;
                 }
             }
-            LayoutFix::FloatingRule => {}
+            LayoutFix::FloatingRule => {
+                if let Some(rule) = target.and_then(toml::Value::as_table_mut) {
+                    rule.remove("layout");
+                    rule.entry("floating").or_insert(toml::Value::Boolean(true));
+                }
+            }
             LayoutFix::FloatingCommand => {
                 if let Some(command) = target {
                     let mut args = toml::map::Map::new();
@@ -626,6 +625,12 @@ fn migrate_removed_layouts(text: &str, document: &mut toml::Value) -> bool {
 }
 
 pub(super) fn parse_config_file(buf: &str) -> Result<ConfigSource, toml::de::Error> {
+    parse_with_floating_default(buf).map(|(source, _)| source)
+}
+
+/// The editable source, and whether workspaces start floating: an old `mode = "floating"`
+/// says so, and only the runtime config keeps it.
+fn parse_with_floating_default(buf: &str) -> Result<(ConfigSource, bool), toml::de::Error> {
     let mut document = toml::from_str::<toml::Value>(buf)?;
     migrate_legacy_resize_bindings(&mut document);
     migrate_legacy_window_snapping(&mut document);
@@ -636,7 +641,6 @@ pub(super) fn parse_config_file(buf: &str) -> Result<ConfigSource, toml::de::Err
         .and_then(|workspaces| workspaces.get("workspace_names"))
         .is_some();
     let mut source: ConfigSource = document.try_into()?;
-    source.settings.layout.floating = floating_default;
     // Built-in names follow the configured count. Explicit lists must still be
     // validated as written, including lists identical to the built-in defaults.
     if !explicit_workspace_names {
@@ -645,5 +649,5 @@ pub(super) fn parse_config_file(buf: &str) -> Result<ConfigSource, toml::de::Err
             .workspace_names
             .truncate(source.virtual_workspaces.default_workspace_count);
     }
-    Ok(source)
+    Ok((source, floating_default))
 }

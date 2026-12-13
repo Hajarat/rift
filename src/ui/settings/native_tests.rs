@@ -2439,7 +2439,6 @@ pub fn render(
                     "right".into(),
                     "37D8832A-2D66-02CA-B9F7-8F30A301B230".into(),
                 ]),
-                from_floating_layout: false,
             },
         );
     }

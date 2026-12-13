@@ -718,7 +718,6 @@ fn typed_collections_keep_source_aliases_and_inline_commands() {
                 workspace: WorkspaceSelector::Index(1),
                 layout: Some(LayoutMode::Scrolling),
                 display: None,
-                from_floating_layout: false,
             });
             source.keys.insert("comb1 + Q".into(), source.keys["Alt + H"].clone());
             source.binding_modes.insert(
@@ -808,14 +807,12 @@ fn workspace_resize_cleans_removed_assignments_and_preserves_valid_rules() {
             workspace: WorkspaceSelector::Name("three".into()),
             layout: Some(LayoutMode::MasterStack),
             display: None,
-            from_floating_layout: false,
         },
         WorkspaceLayoutRule {
             floating: None,
             workspace: WorkspaceSelector::Index(0),
             layout: Some(LayoutMode::Bsp),
             display: None,
-            from_floating_layout: false,
         },
     ];
     settings.app_rules = vec![AppWorkspaceRule {
@@ -1371,13 +1368,11 @@ fn removed_layout_settings_are_ignored_with_a_warning() {
 }
 
 #[test]
-fn a_hand_written_layout_floating_key_is_ignored_with_a_warning() {
-    let (config, warnings) = layout_parts("[settings.layout]\nmode = \"bsp\"\nfloating = true\n");
-    assert!(!config.settings.layout.floating);
-    assert_eq!(warnings.len(), 1, "{warnings:?}");
-    assert!(
-        warnings[0].starts_with("line 3: ") && warnings[0].contains("settings.layout.floating")
-    );
+fn a_hand_written_layout_floating_key_is_rejected() {
+    let error = Config::parse("[settings.layout]\nmode = \"bsp\"\nfloating = true\n[keys]\n")
+        .err()
+        .expect("settings.layout.floating is not a setting");
+    assert!(error.to_string().contains("floating"), "{error}");
 }
 
 #[test]
@@ -1397,10 +1392,10 @@ fn hassans_setup_config_loads_unchanged() {
     let (old, warnings) = layout_parts(&before);
     assert!(old.validate().is_empty(), "{:?}", old.validate());
     assert_eq!(warnings.len(), 2, "{warnings:?}");
-    let mut migrated = old.virtual_workspaces.workspace_rules.clone();
-    assert!(migrated.iter().all(|rule| rule.from_floating_layout));
-    migrated.iter_mut().for_each(|rule| rule.from_floating_layout = false);
-    assert_eq!(migrated, config.virtual_workspaces.workspace_rules);
+    assert_eq!(
+        old.virtual_workspaces.workspace_rules,
+        config.virtual_workspaces.workspace_rules
+    );
     assert_eq!(old.settings.layout, config.settings.layout);
 }
 
@@ -1502,7 +1497,7 @@ workspace_rules = [
 }
 
 #[test]
-fn renaming_a_workspace_keeps_an_overridden_floating_rule_tiled() {
+fn renaming_a_workspace_keeps_its_old_floating_rule() {
     use crate::model::virtual_workspace::WorkspaceStore;
     use crate::sys::screen::SpaceId;
 
@@ -1521,7 +1516,7 @@ workspace_rules = [
     let mut store =
         WorkspaceStore::new_with_config(&initial.virtual_workspaces, &initial.settings.layout);
     let ws = store.list_workspaces(SpaceId::new(1));
-    assert!(!store[ws[2].0].floating, "workspace \"three\" starts tiled");
+    assert!(store[ws[2].0].floating, "workspace \"three\" starts floating");
 
     // Mirrors src/ui/settings/editors.rs::workspace_detail Name editor: rename "three" -> "scratch"
     // and rewrite matching Name("three") selectors to Index(2).
@@ -1539,13 +1534,13 @@ workspace_rules = [
         WorkspaceStore::new_with_config(&updated.virtual_workspaces, &updated.settings.layout);
     let after_ws = after_store.list_workspaces(SpaceId::new(1));
     assert!(
-        !after_store[after_ws[2].0].floating,
-        "renaming workspace \"three\" to \"scratch\" stripped from_floating_layout and flipped it to floating:\n{doc}"
+        after_store[after_ws[2].0].floating,
+        "renaming workspace \"three\" to \"scratch\" changed its floating:\n{doc}"
     );
 }
 
 #[test]
-fn editing_array_of_tables_rules_keeps_an_overridden_floating_rule_tiled() {
+fn editing_array_of_tables_rules_keeps_an_old_floating_rule() {
     use crate::model::virtual_workspace::WorkspaceStore;
     use crate::sys::screen::SpaceId;
 
@@ -1568,7 +1563,7 @@ layout = "bsp"
     let mut store =
         WorkspaceStore::new_with_config(&initial.virtual_workspaces, &initial.settings.layout);
     let ws = store.list_workspaces(SpaceId::new(1));
-    assert!(!store[ws[2].0].floating, "workspace \"three\" starts tiled");
+    assert!(store[ws[2].0].floating, "workspace \"three\" starts floating");
 
     let updated = doc
         .update(|source| {
@@ -1577,7 +1572,6 @@ layout = "bsp"
                 layout: Some(LayoutMode::Scrolling),
                 floating: None,
                 display: None,
-                from_floating_layout: false,
             });
         })
         .unwrap();
@@ -1585,7 +1579,46 @@ layout = "bsp"
         WorkspaceStore::new_with_config(&updated.virtual_workspaces, &updated.settings.layout);
     let after_ws = after_store.list_workspaces(SpaceId::new(1));
     assert!(
-        !after_store[after_ws[2].0].floating,
-        "editing unrelated workspace \"one\" stripped from_floating_layout from AOT workspace \"three\" and flipped it to floating:\n{doc}"
+        after_store[after_ws[2].0].floating,
+        "editing workspace \"one\" changed the floating of workspace \"three\":\n{doc}"
+    );
+}
+
+#[test]
+fn clearing_floating_drops_the_old_layout_floating_key() {
+    let toml = r#"[settings.layout]
+mode = "bsp"
+[keys]
+[virtual_workspaces]
+default_workspace_count = 3
+workspace_names = ["one", "two", "three"]
+workspace_rules = [
+  { workspace = "three", layout = "floating", floating = false, display = "builtin" },
+]
+"#;
+    let (mut doc, initial) = ConfigDocument::load(toml).unwrap();
+    assert_eq!(
+        initial.virtual_workspaces.workspace_rules[0].floating,
+        Some(false)
+    );
+
+    let updated = doc
+        .update(|s| {
+            s.virtual_workspaces.workspace_rules[0].floating = None;
+        })
+        .unwrap();
+    assert_eq!(
+        updated.virtual_workspaces.workspace_rules[0].floating, None,
+        "clearing floating left layout = \"floating\" behind and flipped the workspace to floating = true:\n{doc}"
+    );
+}
+
+#[test]
+fn a_non_table_workspace_rule_error_names_the_rule_type() {
+    let toml = "[settings]\n[keys]\n[virtual_workspaces]\nworkspace_rules = [123]\n";
+    let err = Config::parse_validated(toml).unwrap_err().to_string();
+    assert!(
+        !err.contains("WrittenRule"),
+        "parse error leaked internal serde adapter name WrittenRule: {err}"
     );
 }
