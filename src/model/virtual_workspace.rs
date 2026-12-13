@@ -3050,7 +3050,6 @@ workspace_rules = [
     fn a_migrated_floating_rule_leaves_another_workspaces_floating_rule_alone() {
         // Workspace "two" uses the new schema: floating = true and layout = "scrolling"
         // as independent rules. Workspace "three" still has a legacy layout = "floating" rule.
-        // Migration must not inject floating = false onto "two"'s layout rule and turn "two" tiled.
         let config = crate::common::config::Config::parse(
             r#"[settings.layout]
 mode = "bsp"
@@ -3071,7 +3070,7 @@ workspace_rules = [
         let ws = store.list_workspaces(SpaceId::new(1));
         assert!(
             store[ws[1].0].floating,
-            "workspace \"two\" had explicit floating = true, but an unrelated legacy layout = \"floating\" rule on \"three\" injected floating = false into \"two\"'s layout rule"
+            "workspace \"two\" keeps its explicit floating = true"
         );
         assert_eq!(store[ws[1].0].layout_mode, LayoutMode::Scrolling);
         assert!(store[ws[2].0].floating);

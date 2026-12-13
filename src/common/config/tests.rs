@@ -1387,7 +1387,6 @@ fn hassans_setup_config_loads_unchanged() {
     let (old, warnings) = layout_parts(&before);
     assert!(old.validate().is_empty(), "{:?}", old.validate());
     assert_eq!(warnings.len(), 2, "{warnings:?}");
-    // The old rule only also records where it came from.
     let mut migrated = old.virtual_workspaces.workspace_rules.clone();
     assert!(migrated.iter().all(|rule| rule.from_floating_layout));
     migrated.iter_mut().for_each(|rule| rule.from_floating_layout = false);
