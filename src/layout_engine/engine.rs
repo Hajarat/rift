@@ -1206,7 +1206,8 @@ impl LayoutEngine {
                 return commit(self, window_store, current, window, raise);
             }
         }
-        if is_floating && !self.active_workspace_floating_at(space) {
+        let tiled = visible(self, window_store, current);
+        if is_floating && !self.active_workspace_floating_at(space) && !tiled.is_empty() {
             // With nothing that way, a floating window over tiles cycles through the floating
             // windows sideways, and otherwise returns to the tiles. A floating workspace, or one
             // with no tiles, goes on to the display that way instead.
@@ -1228,10 +1229,7 @@ impl LayoutEngine {
                     Vec::new(),
                 );
             }
-            let tiled = visible(self, window_store, current);
-            if let Some(window) = tiled.first().copied() {
-                return commit(self, window_store, current, window, tiled);
-            }
+            return commit(self, window_store, current, tiled[0], tiled);
         } else if !is_floating {
             let system = &mut self.workspaces[ws_id].layout_system;
             let focus = system.focus(layout, Focus::Direction(direction));
@@ -1604,7 +1602,9 @@ impl LayoutEngine {
     ) -> bool {
         let removal = self.remove_window_layout_membership(window_store, wid);
 
-        if preserve_floating {
+        // A window that floated only for its workspace's flag does not take it along.
+        let flag_only = self.floats_only_for_flag(window_store, wid);
+        if preserve_floating && !flag_only {
             self.floating.remove_active_for_window(wid);
         } else {
             self.floating.remove_floating(wid);
@@ -1622,6 +1622,15 @@ impl LayoutEngine {
         }
 
         removal.is_some()
+    }
+
+    /// The window floats because its workspace does, not by an app rule.
+    fn floats_only_for_flag(&self, window_store: &WindowStore, wid: WindowId) -> bool {
+        window_store
+            .workspace_for_window(wid)
+            .and_then(|workspace| self.workspaces.workspaces.get(workspace))
+            .is_some_and(|workspace| workspace.floating)
+            && !window_store.is_rule_floating(wid)
     }
 
     fn remove_window_layout_membership(
@@ -5217,6 +5226,260 @@ mod floating_workspace_tests {
             "the two windows sit at {:?} and {:?}; focus left, right, up, down from the first \
              reaches {reached:?}",
             frames[&w(1)],
+            frames[&w(2)]
+        );
+    }
+}
+
+// Floating windows when focus crosses displays and when macOS moves windows between them.
+#[cfg(test)]
+mod floating_across_displays_tests {
+    use objc2_core_foundation::{CGPoint, CGRect, CGSize};
+
+    use super::*;
+    use crate::common::config::{LayoutSettings, VirtualWorkspaceSettings};
+    use crate::model::reactor::WindowState;
+
+    fn rect(x: f64, y: f64, w: f64, h: f64) -> CGRect {
+        CGRect::new(CGPoint::new(x, y), CGSize::new(w, h))
+    }
+
+    fn w(idx: u32) -> WindowId { WindowId::new(1, idx) }
+
+    struct Rig {
+        engine: LayoutEngine,
+        store: WindowStore,
+        spaces: Vec<SpaceId>,
+        frames: HashMap<SpaceId, CGRect>,
+    }
+
+    impl Rig {
+        /// `displays` displays side by side, each 1440x900, every workspace bsp and tiled.
+        fn new(displays: u64) -> Self {
+            let mut engine =
+                LayoutEngine::new(&VirtualWorkspaceSettings::default(), &LayoutSettings::default());
+            let mut store = WindowStore::default();
+            let spaces: Vec<_> = (1..=displays).map(SpaceId::new).collect();
+            engine.workspaces.ensure_visible_spaces(&spaces, spaces.len(), |_| None);
+            let mut frames = HashMap::default();
+            for (index, space) in spaces.iter().enumerate() {
+                let _ = engine.handle_event(
+                    &mut store,
+                    LayoutEvent::SpaceExposed(*space, CGSize::new(1440., 900.)),
+                );
+                frames.insert(*space, rect(1440. * index as f64, 0., 1440., 900.));
+            }
+            Self { engine, store, spaces, frames }
+        }
+
+        fn open(&mut self, space: SpaceId, window: WindowId, frame: CGRect) {
+            let mut state: WindowState =
+                crate::actor::reactor::testing::make_window_info(frame, None, "Window", None)
+                    .into();
+            state.is_manageable = true;
+            self.store.insert_window(window, state);
+            let info = super::tests::window_layout_info(window, frame.size);
+            let _ = self.engine.handle_event(
+                &mut self.store,
+                LayoutEvent::windows_observed(space, window.pid, vec![info], None),
+            );
+        }
+
+        /// One layout pass per display, applied the way the reactor applies it.
+        fn layout(&mut self) -> HashMap<WindowId, CGRect> {
+            let screens: Vec<_> = self.spaces.iter().map(|space| self.frames[space]).collect();
+            let mut all = HashMap::default();
+            for space in self.spaces.clone() {
+                let store = &self.store;
+                let frames = self.engine.calculate_layout_with_virtual_workspaces(
+                    store,
+                    space,
+                    self.frames[&space],
+                    &Default::default(),
+                    Default::default(),
+                    |window| store.window(window).map(|state| state.frame_monotonic),
+                    &screens,
+                );
+                for (window, frame) in frames {
+                    self.store.window_mut(window).unwrap().frame_monotonic = frame;
+                    all.insert(window, frame);
+                }
+            }
+            all
+        }
+
+        fn command(&mut self, space: SpaceId, command: LayoutCommand) -> EventResponse {
+            let (spaces, frames) = (self.spaces.clone(), self.frames.clone());
+            self.engine
+                .handle_command(&mut self.store, Some(space), &spaces, &frames, command)
+        }
+
+        fn focus(&mut self, window: WindowId) {
+            let space = self.space_of(window);
+            let _ = self
+                .engine
+                .handle_event(&mut self.store, LayoutEvent::WindowFocused(space, window));
+        }
+
+        fn space_of(&self, window: WindowId) -> SpaceId {
+            self.engine.workspaces[self.store.workspace_for_window(window).unwrap()].space
+        }
+
+        /// Float one window over its workspace's tiles (`toggle_window_floating`).
+        fn float_window(&mut self, window: WindowId) {
+            self.focus(window);
+            let space = self.space_of(window);
+            let _ = self.command(space, LayoutCommand::ToggleWindowFloating);
+            assert!(self.engine.is_window_floating(window));
+        }
+
+        /// Turn the floating flag on for the workspace showing on `space`.
+        fn float_workspace(&mut self, space: SpaceId) {
+            let response = self.engine.handle_virtual_workspace_command(
+                &mut self.store,
+                space,
+                &LayoutCommand::SetWorkspaceFloating {
+                    workspace: None,
+                    floating: true,
+                },
+            );
+            assert!(response.changed);
+            assert!(self.engine.active_workspace_floating_at(space));
+        }
+
+        /// `move_focus` pressed `presses` times starting on `from`, following focus across
+        /// displays; the windows focus visited, in order.
+        fn walk(&mut self, from: WindowId, direction: Direction, presses: usize) -> Vec<u32> {
+            self.focus(from);
+            let mut at = from;
+            let mut path = vec![from.idx.get()];
+            for _ in 0..presses {
+                let space = self.space_of(at);
+                let response = self.command(space, LayoutCommand::MoveFocus(direction));
+                let Some(next) = response.focus_window else { break };
+                path.push(next.idx.get());
+                self.focus(next);
+                at = next;
+            }
+            path
+        }
+
+        /// The engine calls the reactor makes when macOS reports `window` on another display's
+        /// Space, as after a display goes away or comes back, or after a native "Move to
+        /// display" (`Reactor::reassign_window_to_authoritative_space`,
+        /// src/actor/reactor/window_lifecycle.rs:556-603): WindowRemovedPreserveFloating, then
+        /// assign_window_to_workspace on the Space's showing workspace, then WindowAdded.
+        fn macos_moves_window(&mut self, window: WindowId, space: SpaceId, frame: CGRect) {
+            let destination = self.engine.workspaces.active_workspace(space).unwrap();
+            let _ = self.engine.handle_event(
+                &mut self.store,
+                LayoutEvent::WindowRemovedPreserveFloating(window),
+            );
+            assert!(self.engine.workspaces.assign_window_to_workspace(
+                &mut self.store,
+                space,
+                window,
+                destination
+            ));
+            self.store.window_mut(window).unwrap().frame_monotonic = frame;
+            let _ = self
+                .engine
+                .handle_event(&mut self.store, LayoutEvent::WindowAdded(space, window));
+        }
+
+        fn tiles(&self, space: SpaceId) -> Vec<u32> {
+            let (workspace, layout) =
+                self.engine.workspaces.active_layout_for_space(space).unwrap();
+            let mut tiles: Vec<_> = self.engine.workspaces[workspace]
+                .layout_system
+                .windows(layout, WindowQuery::All)
+                .into_iter()
+                .map(|window| window.idx.get())
+                .collect();
+            tiles.sort();
+            tiles
+        }
+    }
+
+    /// A display whose workspace tiles but holds only floating windows does not trap focus:
+    /// sideways focus passes through it to the displays on either side.
+    #[test]
+    fn two_floating_windows_without_tiles_let_focus_cross_to_the_next_display() {
+        let mut rig = Rig::new(3);
+        let (left, middle, right) = (rig.spaces[0], rig.spaces[1], rig.spaces[2]);
+        rig.open(left, w(1), rect(0., 0., 1440., 900.));
+        rig.open(middle, w(2), rect(1540., 150., 500., 400.));
+        rig.open(middle, w(3), rect(2200., 300., 500., 400.));
+        rig.open(right, w(4), rect(2880., 0., 1440., 900.));
+        // The middle display's workspace tiles, but both its windows float: it has no tiles.
+        rig.float_window(w(2));
+        rig.float_window(w(3));
+        assert!(!rig.engine.active_workspace_floating_at(middle));
+        let _ = rig.layout();
+
+        let rightwards = rig.walk(w(1), Direction::Right, 6);
+        let leftwards = rig.walk(w(4), Direction::Left, 6);
+        assert!(
+            rightwards.contains(&4) && leftwards.contains(&1),
+            "six presses of move_focus right from window 1 visit {rightwards:?} and never reach \
+             window 4 on the right display; six presses left from window 4 visit {leftwards:?} \
+             and never reach window 1 on the left display"
+        );
+    }
+
+    /// macOS moves a window off a floating workspace onto another display's tiled workspace (its
+    /// display went away, or "Move to display"). It floated only for the flag of the workspace it
+    /// left, so it tiles where it lands.
+    #[test]
+    fn window_macos_moves_from_a_floating_workspace_to_a_tiled_one_tiles() {
+        let mut rig = Rig::new(2);
+        let (left, right) = (rig.spaces[0], rig.spaces[1]);
+        rig.float_workspace(right);
+        rig.open(left, w(1), rect(0., 0., 1440., 900.));
+        rig.open(right, w(2), rect(1540., 100., 600., 500.));
+        let _ = rig.layout();
+        assert!(rig.engine.is_window_floating(w(2)));
+
+        rig.macos_moves_window(w(2), left, rect(100., 100., 600., 500.));
+        let frames = rig.layout();
+        assert!(
+            !rig.engine.is_window_floating(w(2)) && rig.tiles(left) == vec![1, 2],
+            "window 2 left the floating workspace for a tiled one and still floats there: \
+             floating={}, the tiled workspace's tiles are {:?}, its frame is {:?}",
+            rig.engine.is_window_floating(w(2)),
+            rig.tiles(left),
+            frames[&w(2)]
+        );
+    }
+
+    /// A tile lands on another display's floating workspace (its display went away) and is moved
+    /// back when the display returns. It tiles again.
+    #[test]
+    fn tile_macos_moves_to_a_floating_workspace_and_back_tiles_again() {
+        let mut rig = Rig::new(2);
+        let (left, right) = (rig.spaces[0], rig.spaces[1]);
+        rig.float_workspace(left);
+        rig.open(left, w(1), rect(100., 100., 600., 500.));
+        rig.open(right, w(2), rect(1540., 100., 600., 500.));
+        rig.open(right, w(3), rect(1540., 100., 600., 500.));
+        let _ = rig.layout();
+        assert_eq!(rig.tiles(right), vec![2, 3]);
+
+        rig.macos_moves_window(w(2), left, rect(100., 100., 600., 500.));
+        let _ = rig.layout();
+        assert!(
+            rig.engine.is_window_floating(w(2)),
+            "it floats on the floating workspace"
+        );
+
+        rig.macos_moves_window(w(2), right, rect(1540., 100., 600., 500.));
+        let frames = rig.layout();
+        assert!(
+            !rig.engine.is_window_floating(w(2)) && rig.tiles(right) == vec![2, 3],
+            "window 2 is back on its tiled workspace and floats over it: floating={}, the \
+             workspace's tiles are {:?}, its frame is {:?}",
+            rig.engine.is_window_floating(w(2)),
+            rig.tiles(right),
             frames[&w(2)]
         );
     }

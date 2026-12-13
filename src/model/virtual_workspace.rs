@@ -1091,19 +1091,8 @@ impl WorkspaceStore {
             .unwrap_or(self.layout_settings.mode)
     }
 
-    /// The last matching rule that sets floating decides. A rule loaded from
-    /// `layout = "floating"` still acts as a layout, as does an old `mode = "floating"`: a later
-    /// matching rule that names a tiled layout replaces it.
     pub(crate) fn resolve_floating_for_workspace(&self, index: usize, name: &str) -> bool {
-        let mut tiled_later = false;
-        for rule in self.matching_rules(index, name) {
-            match rule.floating {
-                Some(floating) if !(rule.from_floating_layout && tiled_later) => return floating,
-                Some(_) => {}
-                None => tiled_later |= rule.layout.is_some(),
-            }
-        }
-        self.layout_settings.floating && !tiled_later
+        self.settings.workspace_floats(index, name, self.layout_settings.floating)
     }
 
     fn resolve_layout_for_workspace(&self, index: usize, name: &str) -> (LayoutMode, bool) {

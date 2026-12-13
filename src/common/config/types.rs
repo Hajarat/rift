@@ -128,26 +128,118 @@ pub struct VirtualWorkspaceSettings {
     pub workspace_rules: Vec<WorkspaceLayoutRule>,
 }
 
-#[serde_with::serde_as]
 #[derive(Serialize, Deserialize, Debug, PartialEq, Clone)]
-#[serde(deny_unknown_fields)]
+#[serde(from = "WrittenRule", into = "WrittenRule")]
 pub struct WorkspaceLayoutRule {
     pub workspace: WorkspaceSelector,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub layout: Option<LayoutMode>,
     /// Every window of the workspace floats; the layout applies when this is turned off.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub floating: Option<bool>,
     /// Ordered display UUIDs, names, or builtin/left/right/top/bottom selectors.
     /// The first eligible preference wins. Only applies when
     /// `mode = "global"`.
+    pub display: Option<Vec<String>>,
+    /// Written as `layout = "floating"`, and written back that way: a later rule naming a tiled
+    /// layout replaces it, as it did when floating was a layout.
+    pub from_floating_layout: bool,
+}
+
+/// A workspace rule as the file and Settings spell it.
+#[serde_with::serde_as]
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WrittenRule {
+    workspace: WorkspaceSelector,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    layout: Option<WrittenLayout>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    floating: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[serde_as(as = "Option<serde_with::OneOrMany<_>>")]
-    pub display: Option<Vec<String>>,
-    /// Loaded from `layout = "floating"`: a later rule naming a tiled layout replaces it, as it
-    /// did when floating was a layout. Never written to the file.
-    #[serde(skip)]
-    pub from_floating_layout: bool,
+    display: Option<Vec<String>>,
+}
+
+/// A rule's layout, or the floating layout that became the floating flag.
+enum WrittenLayout {
+    Floating,
+    Tiled(LayoutMode),
+}
+
+impl Serialize for WrittenLayout {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            WrittenLayout::Floating => serializer.serialize_str("floating"),
+            WrittenLayout::Tiled(mode) => mode.serialize(serializer),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for WrittenLayout {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let name = String::deserialize(deserializer)?;
+        if name == "floating" {
+            return Ok(WrittenLayout::Floating);
+        }
+        LayoutMode::deserialize(serde::de::value::StrDeserializer::<D::Error>::new(&name))
+            .map(WrittenLayout::Tiled)
+    }
+}
+
+impl From<WrittenRule> for WorkspaceLayoutRule {
+    fn from(rule: WrittenRule) -> Self {
+        let from_floating_layout =
+            matches!(rule.layout, Some(WrittenLayout::Floating)) && rule.floating.is_none();
+        let (layout, floating) = match rule.layout {
+            Some(WrittenLayout::Floating) => (None, Some(rule.floating.unwrap_or(true))),
+            Some(WrittenLayout::Tiled(mode)) => (Some(mode), rule.floating),
+            None => (None, rule.floating),
+        };
+        Self {
+            workspace: rule.workspace,
+            layout,
+            floating,
+            display: rule.display,
+            from_floating_layout,
+        }
+    }
+}
+
+impl From<WorkspaceLayoutRule> for WrittenRule {
+    fn from(rule: WorkspaceLayoutRule) -> Self {
+        let legacy =
+            rule.from_floating_layout && rule.floating == Some(true) && rule.layout.is_none();
+        Self {
+            workspace: rule.workspace,
+            layout: if legacy {
+                Some(WrittenLayout::Floating)
+            } else {
+                rule.layout.map(WrittenLayout::Tiled)
+            },
+            floating: if legacy { None } else { rule.floating },
+            display: rule.display,
+        }
+    }
+}
+
+impl VirtualWorkspaceSettings {
+    /// Whether the workspace at `index` named `name` floats, when workspaces without a rule do
+    /// as `default` says. The last matching rule that sets floating decides, except that one
+    /// written as `layout = "floating"` gives way to a later rule naming a tiled layout, and so
+    /// does an old `mode = "floating"` default.
+    pub fn workspace_floats(&self, index: usize, name: &str, default: bool) -> bool {
+        let mut tiled_later = false;
+        for rule in self.workspace_rules.iter().rev().filter(|rule| match &rule.workspace {
+            WorkspaceSelector::Index(i) => *i == index,
+            WorkspaceSelector::Name(n) => n == name,
+        }) {
+            match rule.floating {
+                Some(floating) if !(rule.from_floating_layout && tiled_later) => return floating,
+                Some(_) => {}
+                None => tiled_later |= rule.layout.is_some(),
+            }
+        }
+        default && !tiled_later
+    }
 }
 
 // Allow specifying a workspace by numeric index or by name in the config.
@@ -1393,9 +1485,9 @@ pub struct LayoutSettings {
     #[serde(default)]
     #[setting(ignore)]
     pub exit_fullscreen_on_move_focus: bool,
-    /// Workspaces without a `floating` workspace rule start floating. Never written to the
-    /// file: an old `mode = "floating"` sets it while loading.
-    #[serde(skip)]
+    /// Workspaces without a `floating` workspace rule start floating. An old
+    /// `mode = "floating"` sets it while loading; the file cannot, but Settings reads it back.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     #[setting(ignore)]
     pub floating: bool,
     /// BSP layout configuration

@@ -1371,6 +1371,16 @@ fn removed_layout_settings_are_ignored_with_a_warning() {
 }
 
 #[test]
+fn a_hand_written_layout_floating_key_is_ignored_with_a_warning() {
+    let (config, warnings) = layout_parts("[settings.layout]\nmode = \"bsp\"\nfloating = true\n");
+    assert!(!config.settings.layout.floating);
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(
+        warnings[0].starts_with("line 3: ") && warnings[0].contains("settings.layout.floating")
+    );
+}
+
+#[test]
 fn hassans_setup_config_loads_unchanged() {
     const SETUP: &str = include_str!("../../../setup/rift/config.toml");
     let (config, warnings) = layout_parts(SETUP);
@@ -1488,5 +1498,94 @@ workspace_rules = [
     assert!(
         saved.contains("display = [\"builtin\"]"),
         "untouched display = [\"builtin\"] was rewritten to a scalar string:\n{saved}"
+    );
+}
+
+#[test]
+fn renaming_a_workspace_keeps_an_overridden_floating_rule_tiled() {
+    use crate::model::virtual_workspace::WorkspaceStore;
+    use crate::sys::screen::SpaceId;
+
+    let toml = r#"[settings.layout]
+mode = "bsp"
+[keys]
+[virtual_workspaces]
+default_workspace_count = 3
+workspace_names = ["one", "two", "three"]
+workspace_rules = [
+  { workspace = "three", layout = "floating" },
+  { workspace = "three", layout = "bsp" },
+]
+"#;
+    let (mut doc, initial) = ConfigDocument::load(toml).unwrap();
+    let mut store =
+        WorkspaceStore::new_with_config(&initial.virtual_workspaces, &initial.settings.layout);
+    let ws = store.list_workspaces(SpaceId::new(1));
+    assert!(!store[ws[2].0].floating, "workspace \"three\" starts tiled");
+
+    // Mirrors src/ui/settings/editors.rs::workspace_detail Name editor: rename "three" -> "scratch"
+    // and rewrite matching Name("three") selectors to Index(2).
+    let updated = doc
+        .update(|source| {
+            source.virtual_workspaces.workspace_names[2] = "scratch".into();
+            for rule in &mut source.virtual_workspaces.workspace_rules {
+                if rule.workspace == WorkspaceSelector::Name("three".into()) {
+                    rule.workspace = WorkspaceSelector::Index(2);
+                }
+            }
+        })
+        .unwrap();
+    let mut after_store =
+        WorkspaceStore::new_with_config(&updated.virtual_workspaces, &updated.settings.layout);
+    let after_ws = after_store.list_workspaces(SpaceId::new(1));
+    assert!(
+        !after_store[after_ws[2].0].floating,
+        "renaming workspace \"three\" to \"scratch\" stripped from_floating_layout and flipped it to floating:\n{doc}"
+    );
+}
+
+#[test]
+fn editing_array_of_tables_rules_keeps_an_overridden_floating_rule_tiled() {
+    use crate::model::virtual_workspace::WorkspaceStore;
+    use crate::sys::screen::SpaceId;
+
+    let toml = r#"[settings.layout]
+mode = "bsp"
+[keys]
+[virtual_workspaces]
+default_workspace_count = 3
+workspace_names = ["one", "two", "three"]
+
+[[virtual_workspaces.workspace_rules]]
+workspace = "three"
+layout = "floating"
+
+[[virtual_workspaces.workspace_rules]]
+workspace = "three"
+layout = "bsp"
+"#;
+    let (mut doc, initial) = ConfigDocument::load(toml).unwrap();
+    let mut store =
+        WorkspaceStore::new_with_config(&initial.virtual_workspaces, &initial.settings.layout);
+    let ws = store.list_workspaces(SpaceId::new(1));
+    assert!(!store[ws[2].0].floating, "workspace \"three\" starts tiled");
+
+    let updated = doc
+        .update(|source| {
+            source.virtual_workspaces.workspace_rules.push(WorkspaceLayoutRule {
+                workspace: WorkspaceSelector::Name("one".into()),
+                layout: Some(LayoutMode::Scrolling),
+                floating: None,
+                display: None,
+                from_floating_layout: false,
+            });
+        })
+        .unwrap();
+    let mut after_store =
+        WorkspaceStore::new_with_config(&updated.virtual_workspaces, &updated.settings.layout);
+    let after_ws = after_store.list_workspaces(SpaceId::new(1));
+    assert!(
+        !after_store[after_ws[2].0].floating,
+        "editing unrelated workspace \"one\" stripped from_floating_layout from AOT workspace \"three\" and flipped it to floating:\n{doc}"
     );
 }

@@ -694,4 +694,43 @@ mod tests {
             serde_json::to_value(&config).unwrap()
         );
     }
+
+    #[test]
+    fn a_migrated_floating_source_reads_back_unchanged_through_settings() {
+        for (label, text) in [
+            (
+                "layout_rule_floating",
+                "[settings.layout]\nmode = \"bsp\"\n[keys]\n[virtual_workspaces]\ndefault_workspace_count = 3\nworkspace_names = [\"one\", \"two\", \"three\"]\nworkspace_rules = [\n  { workspace = \"three\", layout = \"floating\" },\n]\n",
+            ),
+            (
+                "mode_floating",
+                "[settings.layout]\nmode = \"floating\"\n[keys]\n[virtual_workspaces]\ndefault_workspace_count = 3\nworkspace_names = [\"one\", \"two\", \"three\"]\n",
+            ),
+        ] {
+            let directory = tempfile::tempdir().unwrap();
+            let path = directory.path().join("config.toml");
+            std::fs::write(&path, text).unwrap();
+            let (reactor, _updates) = actor::channel();
+            let (events, mut changes) = actor::channel();
+            let mut actor = ConfigActor::load(Config::read(&path).unwrap(), reactor, events, path);
+
+            let initial = actor.source_snapshot().unwrap();
+            let json = serde_json::to_value(&initial.source).unwrap();
+            let roundtripped: ConfigSource = serde_json::from_value(json).unwrap();
+            assert!(
+                roundtripped == initial.source,
+                "{label}: Settings JSON round-trip lost migrated floating marker and broke ConfigSource equality"
+            );
+
+            let unchanged = actor.apply_source(initial.revision, roundtripped).unwrap();
+            assert_eq!(
+                unchanged.revision, initial.revision,
+                "{label}: no-op ApplySource with JSON-round-tripped source bumped revision instead of skipping"
+            );
+            assert!(
+                changes.try_recv().is_err(),
+                "{label}: no-op ApplySource broadcast ConfigChanged"
+            );
+        }
+    }
 }

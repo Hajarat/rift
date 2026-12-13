@@ -718,9 +718,29 @@ fn edit_workspace_rule<T>(
     }
 }
 
-/// Give workspace `i` its own layout, or let it follow the default with `None`.
+/// Give workspace `i` its own layout, or let it follow the default with `None`. Picking a
+/// layout leaves floating as it was, also where floating came from an old floating layout that
+/// a layout rule would replace.
 pub(super) fn set_workspace_layout(s: &mut ConfigSource, i: usize, mode: Option<LayoutMode>) {
+    let name = s.virtual_workspaces.workspace_name(i);
+    let floats = |s: &ConfigSource| {
+        s.virtual_workspaces.workspace_floats(i, &name, s.settings.layout.floating)
+    };
+    let floating = floats(s);
+    let picked = mode.is_some();
     edit_workspace_rule(s, i, |rule| &mut rule.layout, mode);
+    if picked
+        && floats(s) != floating
+        && let Some(rule) = s
+            .virtual_workspaces
+            .workspace_rules
+            .iter_mut()
+            .rev()
+            .find(|r| selector_matches(&r.workspace, i, Some(&name)))
+    {
+        rule.floating = Some(floating);
+        rule.from_floating_layout = false;
+    }
 }
 
 /// Set ordered display intent; an empty collection removes the display property.
@@ -2508,5 +2528,39 @@ workspace_rules = [
             "clearing workspace \"one\"'s layout to Default left a bogus floating = false rule:\n{rule_floating}"
         );
         assert_eq!(rules[0].workspace, WorkspaceSelector::Name("three".into()));
+    }
+
+    #[test]
+    fn picking_a_layout_keeps_a_migrated_floating_workspace_floating() {
+        use crate::model::virtual_workspace::WorkspaceStore;
+        use crate::sys::screen::SpaceId;
+
+        let toml = r#"[settings.layout]
+mode = "bsp"
+[keys]
+[virtual_workspaces]
+default_workspace_count = 3
+workspace_names = ["one", "two", "three"]
+workspace_rules = [
+    { workspace = "three", layout = "floating" },
+    { workspace = "three", display = "builtin" },
+]
+"#;
+        let (mut doc, initial) = ConfigDocument::load(toml).unwrap();
+        let mut before =
+            WorkspaceStore::new_with_config(&initial.virtual_workspaces, &initial.settings.layout);
+        let ws = before.list_workspaces(SpaceId::new(1));
+        assert!(before[ws[2].0].floating, "workspace \"three\" starts floating");
+
+        let updated =
+            doc.update(|s| set_workspace_layout(s, 2, Some(LayoutMode::Scrolling))).unwrap();
+        let mut after =
+            WorkspaceStore::new_with_config(&updated.virtual_workspaces, &updated.settings.layout);
+        let ws = after.list_workspaces(SpaceId::new(1));
+        assert_eq!(after[ws[2].0].layout_mode, LayoutMode::Scrolling);
+        assert!(
+            after[ws[2].0].floating,
+            "setting layout on workspace \"three\" silently unfloated it because a display-only rule followed layout = \"floating\":\n{doc}"
+        );
     }
 }

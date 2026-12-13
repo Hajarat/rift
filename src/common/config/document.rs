@@ -284,27 +284,13 @@ fn patch(
                     // Edit the same rule in place: retain its indentation, comments,
                     // selector spelling and field order instead of reserializing it.
                     let mut updated = old_table.clone();
-                    let mut before_rule =
-                        old_values.unwrap()[old_index].as_table().unwrap().clone();
-                    let mut after_rule = new_values[index].as_table().unwrap().clone();
-                    // `layout = "floating"` loads as `floating = true`; while the edit leaves
-                    // that alone, the rule keeps its text.
-                    if old_table.get("layout").and_then(|layout| layout.as_str())
-                        == Some("floating")
-                    {
-                        for rule in [&mut before_rule, &mut after_rule] {
-                            if rule.get("floating") == Some(&toml::Value::Boolean(true))
-                                && !rule.contains_key("layout")
-                            {
-                                rule.remove("floating");
-                                rule.insert(
-                                    "layout".into(),
-                                    toml::Value::String("floating".into()),
-                                );
-                            }
-                        }
-                    }
-                    patch(&mut updated, &before_rule, &after_rule, "workspace_rules", None)?;
+                    patch(
+                        &mut updated,
+                        old_values.unwrap()[old_index].as_table().unwrap(),
+                        new_values[index].as_table().unwrap(),
+                        "workspace_rules",
+                        None,
+                    )?;
                     *element = toml_edit::Value::InlineTable(updated);
                 } else if matches!(
                     key.as_str(),

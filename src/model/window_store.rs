@@ -1,3 +1,4 @@
+// Modified in the Hajarat/rift fork, December 2026: three layouts (bsp, master_stack, scrolling) and a workspace floating flag.
 use rift_protocol::WindowClaimFlags;
 
 use crate::actor::app::WindowId;
@@ -1461,6 +1462,10 @@ impl WindowStore {
         }
 
         self.prune_window_record(from);
+    }
+
+    pub fn is_rule_floating(&self, window_id: WindowId) -> bool {
+        self.windows.get(&window_id).is_some_and(|record| record.rule_floating)
     }
 
     pub fn replace_rule_floating(&mut self, window_id: WindowId, value: bool) -> bool {
