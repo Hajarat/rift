@@ -1,13 +1,14 @@
-//! SIGTERM and SIGINT end the app cleanly: launchd sends SIGTERM to stop the agent and
-//! at logout. The handler removes the crash guard's running marker so the next start
-//! does not count the stop as a crash, then exits.
+//! SIGTERM, SIGINT and SIGHUP end the app cleanly: launchd sends SIGTERM to stop the
+//! agent and at logout, and closing the terminal a hand-run instance runs in sends
+//! SIGHUP. The handler removes the crash guard's running marker so the next start does
+//! not count the stop as a crash, then exits.
 
 use std::ffi::{CString, c_char, c_int};
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::sync::atomic::{AtomicPtr, Ordering};
 
-use nix::libc::{_exit, SIGINT, SIGTERM, sighandler_t, signal, unlink};
+use nix::libc::{_exit, SIGHUP, SIGINT, SIGTERM, sighandler_t, signal, unlink};
 
 /// The marker path, leaked so the handler can read it without allocating.
 static MARKER: AtomicPtr<c_char> = AtomicPtr::new(std::ptr::null_mut());
@@ -29,7 +30,7 @@ pub fn remove_marker_on_terminate(marker: &Path) {
         return;
     };
     MARKER.store(path.into_raw(), Ordering::Release);
-    for signum in [SIGTERM, SIGINT] {
+    for signum in [SIGTERM, SIGINT, SIGHUP] {
         // SAFETY: the handler only calls async-signal-safe functions.
         unsafe { signal(signum, on_terminate as extern "C" fn(c_int) as sighandler_t) };
     }

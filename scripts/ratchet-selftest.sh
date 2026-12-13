@@ -95,13 +95,67 @@ pub fn h(x: i32) -> i32 { deref!(x) }
 EOF
 expect "each macro call site counts" 1 'unsafe_code rose to 3 \(baseline 1\)'
 
+new_repo names 'pub fn clean() -> i32 { 0 }'
+cat > "$repo/src/lib.rs" <<'EOF'
+#[allow(dead_code)]
+fn unused() {}
+pub fn a(x: Option<i32>) -> i32 { x.unwrap() }
+pub fn b(x: Option<i32>) -> i32 { x.expect("b") }
+pub fn c() { panic!("c") }
+pub fn d() { todo!() }
+pub fn e() { unimplemented!() }
+pub fn f() { unreachable!() }
+pub fn g(x: i32) -> i32 { let p = &raw const x; unsafe { *p } }
+pub fn h(x: i32) -> i32 {
+    let p = &raw const x;
+    // SAFETY: valid locals.
+    unsafe { *p + *p }
+}
+#[allow(unsafe_op_in_unsafe_fn, reason = "the lint rustc reports as E0133")]
+pub unsafe fn i(p: *const i32) -> i32 { *p }
+EOF
+for lint in clippy::unwrap_used clippy::expect_used clippy::panic clippy::todo \
+  clippy::unimplemented clippy::unreachable clippy::undocumented_unsafe_blocks \
+  clippy::multiple_unsafe_ops_per_block clippy::allow_attributes_without_reason unsafe_code \
+  unsafe_op_in_unsafe_fn; do
+  expect "$lint is counted under its own name" 1 "::error::$lint rose to"
+done
+
+new_repo tests 'pub fn clean() -> i32 { 0 }'
+printf '%s\n' 'pub mod shared;' > "$repo/src/lib.rs"
+printf '%s\n' 'pub fn clean() -> i32 { 0 }' > "$repo/src/shared.rs"
+(cd "$repo" && "$ratchet" --write > /dev/null && git add -A && git commit -qm shared)
+git -C "$repo" update-ref refs/remotes/origin/main HEAD
+cat > "$repo/src/shared.rs" <<'EOF'
+pub fn read(x: i32) -> i32 {
+    let p = &raw const x;
+    // SAFETY: a valid local.
+    unsafe { *p }
+}
+EOF
+mkdir -p "$repo/tests"
+cat > "$repo/tests/helper.rs" <<'EOF'
+#[path = "../src/shared.rs"]
+mod shared;
+fn helper(x: Option<i32>) -> i32 { x.unwrap() }
+#[test]
+fn t() { assert_eq!(helper(Some(shared::read(1))), 1); }
+EOF
+expect "a test target is not counted, and a file it includes counts once" 1 \
+  'unsafe_code rose to 1 \(baseline 0\)'
+if (cd "$repo" && RATCHET_BASE_REF=origin/main "$ratchet" 2>&1) | grep -q 'unwrap_used rose'; then
+  echo "FAIL a test helper's unwrap is not counted"; failures=$((failures + 1))
+else
+  echo "ok   a test helper's unwrap is not counted"
+fi
+
 new_repo sys 'pub fn clean() -> i32 { 0 }'
 cat >> "$repo/src/lib.rs" <<'EOF'
 mod sys;
 mod other;
 EOF
 mkdir -p "$repo/src/sys"
-for module in sys/mod other; do
+for module in sys/inner sys other; do
   cat > "$repo/src/$module.rs" <<'EOF'
 #![allow(unsafe_code, reason = "test")]
 pub fn read(x: i32) -> i32 {
@@ -111,7 +165,41 @@ pub fn read(x: i32) -> i32 {
 }
 EOF
 done
-expect "unsafe_code counts outside src/sys/ only" 1 'unsafe_code rose to 1 \(baseline 0\)'
+printf '%s\n' 'mod inner;' >> "$repo/src/sys.rs"
+expect "unsafe_code counts outside src/sys.rs and src/sys/ only" 1 'unsafe_code rose to 1 \(baseline 0\)'
+
+new_repo sysbypass 'pub fn clean() -> i32 { 0 }'
+mkdir -p "$repo/src/sys" "$repo/src/actor/src/sys"
+cat > "$repo/src/lib.rs" <<'EOF'
+#[macro_use]
+mod sys;
+#[path = "actor/src/sys/nested.rs"]
+mod nested;
+#[path = "sys/link.rs"]
+mod linked;
+pub fn f(x: i32) -> i32 { sys_deref!(x) + nested::read(x) + linked::read(x) }
+EOF
+cat > "$repo/src/sys/mod.rs" <<'EOF'
+macro_rules! sys_deref {
+    ($x:expr) => {{
+        let p = &raw const $x;
+        // SAFETY: a valid local.
+        unsafe { *p }
+    }};
+}
+EOF
+for file in actor/src/sys/nested actor/real; do
+  cat > "$repo/src/$file.rs" <<'EOF'
+pub fn read(x: i32) -> i32 {
+    let p = &raw const x;
+    // SAFETY: a valid local.
+    unsafe { *p }
+}
+EOF
+done
+ln -s ../actor/real.rs "$repo/src/sys/link.rs"
+expect "a sys macro used elsewhere, a nested sys path and a symlink into sys count" 1 \
+  'unsafe_code rose to 3 \(baseline 0\)'
 
 new_repo config 'pub fn clean() -> i32 { 0 }'
 mkdir -p "$repo/sub/.cargo"

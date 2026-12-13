@@ -89,17 +89,28 @@ impl CrashGuard {
             return Startup::Normal;
         }
         let recent_crashes = self.with_record(|| {
+            self.remove_leftovers(now);
             let mut lines = self.lines_until(unix_seconds(now));
+            let mut counted = Vec::new();
             for (path, previous) in self.dead_markers() {
                 let previous = previous.split_whitespace().collect::<Vec<_>>().join(" ");
-                lines.push(line(
+                let crash = line(
                     now,
                     pid,
                     &format!("previous run did not shut down cleanly ({previous})"),
-                ));
-                let _ = fs::remove_file(path);
+                );
+                // A marker that could not be deleted last time is on record already.
+                if !lines.iter().any(|line| description(line) == description(&crash)) {
+                    lines.push(crash);
+                }
+                counted.push(path);
             }
-            self.write_record(&lines);
+            // A dead marker goes only once its crash is on record.
+            if self.write_record(&lines) {
+                for path in counted {
+                    let _ = fs::remove_file(path);
+                }
+            }
             count_recent(&lines, now)
         });
         if recent_crashes >= CRASH_LIMIT {
@@ -122,14 +133,6 @@ impl CrashGuard {
 
     /// A clean shutdown: this run is not a crash.
     pub fn clean_shutdown(&self) { self.remove_marker(); }
-
-    /// Removes every marker: `service stop` and `service restart`, which end the agent on
-    /// purpose from another process, so that launchd's kill is not counted as a crash.
-    pub fn forget_markers(&self) {
-        for path in self.markers() {
-            let _ = fs::remove_file(path);
-        }
-    }
 
     /// "Restart" from safe mode after repeated crashes: forget every crash.
     pub fn clear(&self) {
@@ -219,10 +222,45 @@ impl CrashGuard {
             .unwrap_or_default()
     }
 
-    fn write_record(&self, lines: &[String]) {
+    /// Replaces the record with `lines`, through a new file renamed over it, so a
+    /// failed write leaves the old record whole; a directory that takes no new file may
+    /// still let the record be rewritten in place. Whether the lines are on disk.
+    fn write_record(&self, lines: &[String]) -> bool {
         let keep = lines.len().saturating_sub(KEPT_LINES);
         let text = lines[keep..].iter().map(|line| format!("{line}\n")).collect::<String>();
-        let _ = fs::write(self.record_path(), text);
+        let temporary = self.dir.join(format!(".{RECORD}.new"));
+        if fs::write(&temporary, &text).is_ok() {
+            if fs::rename(&temporary, self.record_path()).is_ok() {
+                return true;
+            }
+            let _ = fs::remove_file(&temporary);
+        }
+        fs::write(self.record_path(), text).is_ok()
+    }
+
+    /// Files no running instance needs: the single `running` marker that builds before
+    /// one marker per process wrote, and a temporary marker whose process died before it
+    /// renamed it (one older than a minute that nobody holds).
+    fn remove_leftovers(&self, now: SystemTime) {
+        let _ = fs::remove_file(self.dir.join("running"));
+        let Ok(entries) = fs::read_dir(&self.dir) else {
+            return;
+        };
+        for entry in entries.filter_map(|entry| entry.ok()) {
+            let path = entry.path();
+            let stale =
+                entry.file_name().to_string_lossy().starts_with(&format!(".{MARKER_PREFIX}"))
+                    && entry.metadata().and_then(|meta| meta.modified()).is_ok_and(|modified| {
+                        now.duration_since(modified).is_ok_and(|age| age > Duration::from_secs(60))
+                    })
+                    && File::options()
+                        .write(true)
+                        .open(&path)
+                        .is_ok_and(|file| file.try_lock().is_ok());
+            if stale {
+                let _ = fs::remove_file(path);
+            }
+        }
     }
 }
 
@@ -245,6 +283,9 @@ fn count_recent(lines: &[String], now: SystemTime) -> usize {
         .filter(|&at| at <= now && now - at <= window)
         .count()
 }
+
+/// What a record line says happened, without its time and pid.
+fn description(line: &str) -> Option<&str> { line.splitn(3, '\t').nth(2) }
 
 /// The time at the start of a record line.
 fn line_time(line: &str) -> Option<u64> { line.split('\t').next()?.parse().ok() }
@@ -505,6 +546,74 @@ mod tests {
         assert_eq!(crash_at(&state, 1_020), Startup::SafeMode { recent_crashes: 3 });
     }
 
+    fn set_mode(path: &Path, mode: u32) {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    /// A dead marker that cannot be deleted (the directory lost its write bit) is
+    /// counted once, not at every start.
+    #[test]
+    fn a_marker_that_cannot_be_deleted_is_counted_once() {
+        if nix::unistd::getuid().is_root() {
+            return; // root ignores directory permissions
+        }
+        let (_dir, state) = state();
+        crash_at(&state, 1_000);
+        set_mode(&state, 0o555);
+        for seconds in [1_010, 1_020, 1_030] {
+            run(&state, seconds, OTHER);
+        }
+        let recorded = CrashGuard::new(&state).recent_crashes(at(1_030));
+        set_mode(&state, 0o755);
+        assert_eq!(recorded, 1);
+    }
+
+    /// A dead marker stays until its crash is on record: a record that cannot be written
+    /// keeps the marker for the next start.
+    #[test]
+    fn a_crash_is_kept_when_the_record_cannot_be_written() {
+        let (_dir, state) = state();
+        crash_at(&state, 1_000);
+        let guard = CrashGuard::new(&state);
+        fs::remove_file(guard.record_path()).unwrap();
+        fs::create_dir(guard.record_path()).unwrap();
+        run(&state, 1_010, OTHER).0.clean_shutdown();
+        assert!(
+            guard.marker_path(NEXT).exists(),
+            "the crashed run's marker waits"
+        );
+        fs::remove_dir(guard.record_path()).unwrap();
+        run(&state, 1_020, OTHER + 1);
+        assert_eq!(guard.recent_crashes(at(1_020)), 1);
+        assert!(!guard.marker_path(NEXT).exists());
+    }
+
+    #[test]
+    fn leftovers_of_older_builds_and_dead_temporaries_are_removed() {
+        let (_dir, state) = state();
+        fs::create_dir_all(&state).unwrap();
+        fs::write(state.join("running"), "pid 1 started 1\n").unwrap();
+        let stale = state.join(".running-9000004");
+        fs::write(&stale, "").unwrap();
+        File::options()
+            .write(true)
+            .open(&stale)
+            .unwrap()
+            .set_modified(SystemTime::now() - Duration::from_secs(120))
+            .unwrap();
+        let fresh = state.join(".running-9000005");
+        fs::write(&fresh, "").unwrap();
+        CrashGuard::new(&state).start(SystemTime::now(), NEXT);
+        assert!(!state.join("running").exists());
+        assert!(!stale.exists());
+        assert!(
+            fresh.exists(),
+            "a temporary marker may belong to an instance starting now"
+        );
+        assert_eq!(CrashGuard::new(&state).recent_crashes(SystemTime::now()), 0);
+    }
+
     // The tests below run real instances: this test binary run again, as
     // `helper_instance`, wired as rift.rs wires the app (`start_process`, then
     // `clean_shutdown` and safe mode when startup fails), with real signals and a real
@@ -745,6 +854,17 @@ mod tests {
             "the daemon has the handler"
         );
         assert_eq!(markers(&state2), 0);
+    }
+
+    /// Closing the terminal a hand-run instance runs in sends SIGHUP.
+    #[test]
+    fn closing_the_terminal_is_a_clean_shutdown() {
+        let (_dir, state) = state();
+        let mut instance = Instance::spawn(&state, "runs");
+        assert_eq!(instance.line(), "running");
+        assert_eq!(instance.signal(Signal::SIGHUP), Some(0));
+        assert_eq!(markers(&state), 0);
+        assert_eq!(CrashGuard::new(&state).recent_crashes(SystemTime::now()), 0);
     }
 
     #[test]

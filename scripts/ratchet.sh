@@ -7,8 +7,11 @@
 # Clippy runs with each counted lint at --force-warn, which no #[allow], #[expect],
 # cfg_attr, [lints] table, lint group or priority can lower, so every occurrence is
 # counted where it is, once per source span and macro call site; one beneath an
-# #[expect] counts too. unsafe_code is counted outside src/sys/ only, where each crate
-# allows it. What could still lower the counts is refused or cleared: RUSTFLAGS and
+# #[expect] counts too. unsafe_code is counted outside each member crate's src/sys.rs
+# and src/sys/, where the crate allows it, judged on the real path of the outermost
+# macro call site. Test and bench targets are not counted: they do not ship. One
+# macro call that expands several identical warnings counts once (rustc reports it
+# once). What could still lower the counts is refused or cleared: RUSTFLAGS and
 # wrappers (cleared here), clippy.toml or .cargo/config anywhere but the root, a change
 # to either root file once the base has a baseline, and a local crate outside the
 # workspace, which clippy would not lint.
@@ -90,9 +93,9 @@ fi
 # Configuration that could switch lints off would also change what clippy reports.
 [ "$failed" -eq 0 ] || exit 1
 
-# One line per warning of a counted lint: lint, its span, and the macro call sites it
-# was expanded from. Duplicates come from targets that compile the same file twice
-# (the library and its test harness).
+# Clippy's JSON messages, one per warning of each target. A library and its unit-test
+# harness compile the same files, so the same warning comes twice; it is counted once
+# below.
 version=$(cargo clippy --version)
 force=()
 for lint in "${counted[@]}"; do force+=(--force-warn "$lint"); done
@@ -108,16 +111,50 @@ if [ "$status" -ne 0 ]; then
   exit 1
 fi
 printf '%s\n' "${counted[@]}" | jq -R . | jq -s . > "$work/counted.json"
+# rustc reports unsafe_op_in_unsafe_fn under its error code, E0133. Integration-test
+# and bench targets do not ship, so they are not counted; a file one includes by
+# #[path] is counted where the library compiles it. Each line:
+# lint, the span, the macro call sites it was expanded from (innermost first), each
+# position as file<RS>line<RS>column with <US> between call sites.
 jq -r --slurpfile counted "$work/counted.json" '
-  def calls: if .expansion == null then ""
-    else (.expansion.span | "\(.file_name):\(.line_start):\(.column_start) " + calls) end;
-  select(.reason == "compiler-message") | .message
+  def at: "\(.file_name)\u001e\(.line_start)\u001e\(.column_start)";
+  def calls: if .expansion == null then [] else [.expansion.span | at] + (.expansion.span | calls) end;
+  select(.reason == "compiler-message")
+  | select(.target.kind | any(. == "test" or . == "bench") | not)
+  | .message
   | select(.level == "warning" and .code != null)
-  | .code.code as $lint | select($counted[0] | any(.[]; . == $lint))
+  | (if .code.code == "E0133" then "unsafe_op_in_unsafe_fn" else .code.code end) as $lint
+  | select($counted[0] | any(.[]; . == $lint))
   | (.spans[] | select(.is_primary)) as $s
-  | select($lint != "unsafe_code" or ($s.file_name | test("(^|/)src/sys/") | not))
-  | [$lint, $s.file_name, $s.line_start, $s.column_start, $s.line_end, $s.column_end, ($s | calls)]
-  | @tsv' "$work/clippy.json" | sort -u > "$work/warnings.tsv"
+  | [$lint, $s.file_name, $s.line_start, $s.column_start, $s.line_end, $s.column_end,
+     ($s | calls | join("\u001f"))]
+  | @tsv' "$work/clippy.json" > "$work/raw.tsv"
+# Paths are made canonical (symlinks and .. resolved, relative to the root) before the
+# sys exemption and the dedup. unsafe_code is exempt only where its outermost call
+# site, or its own span outside any macro, is in a member crate's src/sys.rs or
+# src/sys/; a macro from src/sys/ expanded elsewhere counts there.
+perl -MCwd=realpath -e '
+  use strict; use warnings;
+  my $root = realpath(".");
+  my %cache;
+  sub canon {
+    my ($path) = @_;
+    return $cache{$path} //= do {
+      my $real = realpath($path) // $path;
+      $real =~ s{^\Q$root\E/}{};
+      $real;
+    };
+  }
+  while (my $line = <STDIN>) {
+    chomp $line;
+    my ($lint, $file, $l1, $c1, $l2, $c2, $calls) = split /\t/, $line, -1;
+    my @calls = map { my ($f, $l, $c) = split /\x1e/; canon($f) . ":$l:$c" }
+      grep { length } split /\x1f/, ($calls // "");
+    $file = canon($file);
+    my $outer = @calls ? (split /:/, $calls[-1])[0] : $file;
+    next if $lint eq "unsafe_code" && $outer =~ m{^(crates/[^/]+/)?src/sys(\.rs|/)};
+    print join("\t", $lint, $file, $l1, $c1, $l2, $c2, join(" ", @calls)), "\n";
+  }' < "$work/raw.tsv" | sort -u > "$work/warnings.tsv"
 
 for lint in "${counted[@]}"; do
   printf '%s\t%s\n' "$lint" "$(awk -F'\t' -v l="$lint" '$1 == l' "$work/warnings.tsv" | wc -l | tr -d ' ')"

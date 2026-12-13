@@ -1,4 +1,5 @@
-// Modified in the Hajarat/rift fork, December 2026: ThrottleInterval, logs in ~/Library/Logs, and the crash guard marker on stop.
+// Modified in the Hajarat/rift fork, December 2026: ThrottleInterval, logs in ~/Library/Logs, and a
+// SIGTERM before a restart, so that the crash guard sees a clean shutdown.
 // ported from https://github.com/koekeishiya/yabai/blob/master/src/misc/service.h
 
 use std::os::unix::process::ExitStatusExt;
@@ -8,10 +9,10 @@ use std::time::{Duration, Instant};
 use std::{env, fs, io};
 
 use clap::Subcommand;
-use nix::unistd::getuid;
+use nix::sys::signal::kill;
+use nix::unistd::{Pid, getuid};
 
-use crate::common::BUNDLE_ID;
-use crate::common::crash_guard::{self, CrashGuard};
+use crate::common::{BUNDLE_ID, crash_guard};
 
 const LAUNCHCTL_PATH: &str = "/bin/launchctl";
 const RIFT_PLIST: &str = BUNDLE_ID;
@@ -223,12 +224,32 @@ fn plist_contents() -> io::Result<String> {
     ))
 }
 
-/// A stop or restart asked for here is not a crash: the crash guard's running
-/// markers go before launchd ends the agent.
-fn forget_running_marker() {
-    if let Some(dir) = CrashGuard::default_dir() {
-        CrashGuard::new(dir).forget_markers();
+/// Ends the agent's process with SIGTERM, which its handler turns into a clean
+/// shutdown (its crash guard marker goes), and waits up to 10 s for it to exit. A
+/// process still running then is killed by `kickstart -k` and counted as a crash: it
+/// ignored SIGTERM for 10 s. A stop leaves this to bootout, which sends SIGTERM itself.
+fn end_process(target: &str) -> io::Result<()> {
+    let Some(pid) = service_pid(target) else {
+        return Ok(());
+    };
+    launchctl(&["kill", "15", target])?;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while kill(Pid::from_raw(pid), None).is_ok() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(25));
     }
+    Ok(())
+}
+
+/// The agent's running process, from `launchctl print`.
+fn service_pid(target: &str) -> Option<i32> {
+    let output = Command::new(LAUNCHCTL_PATH)
+        .args(["print", target])
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("pid = ")?.parse().ok())
 }
 
 fn write_plist(path: &Path, contents: &str) -> io::Result<()> {
@@ -375,7 +396,7 @@ fn start_or_restart(restart: bool) -> io::Result<()> {
         launchctl(&["bootstrap", &domain, path_str])?;
     }
     if restart && loaded {
-        forget_running_marker();
+        end_process(&target)?;
         launchctl(&["kickstart", "-k", &target])
     } else {
         launchctl(&["kickstart", &target])
@@ -392,7 +413,6 @@ pub fn service_stop() -> io::Result<()> {
     }
     let target = format!("gui/{}/{}", getuid(), RIFT_PLIST);
     if service_is_loaded(&target)? {
-        forget_running_marker();
         bootout(&target)?;
     }
     launchctl(&["disable", &target])

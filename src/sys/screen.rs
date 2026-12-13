@@ -265,9 +265,12 @@ impl<S: System> ScreenCache<S> {
                     .iter()
                     .find(|s| s.cg_id == cg_id)
                     .and_then(|s| converter.convert_rect(s.visible_frame));
-                let frame = match visible {
-                    Some(visible) if !geometry => visible,
-                    _ => constrain_display_bounds(cg_id.as_u32(), bounds, notch_height),
+                let frame = match (geometry, visible) {
+                    (true, _) => constrain_display_bounds(cg_id.as_u32(), bounds, notch_height),
+                    (false, Some(visible)) => visible,
+                    // A display AppKit does not list yet (just plugged in): its bounds,
+                    // until the next refresh.
+                    (false, None) => bounds,
                 };
                 let display_uuid = uuid_strings[idx].clone();
                 ScreenInfo {
