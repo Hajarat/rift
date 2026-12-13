@@ -17,6 +17,10 @@ on:
     branches: [main]
     # setup/ is config and scripts around Rift; none of it is in the app.
     paths-ignore: ['setup/**']
+  # Every gate below must pass before a pull request merges.
+  pull_request:
+    branches: [main]
+    paths-ignore: ['setup/**']
   workflow_dispatch:
 
 permissions:
@@ -41,6 +45,39 @@ jobs:
           components: rustfmt
       - run: cargo +nightly fmt --all --check --verbose
 
+  # The lint ratchet: no counted lint may rise above main's lint-baseline.toml. Counts
+  # depend on the clippy version, so the toolchain is the one the baseline records
+  # ("# clippy:" in lint-baseline.toml); bump both in a change of their own.
+  lint:
+    runs-on: macos-26-intel
+    env:
+      RUSTFLAGS: "-C debuginfo=0"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.1
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: scripts/ratchet-selftest.sh
+      # The base is what this change would land on: a pull request's base branch, main
+      # for any other branch, and on main the commit before the push (HEAD~1 when run by
+      # hand), since origin/main is then this commit.
+      - run: scripts/ratchet.sh
+        env:
+          RATCHET_BASE_REF: "${{ github.event_name == 'pull_request' && format('origin/{0}', github.base_ref) || github.ref != 'refs/heads/main' && 'origin/main' || github.event_name == 'push' && github.event.before || 'HEAD~1' }}"
+
+  # Licences, advisories and sources of every dependency (deny.toml).
+  deny:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check
+
   test:
     runs-on: macos-26-intel
     env:
@@ -51,7 +88,44 @@ jobs:
       - uses: taiki-e/install-action@nextest
       - uses: Swatinem/rust-cache@v2
       - run: cargo check --locked
-      - run: cargo nextest run -E 'not binary(settings_native)'
+      # Includes the fixed-seed layout property test (fuzz target 4) and the crash guard.
+      - run: cargo nextest run --workspace -E 'not binary(settings_native)'
+
+  # Each fuzz target for 60 s. The nightly fuzz workflow runs them for 30 min each.
+  fuzz:
+    runs-on: macos-26-intel
+    env:
+      RUSTFLAGS: "-C debuginfo=0"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-fuzz
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: fuzz
+      # One unoptimised build of every target, then each binary runs directly: a smoke
+      # run needs coverage, not speed, and further cargo calls would only re-check.
+      - name: Build the fuzz targets
+        run: cargo +nightly fuzz build --dev
+      - name: Fuzz each target for 60 s
+        run: |
+          set -euo pipefail
+          bin=fuzz/target/$(rustc +nightly -vV | sed -n 's/^host: //p')/debug
+          for target in $(cargo +nightly fuzz list); do
+            echo "::group::$target"
+            mkdir -p "fuzz/artifacts/$target"
+            "$bin/$target" -artifact_prefix="fuzz/artifacts/$target/" \
+              -max_total_time=60 -rss_limit_mb=4096 "fuzz/corpus/$target"
+            echo "::endgroup::"
+          done
+      - if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-crashes
+          path: fuzz/artifacts
+          if-no-files-found: ignore
 
   build:
     runs-on: macos-26-intel
@@ -62,8 +136,18 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-apple-darwin
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-about
+
+      # Settings > Licenses lists every crate in the build; build.rs fails without it.
+      - name: List crate licences
+        run: cargo about generate --format json --locked --fail -o "$RUNNER_TEMP/licenses.json"
 
       - name: Build
+        env:
+          RIFT_LICENSES_JSON: ${{ runner.temp }}/licenses.json
+          RIFT_REQUIRE_LICENSES: "1"
         run: |
           set -euo pipefail
           cargo build --release --locked --package rift-wm \
@@ -127,8 +211,8 @@ jobs:
           version="$(awk -F'"' '/^version = /{print $2; exit}' Cargo.toml)+$(git rev-parse --short=12 HEAD)"
           grep -aqF "$version" dist/Rift.app/Contents/MacOS/rift
           echo "rift $version"
-          cp LICENSE dist/LICENSE
-          tar -C dist -czf rift-fork-arm64.tar.gz Rift.app rift-cli LICENSE
+          cp LICENSE NOTICE dist/
+          tar -C dist -czf rift-fork-arm64.tar.gz Rift.app rift-cli LICENSE NOTICE
           shasum -a 256 rift-fork-arm64.tar.gz
 
       - uses: actions/upload-artifact@v4

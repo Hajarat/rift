@@ -1,3 +1,4 @@
+// Modified in the Hajarat/rift fork, December 2026: reasons on its allow attributes, for the lint gates.
 use proc_macro::TokenStream;
 use quote::quote;
 use syn::{Data, DeriveInput, Fields, LitStr, Type, parse_macro_input};
@@ -191,7 +192,7 @@ fn expand_schema(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
     Ok(quote! {
         impl crate::common::config::ConfigSchema for #name {
             fn fields() -> &'static [crate::common::config::ConfigField<Self>] {
-                #[allow(unused_imports)]
+                #[allow(unused_imports, reason = "not every expansion uses each helper")]
                 use crate::common::config::{ConfigField, FieldKind, FieldValue};
                 &[#(#descriptors),*]
             }

@@ -1,0 +1,14 @@
+# Lint ratchet counts, written by scripts/ratchet.sh --write. Counts may only fall.
+# clippy: clippy 0.1.100 (20ddd01716 2026-11-25)
+[counts]
+"clippy::allow_attributes_without_reason" = 0
+"clippy::expect_used" = 58
+"clippy::multiple_unsafe_ops_per_block" = 55
+"clippy::panic" = 7
+"clippy::todo" = 0
+"clippy::undocumented_unsafe_blocks" = 439
+"clippy::unimplemented" = 0
+"clippy::unreachable" = 56
+"clippy::unwrap_used" = 153
+"unsafe_code" = 274
+"unsafe_op_in_unsafe_fn" = 178

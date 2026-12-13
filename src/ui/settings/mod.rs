@@ -1,3 +1,5 @@
+// Modified in the Hajarat/rift fork, December 2026: the Licenses page and open_page; the
+// upstream update check is removed.
 //! Lazy main-thread Settings composition. ConfigActor owns all mutations and persistence.
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
@@ -37,6 +39,7 @@ mod editors;
 mod interface;
 mod interface_preview;
 mod layouts;
+mod licenses;
 mod pages;
 pub mod process;
 mod schema;
@@ -44,7 +47,6 @@ mod search;
 mod sidebar;
 use sidebar::SettingsSidebar;
 pub mod timing;
-mod updates;
 
 pub type Finish = Box<dyn FnOnce(Result<(), String>)>;
 
@@ -52,7 +54,6 @@ pub enum Action {
     Edit(SourceEdit),
     Reload,
     RefreshRuntime,
-    CheckUpdates(updates::Completion),
 }
 pub struct Request {
     pub action: Action,
@@ -75,13 +76,14 @@ pub(super) enum Category {
     StackTabs,
     Advanced,
     About,
+    Licenses,
 }
 impl Category {
     fn index(self) -> usize { self as usize }
 
     fn title(self) -> &'static str { CATEGORIES[self.index()].1 }
 }
-pub(super) const CATEGORIES: [(Category, &str, &str); 11] = [
+pub(super) const CATEGORIES: [(Category, &str, &str); 12] = [
     (Category::General, "General", "gearshape"),
     (Category::Layouts, "Layouts", "rectangle.split.2x2"),
     (Category::Workspaces, "Workspaces", "square.grid.2x2"),
@@ -93,6 +95,7 @@ pub(super) const CATEGORIES: [(Category, &str, &str); 11] = [
     (Category::StackTabs, "Stack Tabs", "square.stack.3d.up"),
     (Category::Advanced, "Advanced", "slider.horizontal.3"),
     (Category::About, "About", "info.circle"),
+    (Category::Licenses, "Licenses", "doc.text"),
 ];
 /// Show an edit's outcome under the control that made it.
 fn report(message: &Weak<ValidationMessage>, result: &Result<(), String>) {
@@ -526,6 +529,15 @@ impl Settings {
     }
 
     fn model(&self) -> &Rc<Model> { &self.router.model }
+
+    /// Shows the sidebar page titled `name`, ignoring case; an unknown name keeps the page.
+    pub fn open_page(&self, name: &str) {
+        if let Some(&(category, _, _)) =
+            CATEGORIES.iter().find(|(_, title, _)| title.eq_ignore_ascii_case(name))
+        {
+            self.router.navigate(category);
+        }
+    }
 
     pub fn has_installed_applications(&self) -> bool {
         self.model().env.installed_applications.borrow().is_some()

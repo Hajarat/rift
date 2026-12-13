@@ -1,3 +1,5 @@
+// Modified in the Hajarat/rift fork, December 2026: a quit request is a clean shutdown for the
+// crash guard.
 //! This actor manages the global notification queue, which tells us when an
 //! application is launched or focused or the screen state changes.
 
@@ -64,6 +66,11 @@ define_class! {
         fn recv_app_event(&self, notif: &NSNotification) {
             trace!("{notif:#?}");
             self.handle_app_event(notif);
+        }
+
+        #[unsafe(method(recvWillTerminate:))]
+        fn recv_will_terminate(&self, _notif: &NSNotification) {
+            crate::common::crash_guard::clean_shutdown();
         }
 
         #[unsafe(method(recvWakeEvent:))]
@@ -361,6 +368,14 @@ impl NotificationCenter {
                 &handler,
                 sel!(recvScreenChangedEvent:),
                 Some(NSApplicationDidChangeScreenParametersNotification),
+                None,
+            );
+            // A Quit Apple event (logout, Activity Monitor's Quit) ends the app through
+            // -[NSApplication terminate:], which is not a crash.
+            default_center.addObserver_selector_name_object(
+                &handler,
+                sel!(recvWillTerminate:),
+                Some(NSApplicationWillTerminateNotification),
                 None,
             );
             register_unsafe(

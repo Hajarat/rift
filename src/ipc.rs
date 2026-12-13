@@ -1,3 +1,4 @@
+// Modified in the Hajarat/rift fork, December 2026: requests are decoded by rift_protocol::decode_request.
 use std::cell::RefCell;
 use std::ffi::c_char;
 use std::rc::Rc;
@@ -175,15 +176,7 @@ impl IpcRequestHandler {
         client_port: ClientPort,
         header: &mut mach_msg_header_t,
     ) {
-        let message = match std::str::from_utf8(payload) {
-            Ok(message) => message,
-            Err(error) => {
-                error!("Invalid UTF-8 in IPC request: {error}");
-                send_error_response(header, "IPC request is not valid UTF-8");
-                return;
-            }
-        };
-        let request = match serde_json::from_str(message) {
+        let request = match rift_protocol::decode_request(payload) {
             Ok(request) => request,
             Err(error) => {
                 error!("Failed to parse IPC request: {error}");

@@ -1,3 +1,5 @@
+// Modified in the Hajarat/rift fork, December 2026: reasons on its allow attributes, for the lint
+// gates; the unused from_window_id removed.
 use std::error::Error as StdError;
 use std::ffi::c_void;
 use std::fmt;
@@ -8,13 +10,12 @@ use std::ptr::{self, NonNull};
 use cgs::compositor::G_CONNECTION;
 use objc2_application_services::{AXError, AXUIElement as RawAXUIElement, AXValue, AXValueType};
 use objc2_core_foundation::{
-    CFArray, CFBoolean, CFData, CFRetained, CFString, CFType, CGPoint, CGRect, CGSize, ConcreteType,
+    CFArray, CFBoolean, CFRetained, CFString, CFType, CGPoint, CGRect, CGSize, ConcreteType,
 };
 
 use super::skylight::CGSGetWindowBounds;
 use crate::actor::app::WindowId;
 use crate::sys::app::pid_t;
-use crate::sys::skylight::_AXUIElementCreateWithRemoteToken;
 
 pub const AX_WINDOW_ROLE: &str = "AXWindow";
 pub const AX_STANDARD_WINDOW_SUBROLE: &str = "AXStandardWindow";
@@ -83,39 +84,10 @@ impl AXUIElement {
         Self::new(inner)
     }
 
-    // TODO: im not sure this works...
-    #[inline]
-    pub fn from_window_id(wid: WindowId) -> Self {
-        const BUFSIZE: usize = 0x14;
-        const MAGIC: u32 = 0x636f636f;
-
-        let mut data = [0u8; BUFSIZE];
-
-        let pid_bytes = (wid.pid as u32).to_ne_bytes();
-        data[0x0..0x0 + pid_bytes.len()].copy_from_slice(&pid_bytes);
-
-        let magic_bytes = MAGIC.to_ne_bytes();
-        data[0x8..0x8 + magic_bytes.len()].copy_from_slice(&magic_bytes);
-
-        let element_id = wid.idx.get() as u64;
-        let element_bytes = element_id.to_ne_bytes();
-        data[0xc..0xc + element_bytes.len()].copy_from_slice(&element_bytes);
-
-        debug_assert_eq!(data.len(), BUFSIZE);
-        let data = CFData::from_bytes(&data);
-
-        let inner = unsafe {
-            _AXUIElementCreateWithRemoteToken(CFRetained::<CFData>::as_ptr(&data).as_ptr())
-        };
-        Self::new(unsafe {
-            CFRetained::from_raw(NonNull::new(inner).expect("non-null AXUIElement pointer"))
-        })
-    }
-
     #[inline]
     pub fn retained(&self) -> CFRetained<RawAXUIElement> { self.inner.clone() }
 
-    #[allow(non_snake_case)]
+    #[allow(non_snake_case, reason = "mirrors the Apple names")]
     #[inline]
     pub fn as_concrete_TypeRef(&self) -> &RawAXUIElement { self.deref() }
 
@@ -364,7 +336,7 @@ impl AXUIElement {
 
     pub fn can_resize(&self) -> Result<bool> { self.is_settable("AXSize") }
 
-    #[allow(unused)]
+    #[allow(unused, reason = "kept for debugging")]
     pub fn element_at_position(point: CGPoint) -> Option<Self> {
         let mut out_ptr: *const RawAXUIElement = std::ptr::null();
         let status = unsafe {

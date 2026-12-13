@@ -1,3 +1,5 @@
+// Modified in the Hajarat/rift fork, December 2026: reasons on its allow attributes, for the lint
+// gates; window queries switched off when macOS lacks part of their functions.
 #[cfg(test)]
 use std::cell::RefCell;
 use std::ffi::{CStr, c_int};
@@ -27,13 +29,13 @@ use crate::actor::app::WindowId;
 use crate::common::collections::{HashMap, HashSet};
 use crate::sys::app::pid_t;
 use crate::sys::axuielement::{AXUIElement, Error as AxError};
-use crate::sys::cg_ok;
 #[cfg(not(test))]
 use crate::sys::geometry::CGRectExt;
 use crate::sys::mach::mach_get_window_sub_level;
 use crate::sys::process::ProcessSerialNumber;
 use crate::sys::screen::{ScreenInfo, SpaceId};
 use crate::sys::skylight::*;
+use crate::sys::{cg_ok, private_api};
 
 static LAST_WINDOWSERVER_ACTIVITY_US: AtomicU64 = AtomicU64::new(0);
 #[cfg(test)]
@@ -49,7 +51,7 @@ thread_local! {
 }
 
 pub const WINDOWSERVER_QUIET_US: u64 = 350_000;
-#[cfg_attr(test, allow(dead_code))]
+#[cfg_attr(test, allow(dead_code, reason = "the tests replace the window server"))]
 const EFFECTIVELY_INVISIBLE_WINDOW_ALPHA: f32 = 0.01;
 
 #[derive(PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Clone, Copy, Serialize, Deserialize)]
@@ -147,6 +149,9 @@ impl WindowIterator {
 
     /// `flags` controls optional result decoding; bit 0 requests window titles.
     fn new_from_cfarray(cf_numbers: *mut CFArray<CFNumber>, flags: c_int) -> Option<Self> {
+        if !private_api::has_all(private_api::WINDOW_QUERY_BY_ID) {
+            return None;
+        }
         let query = unsafe { SLSWindowQueryWindows(*G_CONNECTION, cf_numbers, flags) };
         if query.is_null() {
             return None;
@@ -159,8 +164,15 @@ impl WindowIterator {
         Self::from_owned_iterator(iter)
     }
 
+    /// None when this macOS lacks any of the iterator functions: a missing one would
+    /// read as a real answer.
     fn from_owned_iterator(iter: *mut CFType) -> Option<Self> {
         if iter.is_null() {
+            return None;
+        }
+        if !private_api::has_all(private_api::WINDOW_ITERATOR) {
+            // SAFETY: the caller hands over its reference to `iter`.
+            unsafe { CFRelease(iter) };
             return None;
         }
         let iterator = Self { iter };
@@ -201,11 +213,11 @@ impl WindowIterator {
     pub fn alpha(&self) -> f32 { unsafe { SLSWindowIteratorGetAlpha(self.iter) } }
 
     #[inline]
-    #[allow(dead_code)]
+    #[allow(dead_code, reason = "iterator accessor kept for debugging")]
     pub fn tags(&self) -> u64 { unsafe { SLSWindowIteratorGetTags(self.iter) } }
 
     #[inline]
-    #[allow(dead_code)]
+    #[allow(dead_code, reason = "iterator accessor kept for debugging")]
     pub fn attributes(&self) -> u64 { unsafe { SLSWindowIteratorGetAttributes(self.iter) } }
 
     #[inline]
@@ -308,6 +320,9 @@ unsafe fn set_window_query_value<T: Type>(query: *mut CFType, key: usize, value:
 
 /// Run a native, server-side window query and return its z-ordered iterator.
 fn window_query_run(filter: &WindowQueryFilter<'_>) -> Option<WindowIterator> {
+    if !private_api::has_all(private_api::WINDOW_QUERY) {
+        return None;
+    }
     let keys = (*WINDOW_QUERY_KEYS)?;
     let uses_explicit_spaces = !filter.spaces.is_empty();
     if (uses_explicit_spaces && keys.spaces == 0)
@@ -362,7 +377,7 @@ fn window_query_run(filter: &WindowQueryFilter<'_>) -> Option<WindowIterator> {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Copy)]
-#[allow(unused)]
+#[allow(unused, reason = "kept for debugging")]
 pub struct WindowServerInfo {
     pub id: WindowServerId,
     pub pid: pid_t,
@@ -683,7 +698,7 @@ pub fn focus_desktop_window(screen: &ScreenInfo) -> bool {
     TEST_DESKTOP_FOCUS_SUCCEEDS.with(std::cell::Cell::get)
 }
 
-#[cfg_attr(test, allow(dead_code))]
+#[cfg_attr(test, allow(dead_code, reason = "the tests replace the window server"))]
 fn window_is_effectively_invisible(alpha: f32, layer: i32) -> bool {
     layer == 0 && alpha <= EFFECTIVELY_INVISIBLE_WINDOW_ALPHA
 }
@@ -727,7 +742,7 @@ fn native_window_is_transient(tags: SLSWindowTags, parent: u32) -> bool {
             ))
 }
 
-#[cfg_attr(test, allow(dead_code))]
+#[cfg_attr(test, allow(dead_code, reason = "the tests replace the window server"))]
 fn window_info_from_query(query: &WindowIterator) -> Option<WindowServerInfo> {
     let layer = query.level();
     if window_is_effectively_invisible(query.alpha(), layer) {
@@ -869,7 +884,7 @@ fn tags_match_app_window_role(tags: SLSWindowTags) -> bool {
 }
 
 /// Returns whether the iterator points at a top-level application window.
-#[cfg_attr(test, allow(dead_code))]
+#[cfg_attr(test, allow(dead_code, reason = "the tests replace the window server"))]
 fn iterator_window_suitable(iterator: *mut CFType) -> bool {
     let tags = iterator_window_tags(iterator);
     let parent_wid = unsafe { SLSWindowIteratorGetParentID(iterator) };
@@ -889,7 +904,10 @@ pub fn space_window_list_for_connection(
 }
 
 /// None means the native query failed, not that the Space contains no windows.
-#[cfg_attr(test, allow(unreachable_code))]
+#[cfg_attr(
+    test,
+    allow(unreachable_code, reason = "the tests replace the window server")
+)]
 pub fn try_space_window_list_for_connection(
     spaces: &[u64],
     owner: u32,
@@ -994,6 +1012,10 @@ pub fn key_focused_window(space: SpaceId) -> Option<WindowId> {
         return None;
     }
 
+    // A Space id of 0 is no Space (`CGSGetActiveSpace` is missing).
+    if space.get() == 0 {
+        return None;
+    }
     let filter = WindowQueryFilter {
         owner,
         spaces: &[space.get()],
@@ -1134,7 +1156,7 @@ pub(crate) fn make_key_window_while(
     wsid: WindowServerId,
     authorized: impl Fn() -> bool,
 ) -> Result<(), CGError> {
-    #[allow(non_upper_case_globals)]
+    #[allow(non_upper_case_globals, reason = "mirrors the Apple constant names")]
     const kCPSUserGenerated: u32 = 0x200;
 
     let mut event1 = [0u8; 0x100];
@@ -1179,7 +1201,7 @@ pub fn allow_hide_mouse() -> Result<(), CGError> {
 
 // fast space switching with no animations
 // credit: https://gist.github.com/amaanq/6991c7054b6c9816fafa9e29814b1509
-#[allow(unsafe_op_in_unsafe_fn)]
+#[allow(unsafe_op_in_unsafe_fn, reason = "FFI body; Brief 5 splits it up")]
 pub unsafe fn switch_space(direction: crate::layout_engine::Direction) {
     unsafe { crate::sys::space_switch::switch_space(direction) };
 }

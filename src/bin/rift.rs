@@ -1,7 +1,9 @@
+// Modified in the Hajarat/rift fork, December 2026: the crash guard, safe mode for startup errors, and the private symbol check.
 use std::future::Future;
 use std::path::PathBuf;
 use std::process;
 use std::sync::Arc;
+use std::time::SystemTime;
 
 use clap::{Parser, Subcommand};
 use objc2::MainThreadMarker;
@@ -20,8 +22,9 @@ use rift_wm::actor::stack_line::StackLine;
 use rift_wm::actor::window_notify as window_notify_actor;
 use rift_wm::actor::wm_controller::{self, WmController};
 use rift_wm::common::config::{Config, config_file, restore_file};
-use rift_wm::common::log;
+use rift_wm::common::crash_guard::{self, CrashGuard, Startup};
 use rift_wm::common::util::execute_startup_commands;
+use rift_wm::common::{PRODUCT_NAME, log};
 use rift_wm::ipc;
 use rift_wm::layout_engine::LayoutEngine;
 use rift_wm::model::tx_store::WindowTxStore;
@@ -34,6 +37,7 @@ use rift_wm::sys::skylight::{
     CGEnableEventStateCombining, CGSEventType, CGSetLocalEventsSuppressionInterval, KnownCGSEvent,
     SLSWindowManagementBridgeSetDelegate,
 };
+use rift_wm::ui::safe_mode::{self, Reason};
 use tokio::join;
 
 embed_plist::embed_info_plist!(concat!(env!("OUT_DIR"), "/Info.plist"));
@@ -75,6 +79,10 @@ struct Cli {
     /// Internal: run only the Settings window, connected to the running daemon.
     #[arg(long, hide = true)]
     settings: bool,
+
+    /// Internal: the Settings page to open first, such as "licenses".
+    #[arg(long, hide = true, requires = "settings")]
+    settings_page: Option<String>,
 
     /// Internal: recover offscreen windows after this daemon PID exits.
     #[arg(long, hide = true)]
@@ -122,7 +130,10 @@ fn main() {
     if opt.settings {
         rift_wm::ui::settings::timing::finish(entry, "entry/argument parsing");
         log::init_logging();
-        rift_wm::ui::settings::process::run(opt.config.unwrap_or_else(config_file));
+        rift_wm::ui::settings::process::run(
+            opt.config.unwrap_or_else(config_file),
+            opt.settings_page,
+        );
     }
 
     if let Some(Commands::Service { service }) = &opt.command {
@@ -142,62 +153,13 @@ fn main() {
         // SAFETY: We are single threaded at this point.
         unsafe { std::env::set_var("RUST_BACKTRACE", "1") };
     }
-    log::init_logging();
-    install_panic_hook();
-
-    let mtm = MainThreadMarker::new().unwrap();
-    {
-        use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy};
-        let app = NSApplication::sharedApplication(mtm);
-        let _ = app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
-        app.finishLaunching();
-        NSApplication::load();
-    }
-
-    unsafe { SLSWindowManagementBridgeSetDelegate(std::ptr::null_mut()) };
-
-    ensure_accessibility_permission();
-    init_window_sub_level_server_port();
-
-    if !displays_have_separate_spaces() {
-        eprintln!(
-            "Rift detected that the macOS setting \"Displays have separate Spaces\" \
-is disabled. Rift currently requires this setting to be enabled. \
-Enable it in System Settings > Desktop & Dock (Mission Control) and restart Rift."
-        );
-        std::process::exit(1);
-    }
-
-    rift_wm::sys::hotkey::refresh_virtual_keymap(mtm);
-
-    let config_path = opt.config.clone().unwrap_or_else(|| config_file());
-    let mut config = match Config::read(&config_path) {
-        Ok(config) => config,
-        Err(error)
-            if error
-                .downcast_ref::<std::io::Error>()
-                .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound)
-                && opt.config.is_none() =>
-        {
-            Config::default()
-        }
-        Err(error) => {
-            eprintln!("Could not read {}: {error}", config_path.display());
+    // A one-shot check: no crash guard and no safe mode, so it leaves no running marker
+    // and a failure prints its error and exits 1.
+    if opt.validate {
+        if let Err(message) = read_config(&opt) {
+            eprintln!("{message}");
             process::exit(1);
         }
-    };
-    let issues = config.validate();
-    if !issues.is_empty() {
-        eprintln!("Invalid configuration in {}:", config_path.display());
-        for issue in issues {
-            eprintln!("  {issue}");
-        }
-        process::exit(1);
-    }
-    config.settings.animate &= !opt.no_animate;
-    config.settings.default_disable |= opt.default_disable;
-
-    if opt.validate {
         let path = restore_file();
         match LayoutEngine::validate_file(path.clone()) {
             Ok(_) => println!("Master file is valid: {}", path.display()),
@@ -208,6 +170,57 @@ Enable it in System Settings > Desktop & Dock (Mission Control) and restart Rift
         }
         process::exit(0);
     }
+
+    log::init_logging();
+    let guard = CrashGuard::default_dir().map(|dir| crash_guard::install(CrashGuard::new(dir)));
+    install_panic_hook();
+    rift_wm::sys::private_api::check_all();
+
+    let mtm = MainThreadMarker::new().unwrap();
+    {
+        use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy};
+        let app = NSApplication::sharedApplication(mtm);
+        let _ = app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
+        app.finishLaunching();
+        NSApplication::load();
+    }
+
+    if let Some(guard) = guard
+        && let Startup::SafeMode { recent_crashes } = crash_guard::start_process(guard)
+    {
+        safe_mode::run(mtm, Reason::RepeatedCrashes { recent_crashes });
+    }
+
+    unsafe { SLSWindowManagementBridgeSetDelegate(std::ptr::null_mut()) };
+
+    if !ensure_accessibility_permission() {
+        start_failed(
+            mtm,
+            format!(
+                "{PRODUCT_NAME} does not have the Accessibility permission. Enable it in System \
+Settings > Privacy & Security > Accessibility, then choose Restart."
+            ),
+        );
+    }
+    init_window_sub_level_server_port();
+
+    if !displays_have_separate_spaces() {
+        start_failed(
+            mtm,
+            format!(
+                "The macOS setting \"Displays have separate Spaces\" is off, and \
+{PRODUCT_NAME} needs it on. Turn it on in System Settings > Desktop & Dock (Mission \
+Control), then choose Restart."
+            ),
+        );
+    }
+
+    rift_wm::sys::hotkey::refresh_virtual_keymap(mtm);
+
+    let config_path = opt.config.clone().unwrap_or_else(config_file);
+    let mut config = read_config(&opt).unwrap_or_else(|message| start_failed(mtm, message));
+    config.settings.animate &= !opt.no_animate;
+    config.settings.default_disable |= opt.default_disable;
 
     let startup_commands = config.settings.run_on_start.clone();
 
@@ -229,8 +242,10 @@ Enable it in System Settings > Desktop & Dock (Mission Control) and restart Rift
         LayoutEngine::new(&config.virtual_workspaces, &config.settings.layout)
     };
     if let Err(error) = layout.finish_loading(&config.virtual_workspaces, &config.settings.layout) {
-        eprintln!("Could not apply workspace settings to restored layout: {error}");
-        process::exit(1);
+        start_failed(
+            mtm,
+            format!("Could not apply workspace settings to restored layout: {error}"),
+        );
     }
     let (input_tx, input_rx) = rift_wm::actor::channel();
     let (menu_tx, menu_rx) = rift_wm::actor::channel();
@@ -263,14 +278,13 @@ Enable it in System Settings > Desktop & Dock (Mission Control) and restart Rift
 
     let server_state = match ipc::run_mach_server(reactor.clone(), config_tx.clone()) {
         Ok(state) => state,
-        Err(err) => {
-            eprintln!("{}", err);
-            process::exit(1);
-        }
+        Err(err) => start_failed(mtm, err.to_string()),
     };
 
-    let _window_recovery =
-        rift_wm::sys::window_recovery::start().expect("could not start window recovery");
+    let _window_recovery = match rift_wm::sys::window_recovery::start() {
+        Ok(recovery) => recovery,
+        Err(error) => start_failed(mtm, format!("Could not start window recovery: {error}")),
+    };
 
     let mach_bridge_rx = broadcast_rx;
 
@@ -437,6 +451,40 @@ Enable it in System Settings > Desktop & Dock (Mission Control) and restart Rift
     });
 }
 
+/// The configuration file, read and checked; the error says what is wrong with it.
+fn read_config(opt: &Cli) -> Result<Config, String> {
+    let config_path = opt.config.clone().unwrap_or_else(config_file);
+    let config = match Config::read(&config_path) {
+        Ok(config) => config,
+        Err(error)
+            if error
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+                && opt.config.is_none() =>
+        {
+            Config::default()
+        }
+        Err(error) => return Err(format!("Could not read {}: {error}", config_path.display())),
+    };
+    let issues = config.validate();
+    if !issues.is_empty() {
+        return Err(format!(
+            "Invalid configuration in {}:\n  {}",
+            config_path.display(),
+            issues.join("\n  ")
+        ));
+    }
+    Ok(config)
+}
+
+/// A startup failure never exits, so launchd does not restart a process that fails
+/// the same way every time: it shows safe mode with the error instead.
+fn start_failed(mtm: MainThreadMarker, message: String) -> ! {
+    eprintln!("{message}");
+    crash_guard::clean_shutdown();
+    safe_mode::run(mtm, Reason::StartupFailed(message))
+}
+
 #[cfg(panic = "unwind")]
 fn install_panic_hook() {
     // Abort on panic instead of propagating panics to the main thread.
@@ -444,6 +492,15 @@ fn install_panic_hook() {
     let original_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         original_hook(info);
+        if let Some(guard) = crash_guard::installed() {
+            let location = info.location().map(ToString::to_string).unwrap_or_default();
+            let message = info.payload_as_str().unwrap_or("non-string panic payload");
+            guard.record_panic(
+                SystemTime::now(),
+                process::id(),
+                &format!("{location}: {message}"),
+            );
+        }
         std::process::abort();
     }));
 }

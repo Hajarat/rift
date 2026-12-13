@@ -1,0 +1,96 @@
+name: fuzz-nightly
+
+# Each fuzz target for 30 minutes every night. A crash opens an issue with the
+# input that caused it (or comments on the open one for that target), and the
+# input is kept as a workflow artifact. Reproduce with:
+#   cargo +nightly fuzz run <target> <file>
+
+on:
+  schedule:
+    - cron: '23 2 * * *'
+  workflow_dispatch:
+    inputs:
+      seconds:
+        description: Seconds per target
+        default: '1800'
+
+permissions:
+  contents: read
+  issues: write
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  fuzz:
+    runs-on: macos-26-intel
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [config, ipc_request, cgevent_data, layout_ops]
+    env:
+      RUSTFLAGS: "-C debuginfo=0"
+      TARGET: ${{ matrix.target }}
+      SECONDS_PER_TARGET: ${{ inputs.seconds || '1800' }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-fuzz
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: fuzz
+      - name: Build the fuzz target
+        run: cargo +nightly fuzz build "$TARGET"
+      - name: Fuzz
+        run: |
+          set -euo pipefail
+          mkdir -p "fuzz/artifacts/$TARGET"
+          "fuzz/target/$(rustc +nightly -vV | sed -n 's/^host: //p')/release/$TARGET" \
+            -artifact_prefix="fuzz/artifacts/$TARGET/" -max_total_time="$SECONDS_PER_TARGET" \
+            -rss_limit_mb=4096 "fuzz/corpus/$TARGET" 2>&1 | tail -200
+      - if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-crash-${{ matrix.target }}
+          path: fuzz/artifacts/${{ matrix.target }}
+          if-no-files-found: ignore
+      - name: Open an issue for the crash
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          input=$(ls -t "fuzz/artifacts/$TARGET"/* 2>/dev/null | head -n 1 || true)
+          title="fuzz: $TARGET crashed"
+          {
+            echo "The nightly fuzz run of \`$TARGET\` failed at $GITHUB_SHA: $RUN_URL"
+            echo
+            if [ -n "$input" ]; then
+              echo "Input \`$(basename "$input")\`, base64:"
+              echo
+              echo '```'
+              head -c 8192 "$input" | base64
+              echo '```'
+              echo
+              echo "Reproduce: decode it to a file, then \`cargo +nightly fuzz run $TARGET <file>\`."
+            else
+              echo "No crash input was written; the run log says why (a build failure, a timeout or out of memory)."
+            fi
+          } > "$RUNNER_TEMP/body.md"
+          if [ "$(gh api "repos/$GITHUB_REPOSITORY" --jq .has_issues)" != true ]; then
+            echo "::warning::Issues are off for $GITHUB_REPOSITORY, so no issue was filed; the input is in the fuzz-crash-$TARGET artifact."
+            cat "$RUNNER_TEMP/body.md"
+            exit 0
+          fi
+          existing=$(gh issue list --state open --search "\"$title\" in:title" --json number,title \
+            --jq ".[] | select(.title == \"$title\") | .number" | head -n 1)
+          if [ -n "$existing" ]; then
+            gh issue comment "$existing" --body-file "$RUNNER_TEMP/body.md"
+          else
+            gh issue create --title "$title" --body-file "$RUNNER_TEMP/body.md"
+          fi

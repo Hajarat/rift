@@ -1,13 +1,38 @@
+# Modified in the Hajarat/rift fork, December 2026: licence fields and the workspace lints.
 [package]
 name = "rift-wm"
 version = "0.9.0"
 edition = "2024"
 build = "build.rs"
+license = "Apache-2.0"
+publish = false
+
+[lints]
+workspace = true
 
 [workspace]
 members = [".", "crates/rift-client", "crates/rift-protocol", "crates/rift-config-derive"]
 resolver = "3"
-exclude = ["cgs"]
+exclude = ["cgs", "fuzz"]
+
+# The crash bar (foundation spec, appendix C). Each "warn" lint is counted by
+# scripts/ratchet.sh against lint-baseline.toml, so its count can only fall; it
+# becomes "deny" once that count reaches 0.
+[workspace.lints.clippy]
+unwrap_used = "warn"
+expect_used = "warn"
+panic = "warn"
+todo = "deny"
+unimplemented = "deny"
+unreachable = "warn"
+undocumented_unsafe_blocks = "warn"
+multiple_unsafe_ops_per_block = "warn"
+allow_attributes_without_reason = "deny"
+
+[workspace.lints.rust]
+# Each crate's sys module allows it; everywhere else it is ratcheted down to 0.
+unsafe_code = "warn"
+unsafe_op_in_unsafe_fn = "deny"
 
 [[bin]]
 name = "rift"
@@ -74,7 +99,7 @@ block2 = { version = "0.6.2", default-features = false, features = ["alloc"] }
 clap = { version = "4.5.4", features = ["derive"] }
 dirs = "6.0.0"
 dispatchr = { git = "https://github.com/drewcrawford/dispatchr" }
-nix = { version = "0.30.1", features = ["process", "user"] }
+nix = { version = "0.30.1", features = ["process", "signal", "user"] }
 objc2 = { version = "0.6.2", default-features = false, features = ["exception"] }
 objc2-app-kit = { version = "0.3.2", default-features = false, features = [
 	"NSAlert",
@@ -202,6 +227,10 @@ rustc-hash = "2.1.1"
 rift-client = { path = "crates/rift-client" }
 rift-protocol = { path = "crates/rift-protocol" }
 multitouch = "0.3.4"
+
+[build-dependencies]
+# build.rs turns the cargo-about report into the Settings > Licenses list.
+serde_json = "1.0.145"
 
 [dev-dependencies]
 pretty_assertions = "1.4.0"
