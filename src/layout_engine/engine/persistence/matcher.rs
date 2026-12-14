@@ -169,9 +169,7 @@ impl LayoutEngine {
         if workspace.last_focused() == Some(window) {
             workspace.set_last_focused(None);
         }
-        if self.floating.last_focus() == Some(window) {
-            self.floating.set_last_focus(None);
-        }
+        self.forget_dropped_floating_focus();
     }
 
     pub(super) fn discard_saved_windows(&mut self, windows: Vec<WindowId>) -> usize {

@@ -1301,6 +1301,7 @@ impl WindowStore {
         if let Some(claim) = self.windows.get_mut(&window_id).and_then(|r| r.claim.as_mut()) {
             return claim.workspace.replace(assignment);
         }
+        self.departed.remove(&window_id);
         let old = self.windows.get(&window_id).and_then(|record| record.workspace);
         if old == Some(assignment) {
             return old;
@@ -1394,6 +1395,9 @@ impl WindowStore {
         }
         self.transfer_persistent_window_metadata(from, to);
         self.remove_window(from);
+        // `from` lives on as `to`, so neither id is a departed window.
+        self.departed.remove(&from);
+        self.departed.remove(&to);
     }
 
     fn transfer_persistent_window_metadata(&mut self, from: WindowId, to: WindowId) {
@@ -1588,6 +1592,12 @@ impl WindowStore {
         for record in self.native_fullscreen_records_by_original_window.values_mut() {
             if record.workspace == Some(old) {
                 record.workspace = replacement;
+            }
+        }
+        self.departed.retain(|_, workspace| *workspace != old || replacement.is_some());
+        for workspace in self.departed.values_mut().filter(|workspace| **workspace == old) {
+            if let Some(id) = replacement {
+                *workspace = id;
             }
         }
         for wid in self.claims.values().flatten() {

@@ -187,10 +187,15 @@ impl LayoutEngine {
         self.persistence.pending.retain(|window, _| window.pid != pid);
     }
 
-    /// The floating window focused last can name a saved window until it matches; one dropped
-    /// with its workspace is no longer there to return to.
     pub(super) fn forget_persisted_workspace(&mut self, workspace: VirtualWorkspaceId) {
         self.persistence.pending.retain(|_, saved| saved.workspace != workspace);
+        self.forget_dropped_floating_focus();
+    }
+
+    /// The floating window focused last can name a saved window until it matches; one dropped
+    /// from the saved windows is no longer there to return to. A live floating window with the
+    /// same id keeps it.
+    fn forget_dropped_floating_focus(&mut self) {
         if let Some(window) = self.floating.last_focus()
             && !self.floating.is_floating(window)
             && !self.persistence.pending.contains_key(&window)

@@ -224,6 +224,7 @@ impl LayoutEngine {
                 self.discard_saved_window(window, previous);
             }
         }
+        self.forget_dropped_floating_focus();
 
         let mut report = RestoreReport {
             workspaces_replaced: mappings.len(),

@@ -3030,4 +3030,351 @@ workspace_rules = [{ workspace = 0, layout = "floating",
             );
         }
     }
+
+    /// Verify-10 blockers 1–8 (the verifier's redteam/round10 repros), with their assertions.
+    mod verify_10_config_repros {
+        use serde_json::json;
+
+        use super::{rename, set_workspace_display, set_workspace_layout};
+        use crate::common::config::*;
+
+        fn save_sheet(rows: &str, change: impl FnOnce(&mut ConfigSource)) -> String {
+            let text = format!(
+                "[settings]\n[keys]\n[virtual_workspaces]\nmode='global'\ndefault_workspace_count=2\nworkspace_names=['one','two']\nworkspace_rules=[\n{rows}\n]\n"
+            );
+            let doc = ConfigDocument::parse(&text).unwrap();
+            let mut draft = doc.source().unwrap();
+            change(&mut draft);
+            let incoming = serde_json::from_value(serde_json::to_value(&draft).unwrap()).unwrap();
+            let edited = doc
+                .edited(|s| {
+                    *s = incoming;
+                    Ok(())
+                })
+                .unwrap();
+            let saved = edited.document.to_string();
+            assert!(
+                ConfigDocument::parse(&saved).unwrap().source().unwrap() == draft,
+                "meaning changed: {saved}"
+            );
+            saved
+        }
+
+        #[test]
+        fn redteam_r10_rename_and_pick_keeps_third_rule() {
+            let rows = "  {workspace='one',layout='bsp'},\n  {workspace='one',layout='scrolling'},\n  # third, untouched\n  {workspace=0,layout='traditional'},\n  {workspace=0,layout='scrolling'},";
+            let saved = save_sheet(rows, |s| {
+                rename(s, 0, "scratch".into());
+                set_workspace_layout(s, 0, Some(LayoutMode::MasterStack));
+            });
+            let rules = toml::from_str::<toml::Value>(&saved).unwrap();
+            assert_eq!(
+                rules["virtual_workspaces"]["workspace_rules"][2]["layout"].as_str(),
+                Some("traditional"),
+                "third rule moved: {saved}"
+            );
+            assert!(
+                saved.contains("  # third, untouched\n  {workspace=0,layout='traditional'},"),
+                "lost third rule's text: {saved}"
+            );
+        }
+
+        #[test]
+        fn redteam_r10_clear_and_readd_display_keeps_second_rule() {
+            let rows = "  {workspace=0,layout='bsp',display='right'},\n  # second, untouched\n  {workspace=0,layout='traditional'},\n  {workspace='one',layout='stack'},\n  {workspace='one',display='left'},";
+            let saved = save_sheet(rows, |s| {
+                set_workspace_display(s, 0, vec![]);
+                set_workspace_display(s, 0, vec!["left".into()]);
+            });
+            let rules = toml::from_str::<toml::Value>(&saved).unwrap();
+            assert_eq!(
+                rules["virtual_workspaces"]["workspace_rules"][1]["layout"].as_str(),
+                Some("traditional"),
+                "second rule moved: {saved}"
+            );
+        }
+
+        #[test]
+        fn redteam_r10_set_names_list_is_not_an_existing_rule() {
+            let text = "virtual_workspaces = ['global',true,2,true,true,false,false,false,false,['one','floating'],0,false,[],[]]\n[settings]\n[keys]\n";
+            let mut doc = ConfigDocument::parse(text).unwrap();
+            assert!(removed_layout_warnings(text).is_empty());
+            let value = json!([
+                "global",
+                true,
+                2,
+                true,
+                true,
+                false,
+                false,
+                false,
+                false,
+                ["one", "two"],
+                0,
+                false,
+                [],
+                [["one", "floating"]]
+            ]);
+            assert!(
+                doc.set("virtual_workspaces", &value).is_err(),
+                "added the first removed layout to a clean config: {doc}"
+            );
+        }
+
+        #[test]
+        fn redteam_r10_set_moves_removed_enum_to_other_workspace() {
+            let mut accepted = vec![];
+            for name in ["traditional", "stack", "floating"] {
+                for empty in ["{}", "[]"] {
+                    let text = format!(
+                        "virtual_workspaces = ['global',true,2,true,true,false,false,false,false,['one','two'],0,false,[],[[0,{{{name}={empty}}}]]]\n[settings]\n[keys]\n"
+                    );
+                    let mut doc = ConfigDocument::parse(&text).unwrap();
+                    let mut replacement =
+                        serde_json::to_value(toml::from_str::<toml::Value>(&text).unwrap())
+                            .unwrap()["virtual_workspaces"]
+                            .clone();
+                    replacement[13][0][0] = json!(1);
+                    if doc.set("virtual_workspaces", &replacement).is_ok() {
+                        accepted.push(format!("{name}={empty}: {doc}"));
+                    }
+                }
+            }
+            assert!(accepted.is_empty(), "moved from 0 to 1: {accepted:?}");
+        }
+
+        #[test]
+        fn redteam_r10_ipc_controls() {
+            let doc = ConfigDocument::parse("settings.layout.mode='bsp'\n[keys]\n").unwrap();
+            let original = serde_json::to_value(doc.source().unwrap()).unwrap();
+            let mut count = 0;
+            for name in ["traditional", "stack", "floating", "scrolling"] {
+                for value in [json!(name), json!({(name):null})] {
+                    for rules in [json!([[0, value]]), json!([{"workspace":0,"layout":value}])] {
+                        let mut candidate = original.clone();
+                        candidate["virtual_workspaces"]["workspace_rules"] = rules;
+                        assert_eq!(
+                            serde_json::from_value::<ConfigSource>(candidate).is_ok(),
+                            name == "scrolling",
+                            "rule {value}"
+                        );
+                        count += 1;
+                    }
+                    if name != "floating" {
+                        let mut candidate = original.clone();
+                        candidate["settings"]["layout"]["mode"] = value.clone();
+                        assert_eq!(
+                            serde_json::from_value::<ConfigSource>(candidate).is_ok(),
+                            name == "scrolling",
+                            "mode {value}"
+                        );
+                        count += 1;
+                    }
+                }
+            }
+            assert_eq!(count, 22);
+        }
+
+        #[test]
+        fn redteam_r10_warning_start_lines() {
+            let mut bad = vec![];
+            for (s, expected) in [
+                ("'stack'", 1),
+                ("\"stack\"", 1),
+                ("'''\nstack'''", 2),
+                ("\"\"\"\r\nstack\"\"\"", 2),
+                ("\"\"\"\\\n   stack\"\"\"", 2),
+                ("\"\"\"\nst\\\n  ack\"\"\"", 2),
+                ("\"\"\"\r\nsta\\u0063k\"\"\"", 2),
+                ("\"\"\"\\\n\n  \\u0073tack\"\"\"", 3),
+            ] {
+                let text = format!("settings.layout.mode={s}\n[keys]\n");
+                Config::parse_validated(&text).unwrap();
+                let warnings = removed_layout_warnings(&text);
+                if warnings.len() != 1 || !warnings[0].starts_with(&format!("line {expected}:")) {
+                    bad.push(format!("{s:?}: expected line {expected}, got {warnings:?}"));
+                }
+            }
+            assert!(bad.is_empty(), "{}", bad.join("\n"));
+        }
+
+        // Round 11 check (the implementer's): of two tied pairings, the edit that keeps its
+        // workspace wins, so a deleted rule's removed name never moves onto another workspace.
+        #[test]
+        fn removing_a_rule_never_moves_its_removed_name_to_another_rule() {
+            let rows =
+                "  {workspace=0,layout='stack'},\n  {workspace=1,layout='bsp',display='left'},";
+            let saved = save_sheet(rows, |s| {
+                set_workspace_layout(s, 0, None);
+                set_workspace_display(s, 1, vec![]);
+            });
+            assert!(!saved.contains("stack"), "the stack name moved: {saved}");
+        }
+    }
+
+    /// Verify-10 blockers 2–6, shared with origin/main's harness, with their assertions.
+    mod verify_10_shared_repros {
+        use serde_json::json;
+
+        use super::{set_workspace_display, set_workspace_layout};
+        use crate::common::config::*;
+
+        fn positional(names: &str, rules: &str) -> ConfigDocument {
+            let text = format!(
+                "virtual_workspaces = ['global',true,2,true,true,false,false,false,false,[{names}],0,false,[],[{rules}]]\n[settings]\n[keys]\n"
+            );
+            ConfigDocument::parse(&text).unwrap()
+        }
+
+        fn written(doc: &ConfigDocument) -> toml::Value {
+            let text = doc.to_string();
+            let reloaded = ConfigDocument::parse(&text).unwrap();
+            assert!(reloaded.source().unwrap() == doc.source().unwrap());
+            toml::from_str(&text).unwrap()
+        }
+
+        #[test]
+        fn redteam_r10_set_non_layout_values() {
+            let mut rejected = vec![];
+            for (key, value) in [
+                ("virtual_workspaces.workspace_names", json!(["stack", "two"])),
+                (
+                    "virtual_workspaces.workspace_rules",
+                    json!([{"workspace":0,"display":"floating"}]),
+                ),
+                (
+                    "virtual_workspaces.app_rules",
+                    json!([{"app_name":"traditional"}]),
+                ),
+            ] {
+                let mut doc =
+                    ConfigDocument::parse("settings.layout.mode='traditional'\n[keys]\n").unwrap();
+                if let Err(e) = doc.set(key, &value) {
+                    rejected.push(format!("{key}={value}: {e}"));
+                }
+            }
+            assert!(rejected.is_empty(), "unrelated changes rejected: {rejected:?}");
+        }
+
+        #[test]
+        fn redteam_r10_set_sibling_without_moving_layout() {
+            let mut doc = ConfigDocument::parse("settings.layout.mode='stack'\n[keys]\n").unwrap();
+            doc.set(
+                "settings.layout",
+                &json!({"mode":"stack","exit_fullscreen_on_move_focus":true}),
+            )
+            .expect("mode is unchanged in the same place");
+            assert_eq!(
+                written(&doc)["settings"]["layout"]["mode"].as_str(),
+                Some("stack")
+            );
+        }
+
+        #[test]
+        fn redteam_r10_set_changes_only_the_other_workspace() {
+            let mut doc = ConfigDocument::parse("[settings]\n[keys]\n[virtual_workspaces]\nworkspace_rules=[[0,'traditional'],[1,'master_stack']]\n").unwrap();
+            doc.set(
+                "virtual_workspaces.workspace_rules",
+                &json!([[0, "traditional"], [1, "scrolling"]]),
+            )
+            .expect("first rule unchanged");
+        }
+
+        #[test]
+        fn redteam_r10_set_delete_obsolete_stack_option() {
+            let mut doc = ConfigDocument::parse("[settings.layout.stack]\nwindow_insertion_point='end_of_tree'\n[keys]\n[virtual_workspaces]\nworkspace_rules=[[0,'traditional']]\n").unwrap();
+            doc.set("settings.layout.stack.window_insertion_point", &json!(null))
+                .expect("remove obsolete option without setting any layout");
+            assert!(!doc.to_string().contains("window_insertion_point"));
+        }
+
+        #[test]
+        fn redteam_r10_set_empty_kept_stack_table() {
+            let mut doc = ConfigDocument::parse(
+                "[settings]\n[keys]\n[virtual_workspaces]\nworkspace_rules=[[0,'traditional']]\n",
+            )
+            .unwrap();
+            doc.set("settings.layout.stack", &json!({}))
+                .expect("the shared stack settings table was not removed");
+        }
+
+        #[test]
+        fn redteam_r10_positional_mixed_pick() {
+            // The entire outer positional container is rewritten. No layout on workspace 0 should move.
+            let mut doc = positional("'one','two'", "[0,'bsp'],[0,{stack=[]}],[1,'master_stack']");
+            doc.update(|s| set_workspace_layout(s, 1, Some(LayoutMode::Scrolling))).unwrap();
+            let v = written(&doc);
+            let rules = &v["virtual_workspaces"]["workspace_rules"];
+            assert_eq!(
+                rules[0]["layout"].as_str(),
+                Some("bsp"),
+                "unrelated layouts swapped: {rules}"
+            );
+            assert!(
+                rules[1]["layout"].get("stack").is_some()
+                    || rules[1]["layout"].as_str() == Some("stack")
+            );
+        }
+
+        #[test]
+        fn redteam_r10_positional_reset_to_equal() {
+            let mut doc = positional("'one','two'", "[0,'bsp','left'],[0,'traditional']");
+            doc.update(|s| set_workspace_display(s, 0, vec![])).unwrap();
+            let v = written(&doc);
+            let rules = &v["virtual_workspaces"]["workspace_rules"];
+            assert_eq!(
+                rules[1]["layout"].as_str(),
+                Some("traditional"),
+                "untouched rule moved: {rules}"
+            );
+        }
+
+        #[test]
+        fn redteam_r10_positional_workspace_names_are_not_rules() {
+            let mut doc = positional("'one','stack'", "['one','bsp'],[1,'scrolling']");
+            doc.update(|s| set_workspace_layout(s, 1, Some(LayoutMode::MasterStack)))
+                .unwrap();
+            let v = written(&doc);
+            let rules = &v["virtual_workspaces"]["workspace_rules"];
+            assert_eq!(
+                rules[0]["layout"].as_str(),
+                Some("bsp"),
+                "invented legacy layout: {rules}"
+            );
+        }
+
+        #[test]
+        fn redteam_r10_positional_option_next_to_mode() {
+            let text = "settings=[true,0.3,60.0,'linear',false,false,false,false,'top-to-bottom','Fn',true,[],{mode='stack'}]\n[keys]\n";
+            let mut doc = ConfigDocument::parse(text).unwrap();
+            doc.update(|s| s.settings.layout.exit_fullscreen_on_move_focus = true).unwrap();
+            let v = written(&doc);
+            assert_eq!(
+                v["settings"]["layout"]["mode"].as_str(),
+                Some("stack"),
+                "only exit_fullscreen_on_move_focus changed"
+            );
+        }
+
+        // Round 11 check (the implementer's): a rule the edit changes is written as edited, even
+        // where the container kept the other rules' removed names.
+        #[test]
+        fn positional_edit_of_a_rule_with_a_removed_name_keeps_the_edit() {
+            let doc = positional("'one','two'", "[0,'traditional'],[1,'stack']");
+            let mut draft = doc.source().unwrap();
+            set_workspace_display(&mut draft, 0, vec!["left".into()]);
+            let edited = doc
+                .edited(|s| {
+                    *s = draft.clone();
+                    Ok(())
+                })
+                .unwrap();
+            assert!(edited.document.source().unwrap() == draft, "{}", edited.document);
+            assert!(
+                edited.document.to_string().contains("stack"),
+                "{}",
+                edited.document
+            );
+        }
+    }
 }

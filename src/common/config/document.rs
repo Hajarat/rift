@@ -81,12 +81,13 @@ impl ConfigDocument {
         edit(&mut source)?;
         let after = toml::Value::try_from(&source)?;
         let mut document = self.clone();
+        let written = super::parse::written(&self.to_string());
         patch(
             document.document.as_table_mut(),
-            before.as_table().unwrap(),
-            after.as_table().unwrap(),
+            (before.as_table().unwrap(), after.as_table().unwrap()),
             "",
             None,
+            &written,
         )?;
         // Omitted defaults and legacy aliases are resolved from the patched document.
         let config = document.runtime()?;
@@ -150,12 +151,17 @@ impl ConfigDocument {
     }
 }
 
+/// Writes the edit from `before` to `after` into `table`; `written` is what reading the config
+/// met, for parts an edit leaves alone.
 fn patch(
     table: &mut dyn TableLike,
-    before: &toml::map::Map<String, toml::Value>,
-    after: &toml::map::Map<String, toml::Value>,
+    (before, after): (
+        &toml::map::Map<String, toml::Value>,
+        &toml::map::Map<String, toml::Value>,
+    ),
     path: &str,
     position: Option<isize>,
+    written: &super::legacy::Written,
 ) -> anyhow::Result<()> {
     for key in before.keys().chain(after.keys().filter(|key| !before.contains_key(*key))) {
         if before.get(key) == after.get(key) {
@@ -204,24 +210,26 @@ fn patch(
                 let empty = toml::map::Map::new();
                 patch(
                     child,
-                    before.get(key).and_then(toml::Value::as_table).unwrap_or(&empty),
-                    new_table,
+                    (
+                        before.get(key).and_then(toml::Value::as_table).unwrap_or(&empty),
+                        new_table,
+                    ),
                     &if path.is_empty() {
                         key.clone()
                     } else {
                         format!("{path}.{key}")
                     },
                     child_position,
+                    written,
                 )?;
                 continue;
             }
         }
         let mut value = new.serialize(toml_edit::ser::ValueSerializer::new())?;
         if new.is_table()
-            && let Some(old) =
-                table.get(actual).and_then(Item::as_value).filter(|old| old.is_array())
+            && table.get(actual).and_then(Item::as_value).is_some_and(|old| old.is_array())
         {
-            super::legacy::keep_removed_names(old, before.get(key), new, &mut value);
+            super::legacy::keep_removed_names(written, before.get(key), new, &mut value);
         }
         if let Some(array) = value.as_array_mut() {
             // Rules written as an array of tables are matched against their own text too, so
@@ -286,7 +294,13 @@ fn patch(
                             before.remove("floating");
                         }
                     }
-                    patch(&mut updated, &before, new_rule, "workspace_rules", None)?;
+                    patch(
+                        &mut updated,
+                        (&before, new_rule),
+                        "workspace_rules",
+                        None,
+                        written,
+                    )?;
                     *element = toml_edit::Value::InlineTable(updated);
                 } else if matches!(
                     key.as_str(),
@@ -338,44 +352,64 @@ fn patch(
 /// Pairs each new workspace rule with the old rule it keeps or edits, in order, so rules an edit
 /// leaves alone keep their own text and place. An edit changes rules in place, removes them or
 /// adds them; it never reorders them. So the pairing is the order-keeping one with the most
-/// unchanged rules, then the most edited rules, then the most properties the edited ones still
-/// have, then the fewest changed properties. A rule counts as edited when it keeps its
-/// selector, or keeps everything else; a selector naming the same workspace by the old and new
-/// `names` (a rename) is kept. Among equal pairings a rule pairs with the first rule it can, so
-/// of equal old rules the first keeps its text where it was.
+/// unchanged rules, then the most edited rules, then the most edited rules that keep their
+/// workspace, then the most properties the edited ones still have, then the fewest changed
+/// properties. A rule keeps its workspace when its selector is the same, or names the same
+/// workspace after that workspace's rename by the old and new `names`; one that keeps it and
+/// everything else is unchanged. A rule counts as edited when it keeps its workspace, or keeps
+/// everything else. Among equal pairings a rule pairs with the first rule it can, so of equal
+/// old rules the first keeps its text where it was.
 pub(super) fn pair_rules(
     old: &[toml::Value],
     new: &[toml::Value],
     names: [Option<Vec<toml::Value>>; 2],
 ) -> Vec<Option<usize>> {
-    // (unchanged rules, edited rules, properties the edited ones still have, minus the
-    // properties they change), compared in order.
-    type Score = (usize, usize, usize, isize);
-    let add = |(a, b, c, d): Score, (w, x, y, z): Score| (a + w, b + x, c + y, d + z);
-    let index = |selector: Option<&toml::Value>, names: &Option<Vec<toml::Value>>| match selector {
-        Some(toml::Value::String(_)) => names.as_ref()?.iter().position(|n| Some(n) == selector),
-        Some(toml::Value::Integer(index)) => usize::try_from(*index).ok(),
-        _ => None,
+    // (unchanged rules, edited rules, edited rules keeping their workspace, properties the
+    // edited ones still have, minus the properties they change), compared in order.
+    type Score = (usize, usize, usize, usize, isize);
+    let add = |(a, b, c, d, e): Score, (v, w, x, y, z): Score| (a + v, b + w, c + x, d + y, e + z);
+    // The workspace a renamed name selected, by its old name and its new name or index.
+    let renamed = |before: Option<&toml::Value>, after: Option<&toml::Value>| {
+        let (Some(old_names), Some(new_names)) = (&names[0], &names[1]) else {
+            return false;
+        };
+        let Some(index) = old_names.iter().position(|name| Some(name) == before) else {
+            return false;
+        };
+        let new_name = new_names.get(index);
+        new_name != old_names.get(index)
+            && (after == new_name
+                || after.and_then(toml::Value::as_integer) == i64::try_from(index).ok())
     };
     let score = |old: &toml::Value, new: &toml::Value| -> Option<Score> {
         if old == new {
-            return Some((1, 0, 0, 0));
+            return Some((1, 0, 0, 0, 0));
         }
         let (old, new) = (old.as_table()?, new.as_table()?);
         let (before, after) = (old.get("workspace"), new.get("workspace"));
-        let same_workspace = before == after
-            || index(before, &names[0]).is_some_and(|i| Some(i) == index(after, &names[1]));
+        let same_workspace = before == after || renamed(before, after);
         let changed: Vec<&String> = old
             .keys()
             .chain(new.keys().filter(|key| !old.contains_key(*key)))
             .filter(|key| old.get(*key) != new.get(*key))
             .filter(|key| !(*key == "workspace" && same_workspace))
             .collect();
+        if changed.is_empty() {
+            return Some((1, 0, 0, 0, 0));
+        }
         let kept = old.keys().filter(|key| new.contains_key(*key)).count();
-        (same_workspace || changed.len() == 1).then(|| (0, 1, kept, -(changed.len() as isize)))
+        (same_workspace || changed.len() == 1).then(|| {
+            (
+                0,
+                1,
+                usize::from(same_workspace),
+                kept,
+                -(changed.len() as isize),
+            )
+        })
     };
     // The best score for old[i..] against new[j..].
-    let mut best = vec![vec![(0, 0, 0, 0); new.len() + 1]; old.len() + 1];
+    let mut best = vec![vec![(0, 0, 0, 0, 0); new.len() + 1]; old.len() + 1];
     for i in (0..old.len()).rev() {
         for j in (0..new.len()).rev() {
             let skip = best[i + 1][j].max(best[i][j + 1]);

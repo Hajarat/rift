@@ -395,8 +395,8 @@ enum Found {
 #[derive(Debug)]
 struct RemovedLayout {
     path: Vec<Segment>,
-    /// Where the layout's name sits: `path`, or below it when the rewrite replaces more.
-    name_at: Vec<Segment>,
+    /// The removed name, as it reads.
+    name: String,
     found: Found,
     warning: String,
 }
@@ -404,7 +404,7 @@ struct RemovedLayout {
 /// The warnings a config's removed layouts raise, one per place, each naming its line where the
 /// text shows one: a positional container hides where its parts are.
 pub fn removed_layout_warnings(text: &str) -> Vec<String> {
-    let mut unplaced = parse_source(text).map(|(_, translated)| translated).unwrap_or_default();
+    let mut unplaced = written(text).translated;
     let mut warnings = Vec::new();
     for found in find_removed_layouts(text) {
         if let Found::Read(kind) = found.found
@@ -432,88 +432,63 @@ pub(super) fn layout_name(item: &toml_edit::Item) -> Option<&str> {
 }
 
 /// What `config set` says when its edit of `key`, from `before` to `after`, sets a layout the cut
-/// removed.
+/// removed: a removed name written for something that had none, or another one, before.
 pub(super) fn removed_layout_set_at(before: &str, after: &str, key: &str) -> Option<String> {
-    let parts: Vec<&str> = key.split('.').collect();
-    let refusal = super::legacy::refusal(key);
-    let placed = find_removed_layouts(after).into_iter().any(|found| {
-        let matches = |(segment, part): (&Segment, &&str)| match segment {
-            Segment::Key(name) => name == part,
-            Segment::Index(index) => index.to_string() == *part,
-        };
-        // A removed layout's own settings stay settable and removable: they are only ignored.
-        let names_layout =
-            !matches!(found.found, Found::Read(translated) if !translated.names_layout());
-        names_layout && found.name_at.iter().zip(&parts).all(matches)
-    });
-    // A name inside a positional container has no place in the text, so each removed name the
-    // config writes after the edit is compared with where it was written before: one in a new
-    // place, or in place of another, is one the edit set.
-    let reads_layout =
-        parse_source(after).is_ok_and(|(_, read)| read.iter().any(|name| name.names_layout()));
-    let mut written = removed_names_written(before);
-    let moved = reads_layout
-        && removed_names_written(after).into_iter().any(|name| {
-            match written.iter().position(|w| *w == name) {
-                Some(index) => {
-                    written.swap_remove(index);
-                    false
-                }
-                None => true,
+    let mut held = removed_names_written(before);
+    let set = removed_names_written(after).into_iter().any(|name| {
+        match held.iter().position(|held| *held == name) {
+            Some(index) => {
+                held.swap_remove(index);
+                false
             }
-        });
-    (placed || moved).then_some(refusal)
+            None => true,
+        }
+    });
+    set.then(|| super::legacy::refusal(key))
 }
 
-/// Each removed layout name a config writes, with where it is written: its path in tables, or
-/// inside an array (a positional container or rule) the whole array element that holds it, so
-/// a name moved to another rule or written in place of another is not the one the config held.
+/// Each removed layout name a config writes, with what it is written for: a workspace rule's
+/// workspace as written, `settings.layout.mode`, or a key binding's place. Reading the config
+/// says which rule or mode it is, whatever container or spelling holds it; so a name moved to
+/// another workspace, or written in place of another, is not one the config held, and the
+/// rest of an edited container is.
 pub(super) fn removed_names_written(text: &str) -> Vec<String> {
-    fn is_removed(name: &str) -> bool { name == "floating" || REMOVED_LAYOUTS.contains(&name) }
-    fn named(value: &toml::Value) -> Option<&str> {
-        match value {
-            toml::Value::String(name) => Some(name),
-            toml::Value::Table(table) if table.len() == 1 => {
-                let (name, inner) = table.iter().next()?;
-                let empty = inner.as_table().is_some_and(toml::Table::is_empty)
-                    || inner.as_array().is_some_and(Vec::is_empty);
-                empty.then_some(name)
-            }
-            _ => None,
+    let written = written(text);
+    let rules = written.rules.iter().filter_map(|rule| {
+        let (workspace, layout) = legacy::rule_parts(rule);
+        let name = legacy::removed_name(layout?)?;
+        Some(format!(
+            "workspace rule for {} names {name}",
+            workspace.map_or_else(String::new, ToString::to_string)
+        ))
+    });
+    let mode = (written.mode.as_ref().and_then(legacy::removed_name))
+        .map(|name| format!("settings.layout.mode names {name}"));
+    let bindings = find_removed_layouts(text).into_iter().filter_map(|found| {
+        matches!(found.found, Found::Binding { .. })
+            .then(|| format!("{:?} names {}", found.path, found.name))
+    });
+    rules.chain(mode).chain(bindings).collect()
+}
+
+/// Where a string's first character is in its text `raw`: after the opening delimiter, the
+/// newline that can follow a multi-line one's, and a basic string's line-ending backslashes.
+fn content_start(raw: &str) -> usize {
+    let (mut at, basic) = if raw.starts_with("\"\"\"") || raw.starts_with("'''") {
+        let after = &raw[3..];
+        let newline = ["\r\n", "\n"].into_iter().find(|newline| after.starts_with(newline));
+        (3 + newline.map_or(0, str::len), raw.starts_with('"'))
+    } else {
+        (1, raw.starts_with('"'))
+    };
+    while basic && let Some(escaped) = raw[at..].strip_prefix('\\') {
+        let blank = escaped.trim_start_matches([' ', '\t']);
+        if !blank.starts_with(['\n', '\r']) {
+            break;
         }
+        at = raw.len() - blank.trim_start_matches([' ', '\t', '\n', '\r']).len();
     }
-    fn walk(value: &toml::Value, path: &str, element: Option<&toml::Value>, out: &mut Vec<String>) {
-        if let Some(name) = named(value).filter(|name| is_removed(name)) {
-            out.push(match element {
-                Some(element) if !std::ptr::eq(element, value) => format!("{name} in {element}"),
-                _ => format!("{name} at {path}"),
-            });
-            return;
-        }
-        match value {
-            toml::Value::Table(table) => {
-                for (key, inner) in table {
-                    walk(inner, &format!("{path}.{key}"), element, out);
-                }
-            }
-            toml::Value::Array(items) => {
-                for (index, inner) in items.iter().enumerate() {
-                    let holder = if inner.is_table() || inner.is_array() {
-                        Some(inner)
-                    } else {
-                        element
-                    };
-                    walk(inner, &format!("{path}[{index}]"), holder, out);
-                }
-            }
-            _ => {}
-        }
-    }
-    let mut out = Vec::new();
-    if let Ok(value) = toml::from_str::<toml::Value>(text) {
-        walk(&value, "", None, &mut out);
-    }
-    out
+    at
 }
 
 fn find_removed_layouts(text: &str) -> Vec<RemovedLayout> {
@@ -532,8 +507,8 @@ fn find_removed_layouts(text: &str) -> Vec<RemovedLayout> {
         // A multi-line string's name can start lines below its opening delimiter.
         let name_at = |span: std::ops::Range<usize>| {
             item.as_str()
-                .and_then(|name| text.get(span.clone())?.find(name))
-                .map_or(span.start, |offset| span.start + offset)
+                .and_then(|_| text.get(span.clone()))
+                .map_or(span.start, |raw| span.start + content_start(raw))
         };
         name_key
             .map(|span| span.start)
@@ -545,13 +520,12 @@ fn find_removed_layouts(text: &str) -> Vec<RemovedLayout> {
     let key = |name: &str| Segment::Key(name.into());
     let mut found = Vec::new();
     let mut push = |path: Vec<Segment>,
-                    below: &[Segment],
                     kind,
                     (item, key): (&toml_edit::Item, Option<&toml_edit::Key>),
                     message: String| {
         found.push(RemovedLayout {
-            name_at: path.iter().chain(below).cloned().collect(),
             path,
+            name: layout_name(item).unwrap_or_default().to_owned(),
             found: kind,
             warning: format!("{}: {message}", line(item, key)),
         });
@@ -565,7 +539,6 @@ fn find_removed_layouts(text: &str) -> Vec<RemovedLayout> {
         if name == "floating" {
             push(
                 path,
-                &[],
                 Found::Read(Translated::FloatingDefault),
                 (mode, None),
                 Translated::FloatingDefault.warning().into(),
@@ -573,7 +546,6 @@ fn find_removed_layouts(text: &str) -> Vec<RemovedLayout> {
         } else if REMOVED_LAYOUTS.contains(&name) {
             push(
                 path,
-                &[],
                 Found::Read(Translated::Mode),
                 (mode, None),
                 format!("the {name} layout was removed; settings.layout.mode uses \"bsp\""),
@@ -586,7 +558,7 @@ fn find_removed_layouts(text: &str) -> Vec<RemovedLayout> {
         .and_then(|layout| layout.get_key_value("traditional"))
     {
         let path = vec![key("settings"), key("layout"), key("traditional")];
-        push(path, &[], Found::Read(Translated::Traditional), (table, Some(name)), "[settings.layout.traditional] belongs to the removed traditional layout and is ignored".into());
+        push(path, Found::Read(Translated::Traditional), (table, Some(name)), "[settings.layout.traditional] belongs to the removed traditional layout and is ignored".into());
     }
     if let Some(point) = layout
         .and_then(|layout| layout.get("stack"))
@@ -600,7 +572,6 @@ fn find_removed_layouts(text: &str) -> Vec<RemovedLayout> {
         ];
         push(
             path,
-            &[],
             Found::Read(Translated::InsertionPoint),
             (point, None),
             Translated::InsertionPoint.warning().into(),
@@ -634,7 +605,6 @@ fn find_removed_layouts(text: &str) -> Vec<RemovedLayout> {
                 };
                 push(
                     path,
-                    &[layout_at],
                     Found::Read(Translated::FloatingRule),
                     (layout, None),
                     message.into(),
@@ -644,7 +614,6 @@ fn find_removed_layouts(text: &str) -> Vec<RemovedLayout> {
                 path.push(layout_at);
                 push(
                     path,
-                    &[],
                     Found::Read(Translated::Rule),
                     (layout, None),
                     format!("the {name} layout was removed; this workspace rule uses \"bsp\""),
@@ -693,7 +662,6 @@ fn find_removed_layouts(text: &str) -> Vec<RemovedLayout> {
                 if name == "floating" {
                     push(
                         path,
-                        &[key("set_workspace_layout"), mode_at],
                         Found::Binding { floating: true },
                         (mode, None),
                         format!(
@@ -705,7 +673,6 @@ fn find_removed_layouts(text: &str) -> Vec<RemovedLayout> {
                     path.extend([key("set_workspace_layout"), mode_at]);
                     push(
                         path,
-                        &[],
                         Found::Binding { floating: false },
                         (mode, None),
                         format!(
@@ -774,7 +741,7 @@ pub(super) fn parse_config_file(buf: &str) -> Result<ConfigSource, toml::de::Err
 }
 
 /// The editable source, and the removed names reading it translated.
-fn parse_source(buf: &str) -> Result<(ConfigSource, Vec<Translated>), toml::de::Error> {
+fn parse_source(buf: &str) -> Result<(ConfigSource, legacy::Written), toml::de::Error> {
     let mut document = toml::from_str::<toml::Value>(buf)?;
     migrate_legacy_resize_bindings(&mut document);
     migrate_legacy_window_snapping(&mut document);
@@ -784,7 +751,7 @@ fn parse_source(buf: &str) -> Result<(ConfigSource, Vec<Translated>), toml::de::
         .get("virtual_workspaces")
         .and_then(|workspaces| workspaces.get("workspace_names"))
         .is_some();
-    let (source, translated) = legacy::recording(|| document.try_into::<ConfigSource>());
+    let (source, written) = legacy::recording(|| document.try_into::<ConfigSource>());
     let mut source = source?;
     // Built-in names follow the configured count. Explicit lists must still be
     // validated as written, including lists identical to the built-in defaults.
@@ -794,5 +761,10 @@ fn parse_source(buf: &str) -> Result<(ConfigSource, Vec<Translated>), toml::de::
             .workspace_names
             .truncate(source.virtual_workspaces.default_workspace_count);
     }
-    Ok((source, translated))
+    Ok((source, written))
+}
+
+/// What reading the config met, for an edit to keep as written.
+pub(super) fn written(buf: &str) -> legacy::Written {
+    parse_source(buf).map(|(_, written)| written).unwrap_or_default()
 }

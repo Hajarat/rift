@@ -61,8 +61,40 @@ impl Translated {
     }
 }
 
+/// What reading a config file met: the removed names it translated, and the parts an edit must
+/// write back as they were written, each as written.
+#[derive(Default, Debug)]
+pub(super) struct Written {
+    /// Each removed name or setting translated, in reading order.
+    pub(super) translated: Vec<Translated>,
+    /// Each workspace rule, in order.
+    pub(super) rules: Vec<toml::Value>,
+    /// `settings.layout.mode`.
+    pub(super) mode: Option<toml::Value>,
+}
+
 thread_local! {
-    static LOG: RefCell<Option<Vec<Translated>>> = const { RefCell::new(None) };
+    static LOG: RefCell<Option<Written>> = const { RefCell::new(None) };
+}
+
+/// Notes what reading a config file met; elsewhere nothing is kept.
+fn record(note: impl FnOnce(&mut Written)) { LOG.with(|log| log.borrow_mut().as_mut().map(note)); }
+
+/// Whether a config file is being read: its values are TOML, and are noted as written.
+fn reading_file() -> bool { LOG.with(|log| log.borrow().is_some()) }
+
+/// Reads `T`, noting what a config file wrote for it.
+fn from_written<'de, T: serde::de::DeserializeOwned, D: Deserializer<'de>>(
+    deserializer: D,
+    note: impl FnOnce(&mut Written, toml::Value),
+) -> Result<T, D::Error> {
+    if !reading_file() {
+        return T::deserialize(deserializer);
+    }
+    let written = toml::Value::deserialize(deserializer)?;
+    let value = T::deserialize(written.clone()).map_err(serde::de::Error::custom)?;
+    record(|log| note(log, written));
+    Ok(value)
 }
 
 /// Records a translation while a config file is read. Anywhere else (Settings' source over IPC,
@@ -71,7 +103,7 @@ thread_local! {
 fn note<E: serde::de::Error>(translated: Translated) -> Result<(), E> {
     LOG.with(|log| match log.borrow_mut().as_mut() {
         Some(log) => {
-            log.push(translated);
+            log.translated.push(translated);
             Ok(())
         }
         None if translated.kept() => Ok(()),
@@ -91,12 +123,28 @@ pub(super) fn refusal(what: &str) -> String {
     )
 }
 
-/// Runs `read` and returns what it translated, in reading order.
-pub(super) fn recording<T>(read: impl FnOnce() -> T) -> (T, Vec<Translated>) {
-    let outer = LOG.with(|log| log.replace(Some(Vec::new())));
+/// Runs `read` and returns what it met.
+pub(super) fn recording<T>(read: impl FnOnce() -> T) -> (T, Written) {
+    let outer = LOG.with(|log| log.replace(Some(Written::default())));
     let value = read();
-    let translated = LOG.with(|log| log.replace(outer)).unwrap_or_default();
-    (value, translated)
+    let written = LOG.with(|log| log.replace(outer)).unwrap_or_default();
+    (value, written)
+}
+
+/// The removed layout a written layout value names (`"stack"`, `{ stack = {} }`, …).
+pub(super) fn removed_name(written: &toml::Value) -> Option<String> {
+    let layout = ConfigLayout::deserialize(written.clone())
+        .ok()
+        .filter(|layout| layout.removed())?;
+    toml::Value::try_from(layout).ok()?.as_str().map(str::to_owned)
+}
+
+/// A written rule's workspace and layout, either spelling.
+pub(super) fn rule_parts(rule: &toml::Value) -> (Option<&toml::Value>, Option<&toml::Value>) {
+    match rule {
+        toml::Value::Array(fields) => (fields.first(), fields.get(1)),
+        rule => (rule.get("workspace"), rule.get("layout")),
+    }
 }
 
 /// A layout name as a config may write it.
@@ -159,7 +207,7 @@ impl From<LayoutMode> for ConfigLayout {
 pub(super) struct LayoutWire {
     #[serde(flatten)]
     base: BaseLayoutSettings,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "written_mode")]
     mode: ConfigLayout,
     #[serde(default)]
     exit_fullscreen_on_move_focus: bool,
@@ -219,6 +267,11 @@ impl From<LayoutSettings> for LayoutWire {
     }
 }
 
+/// `settings.layout.mode`, noted as written.
+fn written_mode<'de, D: Deserializer<'de>>(deserializer: D) -> Result<ConfigLayout, D::Error> {
+    from_written(deserializer, |log, written| log.mode = Some(written))
+}
+
 /// The removed traditional layout's table, so a config that names it still has its values
 /// checked.
 #[derive(Deserialize)]
@@ -251,7 +304,7 @@ pub(super) fn stack_base<'de, D: Deserializer<'de>>(
 #[serde_with::serde_as]
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields, expecting = "struct WorkspaceLayoutRule")]
-pub(super) struct ConfigRule {
+struct RuleFields {
     workspace: WorkspaceSelector,
     #[serde(default)]
     layout: Option<ConfigLayout>,
@@ -262,10 +315,19 @@ pub(super) struct ConfigRule {
     floating: Option<bool>,
 }
 
+/// A workspace rule, noted as written.
+pub(super) struct ConfigRule(RuleFields);
+
+impl<'de> Deserialize<'de> for ConfigRule {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        from_written(deserializer, |log, written| log.rules.push(written)).map(ConfigRule)
+    }
+}
+
 impl TryFrom<ConfigRule> for WorkspaceLayoutRule {
     type Error = serde::de::value::Error;
 
-    fn try_from(rule: ConfigRule) -> Result<Self, Self::Error> {
+    fn try_from(ConfigRule(rule): ConfigRule) -> Result<Self, Self::Error> {
         let (layout, floating) = match rule.layout {
             Some(written) => match written.layout(Translated::Rule)? {
                 Some(layout) => (Some(layout), rule.floating),
@@ -286,59 +348,38 @@ impl TryFrom<ConfigRule> for WorkspaceLayoutRule {
 }
 
 /// A positional container that an edit writes again as a table (`value`, from the edited
-/// `after`) keeps the removed layout names of the parts the edit leaves alone: each rule read
-/// the same as before, and `settings.layout.mode` when the layout settings are unchanged.
+/// `after`) keeps the removed layout names of the parts the edit leaves alone, as `written` (the
+/// config before the edit) has them: each rule the edit pairs with itself unchanged, and
+/// `settings.layout.mode` while the mode is unchanged.
 pub(super) fn keep_removed_names(
-    old: &toml_edit::Value,
+    written: &Written,
     before: Option<&toml::Value>,
     after: &toml::Value,
     value: &mut toml_edit::Value,
 ) {
-    let Some(raw) = toml::from_str::<toml::Table>(&format!("v = {old}"))
-        .ok()
-        .and_then(|mut table| table.remove("v"))
-    else {
-        return;
-    };
     let Some(value) = value.as_inline_table_mut() else {
         return;
     };
-    // Rules written with a removed name: what each reads as, and the rule as written, as a table.
-    let mut written: Vec<(toml::Value, toml::Value)> = Vec::new();
-    let mut layout_mode = None;
-    let mut walk = vec![&raw];
-    while let Some(node) = walk.pop() {
-        match node {
-            toml::Value::Array(items) => {
-                for item in items {
-                    if let Some(rule) = written_rule(item) {
-                        written.push(rule);
-                    } else {
-                        walk.push(item);
-                    }
-                }
-            }
-            toml::Value::Table(table) => {
-                if let Some(mode) = table.get("mode").filter(|mode| {
-                    ConfigLayout::deserialize((*mode).clone()).is_ok_and(ConfigLayout::removed)
-                }) {
-                    layout_mode = Some(mode.clone());
-                }
-                walk.extend(table.values());
-            }
-            _ => {}
-        }
-    }
     let as_value =
-        |value: &toml::Value| value.serialize(toml_edit::ser::ValueSerializer::new()).ok();
-    if let (Some(rules), Some(new_rules)) = (
-        after.get("workspace_rules").and_then(toml::Value::as_array),
+        |written: &toml::Value| written.serialize(toml_edit::ser::ValueSerializer::new()).ok();
+    let rules = |table: Option<&toml::Value>| {
+        table?.get("workspace_rules").and_then(toml::Value::as_array).cloned()
+    };
+    let names = |table: Option<&toml::Value>| {
+        table?.get("workspace_names").and_then(toml::Value::as_array).cloned()
+    };
+    if let (Some(old), Some(new), Some(slots)) = (
+        rules(before),
+        rules(Some(after)),
         value.get_mut("workspace_rules").and_then(toml_edit::Value::as_array_mut),
     ) {
-        for (index, rule) in rules.iter().enumerate() {
-            if let Some(at) = written.iter().position(|(read, _)| read == rule)
-                && let Some(table) = as_value(&written.remove(at).1)
-                && let Some(slot) = new_rules.get_mut(index)
+        let paired = super::document::pair_rules(&old, &new, [names(before), names(Some(after))]);
+        for (index, paired) in paired.into_iter().enumerate() {
+            if let Some(old_index) = paired.filter(|&old_index| old[old_index] == new[index])
+                && let Some(rule) = written.rules.get(old_index)
+                && rule_parts(rule).1.and_then(removed_name).is_some()
+                && let Some(table) = as_value(&rule_table(rule))
+                && let Some(slot) = slots.get_mut(index)
             {
                 let decor = slot.decor().clone();
                 *slot = table;
@@ -346,26 +387,21 @@ pub(super) fn keep_removed_names(
             }
         }
     }
-    if let Some(mode) = layout_mode
-        && before.and_then(|before| before.get("layout")) == after.get("layout")
+    let mode = |table: Option<&toml::Value>| table?.get("layout")?.get("mode").cloned();
+    if let Some(written_mode) = written.mode.as_ref().filter(|mode| removed_name(mode).is_some())
+        && before.is_some()
+        && mode(before) == mode(Some(after))
         && let Some(layout) =
             value.get_mut("layout").and_then(toml_edit::Value::as_inline_table_mut)
-        && let Some(mode) = as_value(&mode)
+        && let Some(written_mode) = as_value(written_mode)
     {
-        layout.insert("mode", mode);
+        layout.insert("mode", written_mode);
     }
 }
 
-/// A rule written with a removed layout name: what it reads as, and the rule as a table.
-fn written_rule(item: &toml::Value) -> Option<(toml::Value, toml::Value)> {
-    let (rule, _) = recording(|| ConfigRule::deserialize(item.clone()));
-    let rule = rule.ok()?;
-    if !rule.layout.is_some_and(ConfigLayout::removed) {
-        return None;
-    }
-    let (read, _) = recording(|| WorkspaceLayoutRule::try_from(rule));
-    let read = toml::Value::try_from(read.ok()?).ok()?;
-    let table = match item {
+/// A written rule as a table: a positional rule's fields by name.
+fn rule_table(rule: &toml::Value) -> toml::Value {
+    match rule {
         toml::Value::Array(fields) => toml::Value::Table(
             ["workspace", "layout", "display", "floating"]
                 .into_iter()
@@ -373,7 +409,6 @@ fn written_rule(item: &toml::Value) -> Option<(toml::Value, toml::Value)> {
                 .map(|(name, field)| (name.to_owned(), field.clone()))
                 .collect(),
         ),
-        table => table.clone(),
-    };
-    Some((read, table))
+        rule => rule.clone(),
+    }
 }
