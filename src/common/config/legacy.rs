@@ -391,21 +391,20 @@ pub(super) fn keep_removed_names(
             }
         }
     }
+    let Some(layout) = value.get_mut("layout").and_then(toml_edit::Value::as_inline_table_mut)
+    else {
+        return;
+    };
     let mode = |table: Option<&toml::Value>| table?.get("layout")?.get("mode").cloned();
     if let Some(written_mode) = written.mode.as_ref().filter(|mode| removed_name(mode).is_some())
         && before.is_some()
         && mode(before) == mode(Some(after))
-        && let Some(layout) =
-            value.get_mut("layout").and_then(toml_edit::Value::as_inline_table_mut)
         && let Some(written_mode) = as_value(written_mode)
     {
         layout.insert("mode", written_mode);
     }
     // The ignored traditional table is not in the source: it stays as the file had it.
-    if let Some(traditional) = written.traditional.as_ref().and_then(as_value)
-        && let Some(layout) =
-            value.get_mut("layout").and_then(toml_edit::Value::as_inline_table_mut)
-    {
+    if let Some(traditional) = written.traditional.as_ref().and_then(as_value) {
         layout.insert("traditional", traditional);
     }
 }

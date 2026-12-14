@@ -26,6 +26,15 @@ pub struct HeldLayoutSystem {
 }
 
 impl HeldLayoutSystem {
+    pub fn new(insertion: WindowInsertionPoint) -> Self {
+        Self {
+            groups: GroupLayouts::default(),
+            insertion,
+        }
+    }
+
+    pub fn insertion_point(&self) -> WindowInsertionPoint { self.insertion }
+
     pub fn set_window_insertion_point(&mut self, point: WindowInsertionPoint) {
         self.insertion = point;
     }
@@ -46,15 +55,13 @@ impl HeldLayoutSystem {
         if self.groups.contains_window(layout, window) {
             return;
         }
-        let root = self.groups.root(layout);
+        // The tree is flat: every window is a child of the root.
         let anchor = (self.insertion == WindowInsertionPoint::NextToSelection)
             .then(|| self.groups.focused_leaf(layout))
-            .flatten()
-            .map(|(node, _)| node)
-            .filter(|node| node.parent(self.groups.map()) == Some(root));
+            .flatten();
         let node = self.groups.tree.insert(match anchor {
-            Some(anchor) => Placement::After(anchor),
-            None => Placement::Back(root),
+            Some((anchor, _)) => Placement::After(anchor),
+            None => Placement::Back(self.groups.root(layout)),
         });
         self.groups
             .tree
@@ -127,11 +134,7 @@ impl LayoutSystem for HeldLayoutSystem {
             WindowChange::Remove(window) | WindowChange::RemoveAndRebalance(window) => {
                 self.groups.remove_window(window);
             }
-            WindowChange::Replace(from, to) => {
-                if from != to {
-                    self.groups.replace_window(from, to);
-                }
-            }
+            WindowChange::Replace(from, to) => self.groups.replace_window(from, to),
             WindowChange::CloseApp(pid) => self.groups.close_app(pid),
             WindowChange::Resize { .. } => {}
         }

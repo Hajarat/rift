@@ -163,23 +163,25 @@ fn patch(
     position: Option<isize>,
     written: &super::legacy::Written,
 ) -> anyhow::Result<()> {
-    // A keymap only renamed keeps its text: commands read as another name (stack as bsp) stay
-    // as written.
-    let renamed: Vec<(String, Item)> = (after.iter())
-        .filter(|(key, _)| path == "binding_modes" && !before.contains_key(*key))
-        .filter_map(|(key, new)| {
-            let (old, _) = before.iter().find(|(old, value)| {
-                !after.contains_key(*old) && *value == new && new.is_table()
-            })?;
-            Some((key.clone(), table.get(old)?.as_table()?.clone().into()))
-        })
-        .collect();
+    // A keymap only renamed keeps its text, inline or not: commands read as another name (stack
+    // as bsp) stay as written.
+    let mut renamed: std::collections::HashMap<String, Item> = std::collections::HashMap::new();
+    if path == "binding_modes" {
+        for (key, new) in after.iter().filter(|(key, _)| !before.contains_key(*key)) {
+            if let Some((old, _)) =
+                before.iter().find(|(old, value)| !after.contains_key(*old) && *value == new)
+                && let Some(item) = table.get(old)
+            {
+                renamed.insert(key.clone(), item.clone());
+            }
+        }
+    }
     for key in before.keys().chain(after.keys().filter(|key| !before.contains_key(*key))) {
         if before.get(key) == after.get(key) {
             continue;
         }
-        if let Some((_, item)) = renamed.iter().find(|(new, _)| new == key) {
-            table.insert(key, item.clone());
+        if let Some(item) = renamed.remove(key) {
+            table.insert(key, item);
             continue;
         }
         // Supported legacy spelling must not leave two competing values behind.
@@ -373,7 +375,7 @@ fn patch(
 /// leaves alone keep their own text and place. An edit changes rules in place, removes them or
 /// adds them; it never reorders them, nor moves a rule to another workspace (as on main, a rule
 /// given another workspace is a new one). So the pairing is the order-keeping one with the most
-/// rules kept or edited, then the most unchanged, then the most properties the edited ones still
+/// unchanged rules, then the most edited rules, then the most properties the edited ones still
 /// have, then the fewest changed properties. A rule keeps its workspace when its selector is the
 /// same, or names the same workspace after that workspace's rename by the old and new `names`.
 /// Among equal pairings a rule pairs with the last old rule it can, so of equal old rules the one
@@ -383,8 +385,8 @@ pub(super) fn pair_rules(
     new: &[toml::Value],
     names: [Option<Vec<toml::Value>>; 2],
 ) -> Vec<Option<usize>> {
-    // (rules kept or edited, unchanged rules, properties the edited ones still have, minus the
-    // properties they change), compared in order.
+    // (unchanged rules, edited rules, properties the edited ones still have, minus the properties
+    // they change), compared in order.
     type Score = (usize, usize, usize, isize);
     let add = |(a, b, c, d): Score, (w, x, y, z): Score| (a + w, b + x, c + y, d + z);
     // The workspace a renamed name selected, by its old name and its new name or index.
@@ -402,7 +404,7 @@ pub(super) fn pair_rules(
     };
     let score = |old: &toml::Value, new: &toml::Value| -> Option<Score> {
         if old == new {
-            return Some((1, 1, 0, 0));
+            return Some((1, 0, 0, 0));
         }
         let (old, new) = (old.as_table()?, new.as_table()?);
         let (before, after) = (old.get("workspace"), new.get("workspace"));
@@ -413,10 +415,10 @@ pub(super) fn pair_rules(
             .filter(|key| *key != "workspace" && old.get(*key) != new.get(*key))
             .count();
         if changed == 0 {
-            return Some((1, 1, 0, 0));
+            return Some((1, 0, 0, 0));
         }
         let kept = old.keys().filter(|key| new.contains_key(*key)).count();
-        Some((1, 0, kept, -(changed as isize)))
+        Some((0, 1, kept, -(changed as isize)))
     };
     // The best score for old[i..] against new[j..].
     let mut best = vec![vec![(0, 0, 0, 0); new.len() + 1]; old.len() + 1];
@@ -432,11 +434,12 @@ pub(super) fn pair_rules(
     let mut matched = vec![None; new.len()];
     let (mut i, mut j) = (0, 0);
     while i < old.len() && j < new.len() {
-        if score(&old[i], &new[j]).is_some_and(|s| best[i][j] == add(best[i + 1][j + 1], s)) {
+        if best[i][j] == best[i + 1][j] {
+            i += 1;
+        } else if score(&old[i], &new[j]).is_some_and(|s| best[i][j] == add(best[i + 1][j + 1], s))
+        {
             matched[j] = Some(i);
             (i, j) = (i + 1, j + 1);
-        } else if best[i + 1][j] >= best[i][j + 1] {
-            i += 1;
         } else {
             j += 1;
         }

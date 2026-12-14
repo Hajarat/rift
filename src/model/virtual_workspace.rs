@@ -284,24 +284,6 @@ impl VirtualWorkspace {
         self.layout_state.replace(&mut self.layout_system)
     }
 
-    /// An empty system to hold a floating workspace's windows, untiled. It takes windows in
-    /// the order they are added until `apply_layout_settings` sets its insertion point.
-    pub(crate) fn held_layout_system() -> LayoutSystemKind {
-        let mut system = systems::HeldLayoutSystem::default();
-        system.set_window_insertion_point(crate::common::config::WindowInsertionPoint::EndOfTree);
-        system.into()
-    }
-
-    pub(crate) fn replace_layout_mode(
-        &mut self,
-        mode: LayoutMode,
-        settings: &LayoutSettings,
-    ) -> LayoutId {
-        self.layout_mode = mode;
-        self.layout_system = Self::create_layout_system(mode, settings);
-        self.layout_state.replace(&mut self.layout_system)
-    }
-
     pub fn layout_mode(&self) -> LayoutMode { self.layout_mode }
 
     pub fn create_layout_system(mode: LayoutMode, settings: &LayoutSettings) -> LayoutSystemKind {
@@ -2366,8 +2348,11 @@ mod tests {
             transient_ws
         ));
 
-        manager[migrated_ws]
-            .replace_layout_mode(LayoutMode::MasterStack, &LayoutSettings::default());
+        manager[migrated_ws].layout_mode = LayoutMode::MasterStack;
+        manager[migrated_ws].replace_layout_system(VirtualWorkspace::create_layout_system(
+            LayoutMode::MasterStack,
+            &LayoutSettings::default(),
+        ));
         manager[migrated_ws].ensure_layout_for_size(CGSize::new(1200.0, 800.0));
         let first = manager[migrated_ws].active_layout();
         manager[migrated_ws].ensure_layout_for_size(CGSize::new(1600.0, 1000.0));

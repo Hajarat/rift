@@ -836,7 +836,7 @@ mod tests {
 }
 
 /// A stale save, a reload and a Settings save around removed layout names: the verifier's
-/// round-11 check with its assertions as written.
+/// check with its assertions as written.
 #[cfg(test)]
 mod verify_11_actor_repros {
     use serde_json::json;
@@ -844,11 +844,8 @@ mod verify_11_actor_repros {
     use super::*;
 
     /// A save over a file changed on disk is refused; after a reload, only the names the file holds
-
     /// can be set again.
-
     #[test]
-
     fn stale_save_reload_and_unsaved_draft() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");

@@ -6369,8 +6369,8 @@ mod verify_10_floating_repros {
     }
 }
 
-/// Floating workspaces: membership, order, focus and restore. The verifier's round-11 checks with
-/// their assertions as written.
+/// Floating workspaces: membership, order, focus and restore. The verifier's checks with their
+/// assertions as written.
 #[cfg(test)]
 mod verify_11_floating_repros {
     use rift_protocol::WindowClaimFlags;
@@ -6500,13 +6500,9 @@ mod verify_11_floating_repros {
     }
 
     fn unique_tmp(name: &str) -> std::path::PathBuf {
-        std::env::temp_dir().join(format!("rift_r11_c_{name}_{}.ron", std::process::id()))
+        std::env::temp_dir().join(format!("rift_floating_repro_{name}_{}.ron", std::process::id()))
     }
 
-    // -------------------------------------------------------------------------
-    // Bug 1: Tiling, query, stack-tab, fullscreen, and drag-preview entry points
-    // treat a floating workspace's held layout_system as a live tiling layout.
-    // -------------------------------------------------------------------------
     /// Tiling queries on a floating workspace find nothing: it holds its windows untiled.
     #[test]
     fn a_floating_workspace_answers_tiling_queries_with_nothing() {
@@ -6514,8 +6510,8 @@ mod verify_11_floating_repros {
         let (w1, w2) = (win(1, 1), win(1, 2));
         let gaps = GapSettings::default();
 
-        // 1a) BSP floating workspace: calculate_layout and inactive workspace_frames return exact 720x900 tiles;
-        // source_move_neighbors and drop_preview_frame treat floating windows as tiled targets.
+        // A bsp workspace that floats: no tiles from calculate_layout or workspace_frames, and no
+        // tiled targets for moves or drop previews.
         let mut eng =
             LayoutEngine::new(&VirtualWorkspaceSettings::default(), &ls_for(LayoutMode::Bsp));
         let mut st = WindowStore::default();
@@ -6580,7 +6576,7 @@ mod verify_11_floating_repros {
             failures.push("drop_preview_frame returned Some on floating ws");
         }
 
-        // 1b) Scrolling floating workspace: logical_window_frames and layout_specific_animate_settings leak scrolling.
+        // A scrolling workspace that floats: no scrolling frames or animation settings.
         let mut eng_sc = LayoutEngine::new(
             &VirtualWorkspaceSettings::default(),
             &ls_for(LayoutMode::Scrolling),
@@ -6630,7 +6626,7 @@ mod verify_11_floating_repros {
         let mut frames = HashMap::default();
         frames.insert(s1, screen());
 
-        // 1c) Tiled fullscreen before flag on must not survive as fullscreen on a floating workspace.
+        // A tiled fullscreen window is not fullscreen once its workspace floats.
         let mut eng =
             LayoutEngine::new(&VirtualWorkspaceSettings::default(), &ls_for(LayoutMode::Bsp));
         let mut st = WindowStore::default();
@@ -6674,7 +6670,7 @@ mod verify_11_floating_repros {
             failures.push("stale tiled fullscreen stayed true after flag on");
         }
 
-        // 1d) Stacked master_stack before flag on must not keep publishing stack-tab group containers.
+        // A stacked master_stack publishes no stack-tab groups once its workspace floats.
         let mut eng_ms = LayoutEngine::new(
             &VirtualWorkspaceSettings::default(),
             &ls_for(LayoutMode::MasterStack),
@@ -6733,10 +6729,6 @@ mod verify_11_floating_repros {
         assert!(failures.is_empty(), "{failures:?}");
     }
 
-    // -------------------------------------------------------------------------
-    // Bug 2: handle_command & WindowResized execute tiling/scrolling/master_stack/tab
-    // commands against a floating workspace's held layout_system.
-    // -------------------------------------------------------------------------
     /// Tiling commands on a floating workspace change no layout and report no change.
     #[test]
     fn tiling_commands_leave_a_floating_workspace_alone() {
@@ -6745,7 +6737,7 @@ mod verify_11_floating_repros {
         let mut frames = HashMap::default();
         frames.insert(s1, screen());
 
-        // 2a) ToggleFocusFloating on a floating workspace steals focus to hidden tree selection & raises all windows.
+        // ToggleFocusFloating on a floating workspace moves no focus and raises nothing.
         let mut eng =
             LayoutEngine::new(&VirtualWorkspaceSettings::default(), &ls_for(LayoutMode::Bsp));
         let mut st = WindowStore::default();
@@ -6789,7 +6781,7 @@ mod verify_11_floating_repros {
             ));
         }
 
-        // 2b) Scrolling commands on a floating scrolling workspace emit boundary_hit, focus_window, changed=true.
+        // Scrolling commands on a floating scrolling workspace hit no boundary and change nothing.
         let mut eng_sc = LayoutEngine::new(
             &VirtualWorkspaceSettings::default(),
             &ls_for(LayoutMode::Scrolling),
@@ -6849,7 +6841,7 @@ mod verify_11_floating_repros {
             ));
         }
 
-        // 2c) MasterStack rotation & MoveStackTab on a floating master_stack workspace return changed=true.
+        // master_stack rotation and MoveStackTab on a floating master_stack workspace change nothing.
         let mut eng_ms = LayoutEngine::new(
             &VirtualWorkspaceSettings::default(),
             &ls_for(LayoutMode::MasterStack),
@@ -6982,10 +6974,6 @@ mod verify_11_floating_repros {
         );
     }
 
-    // -------------------------------------------------------------------------
-    // Bug 3: restore_layout wipes layout_system.inactive without sitting_out,
-    // breaking space_with_window / WindowRemoved / unminimise WindowAdded parity.
-    // -------------------------------------------------------------------------
     /// restore_layout keeps a minimised hand float sitting out, as on origin/main.
     #[test]
     fn restore_layout_keeps_a_minimised_hand_float_sitting_out() {
@@ -7152,10 +7140,6 @@ mod verify_11_floating_repros {
         );
     }
 
-    // -------------------------------------------------------------------------
-    // Bug 4: PerDisplay remap_space leaves minimized windows violating the
-    // floating-reasons invariant in BOTH directions (round-11 regression).
-    // -------------------------------------------------------------------------
     /// A minimised window remapped between a floating and a tiled workspace floats as its new
     /// workspace says, both ways.
     #[test]
@@ -7165,8 +7149,8 @@ mod verify_11_floating_repros {
         let mut vws = VirtualWorkspaceSettings::default();
         vws.mode = WorkspaceMode::PerDisplay;
 
-        // 4a) Floating ws_new -> Tiled ws_old: minimized flag-only float becomes (true, false, false) on tiled ws,
-        // and saving + restarting promotes it permanently to by_hand=true!
+        // Floating to tiled: a minimised window that floated only for the flag tiles, and keeps
+        // tiling through a save and restart.
         let mut eng = LayoutEngine::new(&vws, &ls_for(LayoutMode::Bsp));
         let mut st = WindowStore::default();
         expose(&mut eng, &mut st, &[s1, s2]);
@@ -7200,7 +7184,7 @@ mod verify_11_floating_repros {
             ));
         }
 
-        // 4b) Tiled ws_new -> Floating ws_old: minimized tile stays non-floating on floating ws!
+        // Tiled to floating: a minimised tile floats on the floating workspace.
         let mut eng2 = LayoutEngine::new(&vws, &ls_for(LayoutMode::Bsp));
         let mut st2 = WindowStore::default();
         expose(&mut eng2, &mut st2, &[s1, s2]);
@@ -7232,9 +7216,6 @@ mod verify_11_floating_repros {
         assert!(failures.is_empty(), "{failures:?}");
     }
 
-    // -------------------------------------------------------------------------
-    // Bug 5: sitting_out misses claimed & dormant pending windows.
-    // -------------------------------------------------------------------------
     /// A claimed window keeps sitting out when its workspace stops floating.
     #[test]
     fn flag_off_keeps_a_claimed_window_sitting_out() {
@@ -7348,11 +7329,6 @@ mod verify_11_floating_repros {
         );
     }
 
-    // -------------------------------------------------------------------------
-    // Bug 6: VirtualWorkspace.float_order goes stale across close, app close,
-    // move-out-and-back, tab replacement, and restore_layout; SetWorkspaceLayout
-    // from floating master_stack reverses order.
-    // -------------------------------------------------------------------------
     /// A floating workspace's order follows closes, moves, relaunches and tab replacements, as on
     /// origin/main.
     #[test]
@@ -7360,7 +7336,7 @@ mod verify_11_floating_repros {
         let s1 = SpaceId::new(10);
         let (w1, w2, w3, w4) = (win(1, 1), win(1, 2), win(2, 1), win(2, 2));
 
-        // 6a) Move out and back
+        // A move out and back.
         let mut eng =
             LayoutEngine::new(&VirtualWorkspaceSettings::default(), &ls_for(LayoutMode::Bsp));
         let mut st = WindowStore::default();
@@ -7412,7 +7388,7 @@ mod verify_11_floating_repros {
             failures.push(format!("move-out-back got {got_a:?}, want [{w2:?}, {w1:?}]"));
         }
 
-        // 6b) Close focused w1, open w4
+        // The focused w1 closes and w4 opens.
         let mut eng2 =
             LayoutEngine::new(&VirtualWorkspaceSettings::default(), &ls_for(LayoutMode::Bsp));
         let mut st2 = WindowStore::default();
@@ -7473,7 +7449,7 @@ mod verify_11_floating_repros {
             ));
         }
 
-        // 6c) AppClosed + relaunch with reused WindowId
+        // The app closes and relaunches, reusing a WindowId.
         let mut eng3 =
             LayoutEngine::new(&VirtualWorkspaceSettings::default(), &ls_for(LayoutMode::Bsp));
         let mut st3 = WindowStore::default();
@@ -7523,7 +7499,7 @@ mod verify_11_floating_repros {
             ));
         }
 
-        // 6d) Native tab replacement (transfer_persistent_window_identity)
+        // A native tab replaces a window (transfer_persistent_window_identity).
         let mut eng4 =
             LayoutEngine::new(&VirtualWorkspaceSettings::default(), &ls_for(LayoutMode::Bsp));
         let mut st4 = WindowStore::default();
@@ -7614,7 +7590,7 @@ mod verify_11_floating_repros {
         );
         let _ = eng_save.handle_event(&mut st_save, LayoutEvent::WindowFocused(s1, w2));
         let _ = do_layout(&mut eng_save, &st_save, s1);
-        let tmp = unique_tmp("restore_stale_float_order");
+        let tmp = unique_tmp("restore_floating_order");
         eng_save.save_current_layout(tmp.clone(), &st_save, Some(s1)).unwrap();
 
         let mut eng =
@@ -7731,10 +7707,6 @@ mod verify_11_floating_repros {
         );
     }
 
-    // -------------------------------------------------------------------------
-    // Bug 7: resolve_locations strips every window from a saved floating workspace's
-    // layout_system, losing saved tree order & breaking startup-restored minimized membership.
-    // -------------------------------------------------------------------------
     /// A saved floating workspace keeps its order through a restore.
     #[test]
     fn a_saved_floating_workspace_keeps_its_order_through_restore() {
@@ -7879,15 +7851,6 @@ mod verify_11_floating_repros {
         );
     }
 
-    // -------------------------------------------------------------------------
-    // Bug 8: Scoped restore_layout ID collision calls global
-    // transfer_persistent_window_identity, corrupting untouched workspaces and leaking trees.
-    // -------------------------------------------------------------------------
-
-    // -------------------------------------------------------------------------
-    // Bug 9: calculate_layout_with_groups places a detached rule float on a
-    // floating workspace after WindowRemovedPreserveFloating.
-    // -------------------------------------------------------------------------
     /// A detached rule float on a floating workspace gets no frame until it is observed there.
     #[test]
     fn calculate_layout_places_no_detached_rule_float_on_a_floating_workspace() {
@@ -7925,11 +7888,6 @@ mod verify_11_floating_repros {
         );
     }
 
-    // -------------------------------------------------------------------------
-    // Bug 10: set_workspace_floating(ws, true), relocate_window_to_workspace,
-    // and forget_dropped_floating_focus leave last_floating_focus naming a
-    // floating-workspace window.
-    // -------------------------------------------------------------------------
     /// The floating focus names a window floating over tiles: never one a floating workspace holds,
     /// after the flag goes on or a window moves there.
     #[test]
@@ -7937,7 +7895,7 @@ mod verify_11_floating_repros {
         let s1 = SpaceId::new(10);
         let (w1, w2) = (win(1, 1), win(1, 2));
 
-        // 10a) Flag ON on workspace holding hand float that is last_floating_focus
+        // The flag going on over a hand float that has the floating focus.
         let mut eng =
             LayoutEngine::new(&VirtualWorkspaceSettings::default(), &ls_for(LayoutMode::Bsp));
         let mut st = WindowStore::default();
@@ -7976,7 +7934,7 @@ mod verify_11_floating_repros {
             ));
         }
 
-        // 10b) Relocating hand float onto a floating workspace
+        // A hand float relocated onto a floating workspace.
         let mut eng2 =
             LayoutEngine::new(&VirtualWorkspaceSettings::default(), &ls_for(LayoutMode::Bsp));
         let mut st2 = WindowStore::default();
@@ -8076,9 +8034,6 @@ mod verify_11_floating_repros {
         );
     }
 
-    // -------------------------------------------------------------------------
-    // Bug 11: MoveNode off a floating workspace tiles an app-rule float and wipes by_rule.
-    // -------------------------------------------------------------------------
     /// A window its app rule floats keeps floating when moved off a floating workspace.
     #[test]
     fn a_move_off_a_floating_workspace_keeps_an_app_rule_float_floating() {
@@ -8127,10 +8082,4 @@ mod verify_11_floating_repros {
             eng.floating.floated_by_rule(w1),
         );
     }
-
-    // -------------------------------------------------------------------------
-    // Bug 12: restore_native_layout un-suspends a WindowSuspended window in `ordered`
-    // (and a_restored_native_layout_keeps_a_floating_workspace_float_sitting_out never
-    // triggers restore_native_layout because remember_native_departure skips floating).
-    // -------------------------------------------------------------------------
 }

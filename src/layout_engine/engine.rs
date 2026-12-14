@@ -16,10 +16,13 @@ use crate::common::config::{LayoutMode, LayoutSettings, WindowInsertionPoint, Wo
 use crate::layout_engine::LayoutSystem;
 use crate::layout_engine::floating::FloatingFullscreenKind;
 use crate::layout_engine::systems::{
-    Focus, GroupEdit, LayoutEdit, WindowChange, WindowLayoutConstraints, WindowQuery,
+    Focus, GroupEdit, HeldLayoutSystem, LayoutEdit, WindowChange, WindowLayoutConstraints,
+    WindowQuery,
 };
 use crate::model::app_rules::{AppRuleFrame, AppRuleOutcome, AppRuleResize, AppRuleWorkspaceFocus};
-use crate::model::virtual_workspace::{VirtualWorkspaceId, WorkspaceContext, WorkspaceStore};
+use crate::model::virtual_workspace::{
+    VirtualWorkspace, VirtualWorkspaceId, WorkspaceContext, WorkspaceStore,
+};
 use crate::model::{
     AppRuleEffects, AppRuleEngine, AppRuleResult, FloatingPositionStore, WindowRuleContext,
     WindowStore, WindowVisibility,
@@ -599,11 +602,9 @@ impl LayoutEngine {
         let mode = self.workspaces[workspace].layout_mode;
         let system = &mut self.workspaces[workspace].layout_system;
         let next_to_selection = match system {
-            LayoutSystemKind::Held(_) => self.layout_settings.base.window_insertion_point,
-            _ => Some(self.layout_settings.window_insertion_point_for(mode)),
-        }
-        .unwrap_or_default()
-            == WindowInsertionPoint::NextToSelection;
+            LayoutSystemKind::Held(held) => held.insertion_point(),
+            _ => self.layout_settings.window_insertion_point_for(mode),
+        } == WindowInsertionPoint::NextToSelection;
         if self.focused_window.is_some() && next_to_selection {
             if let Some((cursor_space, cursor_workspace, cursor_layout, anchor)) =
                 self.insertion_cursor
@@ -698,24 +699,35 @@ impl LayoutEngine {
         let mut order = self.layout_order(window_store, workspace_id, old_layout);
         order.retain(|wid| !self.floating.is_floating(*wid));
         self.forget_native_layout_for_workspace(workspace_id);
+        self.workspaces[workspace_id].layout_mode = mode;
+        self.tile_afresh(window_store, workspace_id, &order, selected);
+        self.retile_workspaces.insert(workspace_id);
+        true
+    }
 
-        if mode == LayoutMode::Scrolling && self.layout_settings.scrolling.preserve_window_sizes {
-            for &wid in &order {
+    /// Tiles `order` afresh in the workspace's layout mode, selecting `selected`.
+    fn tile_afresh(
+        &mut self,
+        window_store: &WindowStore,
+        workspace_id: VirtualWorkspaceId,
+        order: &[WindowId],
+        selected: Option<WindowId>,
+    ) {
+        let (mode, space) = (
+            self.workspaces[workspace_id].layout_mode,
+            self.workspaces[workspace_id].space,
+        );
+        let scrolling = mode == LayoutMode::Scrolling;
+        if scrolling && self.layout_settings.scrolling.preserve_window_sizes {
+            for &wid in order {
                 self.preserve_scrolling_window_width(window_store, wid);
             }
         }
-        self.workspaces[workspace_id].layout_mode = mode;
-        let tiles = crate::model::virtual_workspace::VirtualWorkspace::create_layout_system(
-            mode,
-            &self.layout_settings,
-        );
-        self.rebuild_layout(window_store, workspace_id, tiles, &order, selected);
-
-        if mode == LayoutMode::Scrolling {
+        let tiles = VirtualWorkspace::create_layout_system(mode, &self.layout_settings);
+        self.rebuild_layout(window_store, workspace_id, tiles, order, selected);
+        if scrolling {
             self.sync_scrolling_widths_for_space(space);
         }
-        self.retile_workspaces.insert(workspace_id);
-        true
     }
 
     /// Turn a workspace's floating flag on or off. On floats every window of the workspace; off
@@ -756,29 +768,18 @@ impl LayoutEngine {
                 self.floating.add_floating_for_flag(wid, shown);
                 self.floating.attach(wid);
             }
-            let held = crate::model::virtual_workspace::VirtualWorkspace::held_layout_system();
+            // Filled in tree order, then given the configured insertion point.
+            let held = HeldLayoutSystem::new(WindowInsertionPoint::EndOfTree).into();
             self.rebuild_layout(window_store, workspace_id, held, &order, selected);
             self.workspaces[workspace_id].apply_layout_settings(&self.layout_settings, None);
             self.settle_floating_focus();
         } else {
             for &wid in &order {
                 self.floating.remove_floating(wid);
-                if mode == LayoutMode::Scrolling
-                    && self.layout_settings.scrolling.preserve_window_sizes
-                {
-                    self.preserve_scrolling_window_width(window_store, wid);
-                }
             }
             // Tiled afresh, starting from the window that has focus.
             let focused = self.focused_window.filter(|wid| order.contains(wid));
-            let tiles = crate::model::virtual_workspace::VirtualWorkspace::create_layout_system(
-                mode,
-                &self.layout_settings,
-            );
-            self.rebuild_layout(window_store, workspace_id, tiles, &order, focused.or(selected));
-            if mode == LayoutMode::Scrolling {
-                self.sync_scrolling_widths_for_space(space);
-            }
+            self.tile_afresh(window_store, workspace_id, &order, focused.or(selected));
         }
         // A workspace that starts floating remembers the floating window focused on it.
         if floating
@@ -4213,17 +4214,11 @@ impl LayoutEngine {
             } else if let Some(layout) = target_layout {
                 // A window moved onto a floating workspace goes after its selection and is
                 // selected, so windows moved there in a row keep their order.
+                let system = &mut self.workspaces[destination].layout_system;
+                system.update(WindowChange::Add(layout, window, directional));
                 if target_floating_layout {
-                    let system = &mut self.workspaces[destination].layout_system;
-                    system.update(WindowChange::Add(layout, window, None));
                     let _ = system.focus(layout, Focus::Select(window)).handled;
                     self.settle_floating_focus();
-                } else {
-                    self.workspaces[destination].layout_system.update(WindowChange::Add(
-                        layout,
-                        window,
-                        directional,
-                    ));
                 }
             }
         }
@@ -9209,8 +9204,8 @@ mod verify_10_focus_repros {
 }
 
 /// The order and selection a floating workspace tiles in when it stops floating, and focus
-/// commands on it: the verifier's round-11 checks with their assertions as written. Each scene
-/// expects what origin/main (b8a8cfe) gave.
+/// commands on it: the verifier's checks with their assertions as written. Each scene expects
+/// what origin/main gave.
 #[cfg(test)]
 mod verify_11_focus_repros {
     use objc2_core_foundation::{CGPoint, CGRect, CGSize};
@@ -9230,26 +9225,23 @@ mod verify_11_focus_repros {
 
     fn id(window: Option<WindowId>) -> Option<u32> { window.map(|window| window.idx.get()) }
 
-    /// The command that makes the shown workspace floating, or tiles it again in `_mode`.
-    fn flag_command(on: bool, _mode: LayoutMode) -> LayoutCommand {
-        LayoutCommand::SetWorkspaceFloating { workspace: None, floating: on }
-    }
-
     /// Two displays side by side, each showing a workspace of the same tiling layout.
     struct Rig {
         engine: LayoutEngine,
         store: WindowStore,
         left: SpaceId,
         right: SpaceId,
-        mode: LayoutMode,
     }
 
     impl Rig {
         fn new(mode: LayoutMode) -> Self {
-            let settings = LayoutSettings {
+            Self::with_settings(LayoutSettings {
                 mode,
                 ..LayoutSettings::default()
-            };
+            })
+        }
+
+        fn with_settings(settings: LayoutSettings) -> Self {
             let mut engine = LayoutEngine::new(&VirtualWorkspaceSettings::default(), &settings);
             let mut store = WindowStore::default();
             let (left, right) = (SpaceId::new(1), SpaceId::new(2));
@@ -9258,13 +9250,7 @@ mod verify_11_focus_repros {
                 let _ = engine
                     .handle_event(&mut store, LayoutEvent::SpaceExposed(space, CGSize::new(W, H)));
             }
-            Self {
-                engine,
-                store,
-                left,
-                right,
-                mode,
-            }
+            Self { engine, store, left, right }
         }
 
         fn screens(&self) -> [(SpaceId, CGRect); 2] {
@@ -9363,7 +9349,7 @@ mod verify_11_focus_repros {
 
         /// Turn the floating flag of the workspace shown on `space` on or off.
         fn flag(&mut self, space: SpaceId, on: bool) {
-            let command = flag_command(on, self.mode);
+            let command = LayoutCommand::SetWorkspaceFloating { workspace: None, floating: on };
             let _ = self.engine.handle_virtual_workspace_command(&mut self.store, space, &command);
             self.layout();
         }
@@ -9459,21 +9445,12 @@ mod verify_11_focus_repros {
 
     /// The same with `window_insertion_point = "end_of_tree"`.
     fn end_of_tree_rig(mode: LayoutMode) -> Rig {
-        let mut rig = Rig::new(mode);
         let mut settings = LayoutSettings {
             mode,
             ..LayoutSettings::default()
         };
         settings.base.window_insertion_point = Some(WindowInsertionPoint::EndOfTree);
-        let mut engine = LayoutEngine::new(&VirtualWorkspaceSettings::default(), &settings);
-        engine.workspaces.ensure_visible_spaces(&[rig.left, rig.right], 2, |_| None);
-        for space in [rig.left, rig.right] {
-            let _ = engine.handle_event(
-                &mut rig.store,
-                LayoutEvent::SpaceExposed(space, CGSize::new(W, H)),
-            );
-        }
-        rig.engine = engine;
+        let mut rig = Rig::with_settings(settings);
         let left = rig.left;
         rig.flag(left, true);
         rig
@@ -9688,7 +9665,7 @@ mod verify_11_focus_repros {
 
     /// A floating workspace with no window to return to (none ever had focus, or the one focused
     /// last was minimised): a switch away and back focuses its first window, as on origin/main,
-    /// which is also the round-9 fallback (the window floating there longest).
+    /// which is also the fallback when none had focus (the window floating there longest).
     #[test]
     fn a_switch_back_to_a_floating_workspace_nobody_focused_takes_its_first_window() {
         let mut failures = Vec::new();
