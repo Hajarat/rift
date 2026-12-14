@@ -7039,7 +7039,7 @@ mod hidden_floating_workspace_tests {
         space: SpaceId,
         wid: WindowId,
         app_id: &str,
-    ) -> LayoutEventOutcome {
+    ) {
         st.insert_window(wid, live_state(wid, Some(app_id)));
         let effects = match eng
             .assign_window_with_app_info(
@@ -7059,10 +7059,10 @@ mod hidden_floating_workspace_tests {
             other => panic!("expected managed, got {other:?}"),
         };
         let info = st.window(wid).unwrap().layout_info(wid);
-        eng.handle_event(
+        let _ = eng.handle_event(
             st,
             LayoutEvent::WindowObserved(space, ResolvedWindow { info, effects }),
-        )
+        );
     }
 
     /// A hand float parked on a floating workspace, and absent from a tiled file restored onto
@@ -7195,7 +7195,7 @@ mod hidden_floating_workspace_tests {
             eng.workspaces.assign_window_to_workspace(&mut st, space, w, ws0);
             let _ = eng.handle_event(&mut st, LayoutEvent::WindowAdded(space, w));
         }
-        let _ = open_with_app_rule(&mut eng, &mut st, space, w_calc, "com.apple.Calculator");
+        open_with_app_rule(&mut eng, &mut st, space, w_calc, "com.apple.Calculator");
         assert!(st.rule_floating(w_calc) && eng.is_window_floating(w_calc));
 
         eng.restore_layout(
@@ -7303,7 +7303,7 @@ mod hidden_floating_workspace_tests {
         let ws_ids = eng.workspaces.workspace_ids(space);
         assert!(eng.set_workspace_floating(&st, ws_ids[1], true));
         let w_calc = WindowId::new(1, 1);
-        let _ = open_with_app_rule(&mut eng, &mut st, space, w_calc, "com.apple.Calculator");
+        open_with_app_rule(&mut eng, &mut st, space, w_calc, "com.apple.Calculator");
         assert!(!eng.floating_shown(&st, space, w_calc));
 
         // Config reload removes the app rule (mirrors Reactor::apply_config -> process_windows_for_app_rules).
@@ -7497,7 +7497,7 @@ mod hidden_floating_workspace_tests {
         let ws_r = eng.workspaces.active_workspace(right).unwrap();
         let w_calc = WindowId::new(9, 1);
 
-        let _ = open_with_app_rule(&mut eng, &mut st, left, w_calc, "com.apple.Calculator");
+        open_with_app_rule(&mut eng, &mut st, left, w_calc, "com.apple.Calculator");
         assert!(eng.is_window_floating(w_calc) && st.rule_floating(w_calc));
 
         // User explicitly tiles Calculator via ToggleWindowFloating.
@@ -7529,8 +7529,7 @@ mod hidden_floating_workspace_tests {
     }
 }
 
-// Directional focus between displays that show floating windows. Upstream's floating layout
-// behaved the same way; these hold the flag to it.
+// Directional focus between displays that show floating windows.
 #[cfg(test)]
 mod focus_crossing_tests {
     use objc2_core_foundation::{CGPoint, CGRect, CGSize};
@@ -7743,7 +7742,7 @@ mod focus_crossing_tests {
                     failures.push(format!(
                         "left display {}, right display shows {hand_floats} hand float(s) and no \
                          tile: holding Right from window 1 visits {right:?}, then Left, Left, Up, \
-                         Down visit {back:?} (origin/main: [1, 1] and [1, 1, 1, 1])",
+                         Down visit {back:?} (expected [1, 1] and [1, 1, 1, 1])",
                         if left_floats { "floats" } else { "is tiled" },
                     ));
                 }
@@ -7756,15 +7755,13 @@ mod focus_crossing_tests {
         );
     }
 
-    /// Crossing onto a floating display lands on the window origin/main landed on.
-    ///
-    /// The right display's floating workspace holds two windows side by side. origin/main
-    /// enters a display the same way whatever its layout: it steps from the window last focused
-    /// there in the direction of travel, and with nothing that way it takes the display's first
-    /// window. So Right from the left display lands on the right-hand window when the left-hand
-    /// one was focused last, and on the left-hand window (opened first) otherwise.
+    /// Focus enters a display the same way whatever its layout: it steps from the window last
+    /// focused there in the direction of travel, and with nothing that way it takes the
+    /// display's first window. The right display's floating workspace holds two windows side by
+    /// side, so Right from the left display lands on the right-hand window when the left-hand one
+    /// was focused last, and on the left-hand window (opened first) otherwise.
     #[test]
-    fn crossing_onto_a_floating_display_lands_where_origin_main_landed() {
+    fn crossing_onto_a_floating_display_steps_from_its_last_focused_window() {
         let mut failures = Vec::new();
         let mut scenes = 0;
         for (near, far) in [
@@ -7794,7 +7791,7 @@ mod focus_crossing_tests {
                     failures.push(format!(
                         "right display floats window {near} at its left and window {far} at its \
                          right, window {last} focused last there: Right from window 1 lands on \
-                         window {} (origin/main: {expected})",
+                         window {} (expected {expected})",
                         landed.idx.get(),
                     ));
                 }
@@ -7802,8 +7799,7 @@ mod focus_crossing_tests {
         }
         assert!(
             failures.is_empty(),
-            "crossing onto a floating display lands on a different window than on origin/main \
-             ({} of {scenes} scenes):\n{}",
+            "crossing onto a floating display lands on the wrong window ({} of {scenes} scenes):\n{}",
             failures.len(),
             failures.join("\n")
         );

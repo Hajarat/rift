@@ -383,7 +383,7 @@ enum Segment {
 }
 
 /// Who translates a removed layout the text names.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Debug)]
 enum Found {
     /// Reading the config (legacy.rs); the text only places the warning on its line.
     Read(Translated),
@@ -487,7 +487,13 @@ fn find_removed_layouts(text: &str) -> Vec<RemovedLayout> {
     {
         let path = vec![key("settings"), key("layout"), key("mode")];
         if name == "floating" {
-            push(path, &[], Found::Read(Translated::FloatingDefault), (mode, None), "settings.layout.mode = \"floating\" is now a workspace flag; using \"bsp\" with every workspace floating unless its rule sets floating = false".into());
+            push(
+                path,
+                &[],
+                Found::Read(Translated::FloatingDefault),
+                (mode, None),
+                Translated::FloatingDefault.warning().into(),
+            );
         } else if REMOVED_LAYOUTS.contains(&name) {
             push(
                 path,
@@ -516,7 +522,13 @@ fn find_removed_layouts(text: &str) -> Vec<RemovedLayout> {
             key("stack"),
             key("window_insertion_point"),
         ];
-        push(path, &[], Found::Read(Translated::InsertionPoint), (point, None), "settings.layout.stack.window_insertion_point belonged to the removed stack layout and is ignored".into());
+        push(
+            path,
+            &[],
+            Found::Read(Translated::InsertionPoint),
+            (point, None),
+            Translated::InsertionPoint.warning().into(),
+        );
     }
 
     if let Some(rules) = root

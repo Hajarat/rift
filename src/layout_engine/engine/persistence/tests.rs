@@ -1120,7 +1120,7 @@ mod floating_records_and_shown_windows {
         ));
         let _ = eng3.handle_event(&mut st3, LayoutEvent::WindowAdded(left, reused_id));
 
-        // Park Calculator on floating `right` and return to tiled `left`: it was NEVER floated by hand
+        // Park Calculator on floating `right` and return to tiled `left`: it was never floated by hand
         // and no longer has an app rule, so it must not carry Notes' by_hand record.
         let ws_l = eng3.workspaces.active_workspace(left).unwrap();
         let ws_r = eng3.workspaces.active_workspace(right).unwrap();
@@ -1190,7 +1190,7 @@ mod floating_records_and_shown_windows {
         );
 
         // Later, Calculator opens on s1 reusing WindowId(100, 1).
-        let _ = open_with_app_rule(&mut eng, &mut st, s1, w_gone, "com.apple.Calculator");
+        open_with_app_rule(&mut eng, &mut st, s1, w_gone, "com.apple.Calculator");
         let saved_again = eng.serialize_to_string(&st);
         assert!(
             !eng.floating.floated_by_hand(w_gone) && !saved_again.contains("by_hand"),
@@ -1258,7 +1258,7 @@ mod floating_records_and_shown_windows {
         )
         .unwrap();
 
-        let _ = open_with_app_rule(&mut eng, &mut st, space, w_pending, "com.apple.Calculator");
+        open_with_app_rule(&mut eng, &mut st, space, w_pending, "com.apple.Calculator");
         let saved_again = eng.serialize_to_string(&st);
         assert!(
             !eng.floating.floated_by_hand(w_pending) && !saved_again.contains("by_hand"),
@@ -1293,7 +1293,7 @@ mod floating_records_and_shown_windows {
         let _ = eng.handle_event(&mut st, LayoutEvent::WindowAdded(right, w_right));
         assert!(eng.floating_shown(&st, right, w_right));
 
-        // Move left's active workspace onto right -> ws_right_active becomes hidden on right!
+        // Move left's active workspace onto right: ws_right_active becomes hidden on right.
         let _ = eng.move_active_workspace_to_space(&mut st, left, right, CGSize::new(1440., 900.));
         assert_ne!(eng.workspaces.active_workspace(right), Some(ws_right_active));
         assert!(
@@ -1345,7 +1345,7 @@ mod floating_records_and_shown_windows {
         eng.store_floating_position(ws_left_hidden, w_a, rect(100., 200., 300., 300.));
         eng.store_floating_position(ws_left_hidden, w_b, rect(800., 200., 300., 300.));
 
-        // Move active workspace ws_left_active off left -> ws_left_hidden becomes active on left!
+        // Move active workspace ws_left_active off left: ws_left_hidden becomes active on left.
         let _ = eng.move_active_workspace_to_space(&mut st, left, right, CGSize::new(1440., 900.));
         assert_eq!(eng.workspaces.active_workspace(left), Some(ws_left_hidden));
 
@@ -1567,7 +1567,7 @@ mod floating_records_and_shown_windows {
         eng.await_topology();
         let mut st = WindowStore::default();
         let ws = eng.workspaces.workspace_ids(space);
-        let _ = open_with_app_rule(&mut eng, &mut st, space, w0, "com.apple.Calculator");
+        open_with_app_rule(&mut eng, &mut st, space, w0, "com.apple.Calculator");
         assert_eq!(st.workspace_for_window(w0), Some(ws[0]));
         assert!(eng.floating_shown(&st, space, w0));
 
@@ -1663,7 +1663,7 @@ mod floating_records_and_shown_windows {
 
         let w_calc = WindowId::new(1, 1);
         let w_other = WindowId::new(2, 1);
-        let _ = open_with_app_rule(&mut eng, &mut st, space, w_calc, "com.apple.Calculator");
+        open_with_app_rule(&mut eng, &mut st, space, w_calc, "com.apple.Calculator");
         assert!(eng.is_window_floating(w_calc));
 
         // User tiles Calculator by hand, then switches to ws1 to work in w_other.
@@ -1836,7 +1836,7 @@ mod floating_records_and_shown_windows {
 
         assert!(eng.set_workspace_floating(&st, ws_l, true));
         let w_calc = WindowId::new(9, 1);
-        let _ = open_with_app_rule(&mut eng, &mut st, left, w_calc, "com.apple.Calculator");
+        open_with_app_rule(&mut eng, &mut st, left, w_calc, "com.apple.Calculator");
 
         // Turn floating OFF (tiles every window), then back ON.
         assert!(eng.set_workspace_floating(&st, ws_l, false));
@@ -1878,7 +1878,7 @@ mod floating_records_and_shown_windows {
 
         assert!(eng.set_workspace_floating(&st, ws_l[0], true));
         let w_calc = WindowId::new(9, 1);
-        let _ = open_with_app_rule(&mut eng, &mut st, left, w_calc, "com.apple.Calculator");
+        open_with_app_rule(&mut eng, &mut st, left, w_calc, "com.apple.Calculator");
 
         // Move w_calc from floating ws_l[0] to tiled ws_l[1] (tiles w_calc).
         let _ = eng.handle_virtual_workspace_command(
@@ -1926,7 +1926,7 @@ mod floating_records_and_shown_windows {
                 LayoutEvent::SpaceExposed(space, CGSize::new(1440., 900.)),
             );
         }
-        let _ = open_with_app_rule(&mut eng, &mut st, left, calculator, "com.apple.Calculator");
+        open_with_app_rule(&mut eng, &mut st, left, calculator, "com.apple.Calculator");
         assert!(eng.floating.floated_by_rule(calculator));
         let saved = eng.serialize_to_string(&st);
         let legacy = saved.replace(
@@ -1935,7 +1935,10 @@ mod floating_records_and_shown_windows {
         );
         assert_ne!(legacy, saved, "the saved file records the rule reason: {saved}");
 
-        for (name, text) in [("this round's file", &saved), ("an older file", &legacy)] {
+        for (name, text) in [
+            ("a file with the reason", &saved),
+            ("an older file", &legacy),
+        ] {
             let path = dir.path().join("layout.ron");
             std::fs::write(&path, text).unwrap();
             let _ = eng.handle_event(&mut st, LayoutEvent::WindowFocused(left, calculator));
@@ -1972,7 +1975,7 @@ mod floating_records_and_shown_windows {
         eng.finish_loading(&VirtualWorkspaceSettings::default(), &LayoutSettings::default())
             .unwrap();
         let mut st = WindowStore::default();
-        let _ = open_with_app_rule(&mut eng, &mut st, left, calculator, "com.apple.Calculator");
+        open_with_app_rule(&mut eng, &mut st, left, calculator, "com.apple.Calculator");
         assert!(eng.is_window_floating(calculator) && !eng.floating.floated_by_rule(calculator));
     }
 
@@ -1985,6 +1988,13 @@ mod floating_records_and_shown_windows {
     mod journeys {
         use super::*;
         use crate::common::collections::HashMap;
+
+        const DIRECTIONS: [Direction; 4] = [
+            Direction::Left,
+            Direction::Right,
+            Direction::Up,
+            Direction::Down,
+        ];
 
         const RULE_APP: &str = "com.apple.Calculator";
         const OTHER_APP: &str = "com.example.App";
@@ -2290,18 +2300,8 @@ mod floating_records_and_shown_windows {
                     12 => {
                         let space = self.spaces[rng.below(2)];
                         self.steps.push(format!("save and restore {}", space.get()));
-                        let before: Vec<_> = self
-                            .alive
-                            .iter()
-                            .map(|&w| {
-                                (
-                                    w,
-                                    self.eng.is_window_floating(w),
-                                    self.eng.floating.floated_by_hand(w),
-                                    self.eng.floating.floated_by_rule(w),
-                                )
-                            })
-                            .collect();
+                        let before: Vec<_> =
+                            self.alive.iter().map(|&w| (w, self.reasons(w))).collect();
                         let path = self.dir.path().join("layout.ron");
                         self.eng.save_current_layout(path.clone(), &self.st, Some(space)).unwrap();
                         // Change one window's floating by hand before restoring, so the file has
@@ -2325,20 +2325,15 @@ mod floating_records_and_shown_windows {
                             &mut self.st,
                             &LayoutSettings::default(),
                         );
-                        for (w, floating, by_hand, by_rule) in before {
-                            let now = (
-                                self.eng.is_window_floating(w),
-                                self.eng.floating.floated_by_hand(w),
-                                self.eng.floating.floated_by_rule(w),
-                            );
-                            if now != (floating, by_hand, by_rule) {
+                        for (w, was) in before {
+                            let now = self.reasons(w);
+                            if now != was {
                                 self.fail(
                                     seed,
                                     format!(
                                         "restoring the layout just saved changed window {} from \
-                                         (floating, by hand, by rule) {:?} to {now:?}",
-                                        w.idx,
-                                        (floating, by_hand, by_rule)
+                                         (floating, by hand, by rule) {was:?} to {now:?}",
+                                        w.idx
                                     ),
                                 );
                             }
@@ -2346,12 +2341,7 @@ mod floating_records_and_shown_windows {
                     }
                     13 => {
                         if let Some(window) = self.pick(rng, true) {
-                            let direction = [
-                                Direction::Left,
-                                Direction::Right,
-                                Direction::Up,
-                                Direction::Down,
-                            ][rng.below(4)];
+                            let direction = DIRECTIONS[rng.below(4)];
                             self.steps.push(format!("move {} {direction:?}", window.idx));
                             let space = self.focus(window);
                             let _ = self.command(space, LayoutCommand::MoveNode(direction));
@@ -2359,12 +2349,7 @@ mod floating_records_and_shown_windows {
                     }
                     _ => {
                         if let Some(window) = self.pick(rng, true) {
-                            let direction = [
-                                Direction::Left,
-                                Direction::Right,
-                                Direction::Up,
-                                Direction::Down,
-                            ][rng.below(4)];
+                            let direction = DIRECTIONS[rng.below(4)];
                             self.steps.push(format!("press {direction:?} from {}", window.idx));
                             self.press(seed, window, direction);
                         }
@@ -2395,12 +2380,7 @@ mod floating_records_and_shown_windows {
                     );
                 }
                 // Holding the opposite direction comes back.
-                let back = match direction {
-                    Direction::Left => Direction::Right,
-                    Direction::Right => Direction::Left,
-                    Direction::Up => Direction::Down,
-                    Direction::Down => Direction::Up,
-                };
+                let back = direction.opposite();
                 let mut at = target;
                 for _ in 0..self.alive.len() + 2 {
                     let space = self.focus(at);
@@ -2420,11 +2400,18 @@ mod floating_records_and_shown_windows {
                 );
             }
 
+            /// Whether the window floats, and whether by hand and for a rule.
+            fn reasons(&self, window: WindowId) -> (bool, bool, bool) {
+                (
+                    self.eng.is_window_floating(window),
+                    self.eng.floating.floated_by_hand(window),
+                    self.eng.floating.floated_by_rule(window),
+                )
+            }
+
             fn check(&self, seed: u64, rule_marks: &[(WindowId, bool)], rules_ran: bool) {
                 for &window in &self.alive {
-                    let floating = self.eng.is_window_floating(window);
-                    let by_hand = self.eng.floating.floated_by_hand(window);
-                    let by_rule = self.eng.floating.floated_by_rule(window);
+                    let (floating, by_hand, by_rule) = self.reasons(window);
                     let workspace = self.st.workspace_for_window(window);
                     let flag =
                         workspace.is_some_and(|workspace| self.eng.workspaces[workspace].floating);

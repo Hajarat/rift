@@ -1851,20 +1851,16 @@ mod positional_layouts {
                 format!("{{{name}=[]}}"),
             ]
         };
-        // Each rule is (workspace index, workspace name, layout spelling).
-        let inline = |rules: &[(usize, &str, String)]| {
-            let rules: Vec<_> = rules
-                .iter()
-                .map(|(_, name, layout)| format!("  {{workspace='{name}',layout={layout}}},\n"))
-                .collect();
-            format!("workspace_rules = [\n{}]\n", rules.concat())
+        // Each rule is (workspace index, workspace name, layout spelling), written inline or
+        // positionally.
+        let rule_text = |form: &str, (index, name, layout): &(usize, &str, String)| match form {
+            "inline" => format!("{{workspace='{name}',layout={layout}}}"),
+            _ => format!("[{index},{layout}]"),
         };
-        let positional = |rules: &[(usize, &str, String)]| {
-            let rules: Vec<_> = rules
-                .iter()
-                .map(|(index, _, layout)| format!("  [{index},{layout}],\n"))
-                .collect();
-            format!("workspace_rules = [\n{}]\n", rules.concat())
+        let list = |form: &str, rules: &[(usize, &str, String)]| {
+            let rules: String =
+                rules.iter().map(|rule| format!("  {},\n", rule_text(form, rule))).collect();
+            format!("workspace_rules = [\n{rules}]\n")
         };
         let tables = |rules: &[(usize, &str, String)]| {
             rules
@@ -1876,6 +1872,14 @@ mod positional_layouts {
                 })
                 .collect::<String>()
         };
+        fn added() -> WorkspaceLayoutRule {
+            WorkspaceLayoutRule {
+                workspace: WorkspaceSelector::Name("two".into()),
+                layout: Some(LayoutMode::Bsp),
+                display: None,
+                floating: None,
+            }
+        }
         // Each edit, and where the two untouched rules sit after it.
         type Edit = fn(&mut ConfigSource);
         let edits: [(&str, Edit, usize); 5] = [
@@ -1893,26 +1897,12 @@ mod positional_layouts {
             ),
             (
                 "add a rule in front",
-                |s| {
-                    s.virtual_workspaces.workspace_rules.insert(0, WorkspaceLayoutRule {
-                        workspace: WorkspaceSelector::Name("two".into()),
-                        layout: Some(LayoutMode::Bsp),
-                        display: None,
-                        floating: None,
-                    })
-                },
+                |s| s.virtual_workspaces.workspace_rules.insert(0, added()),
                 2,
             ),
             (
                 "add a rule at the end",
-                |s| {
-                    s.virtual_workspaces.workspace_rules.push(WorkspaceLayoutRule {
-                        workspace: WorkspaceSelector::Name("two".into()),
-                        layout: Some(LayoutMode::Bsp),
-                        display: None,
-                        floating: None,
-                    })
-                },
+                |s| s.virtual_workspaces.workspace_rules.push(added()),
                 1,
             ),
             (
@@ -1935,9 +1925,9 @@ mod positional_layouts {
                         (0, "one", b.clone()),
                     ];
                     for (form, written, keeps_text) in [
-                        ("inline", inline(&rules), true),
-                        ("positional", positional(&rules), true),
-                        // An array of tables is flattened by any rules edit, as on main.
+                        ("inline", list("inline", &rules), true),
+                        ("positional", list("positional", &rules), true),
+                        // An array of tables is flattened by any rules edit.
                         ("array of tables", tables(&rules), false),
                     ] {
                         let text = format!(
@@ -1981,23 +1971,16 @@ mod positional_layouts {
                             {
                                 failures.push(format!("{case}: the edit was lost\n{written}"));
                             }
-                            if removed_layout_warnings(&written).len() != warnings {
+                            let warnings_after = removed_layout_warnings(&written).len();
+                            if warnings_after != warnings {
                                 failures.push(format!(
-                                    "{case}: {} warnings after the edit, {warnings} before\n{written}",
-                                    removed_layout_warnings(&written).len()
+                                    "{case}: {warnings_after} warnings after the edit, {warnings} before\n{written}"
                                 ));
                             }
                             if keeps_text {
-                                let rule_text =
-                                    |(index, name, layout): &(usize, &str, String)| match form {
-                                        "inline" => {
-                                            format!("{{workspace='{name}',layout={layout}}}")
-                                        }
-                                        _ => format!("[{index},{layout}]"),
-                                    };
                                 let (first_at, second_at) = (
-                                    written.find(&rule_text(&rules[1])),
-                                    written.rfind(&rule_text(&rules[2])),
+                                    written.find(&rule_text(form, &rules[1])),
+                                    written.rfind(&rule_text(form, &rules[2])),
                                 );
                                 let untouched_in_order = match (first_at, second_at) {
                                     (Some(first_at), Some(second_at)) => {

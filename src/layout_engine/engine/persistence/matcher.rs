@@ -135,12 +135,12 @@ impl LayoutEngine {
             // removed from the config since the file was saved leaves no reason behind. A file
             // written before the reasons were saved records none; off a floating workspace such
             // a window floated by hand or for its rule, and the rule's last result tells which.
-            let unrecorded =
-                !saved.by_hand && !saved.by_rule && !self.workspaces[saved.workspace].floating;
+            let by_rule =
+                saved.by_rule || (!saved.by_hand && !self.workspaces[saved.workspace].floating);
             self.floating.add_restored_floating(
                 live,
                 saved.by_hand,
-                (saved.by_rule || unrecorded) && window_store.rule_floating(live),
+                by_rule && window_store.rule_floating(live),
             );
             self.floating_positions.store(saved.workspace, live, frame);
         } else {
