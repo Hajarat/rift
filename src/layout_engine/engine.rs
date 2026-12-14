@@ -680,12 +680,11 @@ impl LayoutEngine {
             if floating {
                 // A window floated by hand floats for the flag from now on, like the rest.
                 self.floating.add_floating_for_flag(wid);
-                if was_floating {
-                    continue;
-                }
-                self.workspaces[workspace_id].layout_system.update(WindowChange::Remove(wid));
-                if active && !window_store.is_temporarily_unavailable(wid) {
-                    self.floating.add_active(space, wid.pid, wid);
+                if !was_floating {
+                    self.workspaces[workspace_id].layout_system.update(WindowChange::Remove(wid));
+                    if active && !window_store.is_temporarily_unavailable(wid) {
+                        self.floating.add_active(space, wid.pid, wid);
+                    }
                 }
                 continue;
             }
@@ -1191,16 +1190,16 @@ impl LayoutEngine {
             };
 
         let tiled = visible(self, window_store, current);
-        if is_floating {
-            let frame = |window: WindowId| window_store.window(window).map(|w| w.frame_monotonic);
+        let frame = |window: WindowId| window_store.window(window).map(|w| w.frame_monotonic);
+        if is_floating && let Some(source) = previous.and_then(frame) {
+            let floating = self.active_floating_windows_in_workspace(window_store, space);
             // Floating windows sharing a centre (fullscreen ones, say) are out of geometry's
             // reach of each other: Left and Right step through them in window order first.
-            let source = previous.and_then(frame);
-            let mut stacked: Vec<_> = self
-                .active_floating_windows_in_workspace(window_store, space)
-                .into_iter()
+            let mut stacked: Vec<_> = floating
+                .iter()
+                .copied()
                 .filter(|&window| {
-                    source.zip(frame(window)).is_some_and(|(source, other)| {
+                    frame(window).is_some_and(|other| {
                         (source.mid().x - other.mid().x).abs() < 1.0
                             && (source.mid().y - other.mid().y).abs() < 1.0
                     })
@@ -1219,16 +1218,15 @@ impl LayoutEngine {
                 return commit(self, window_store, current, window, Vec::new());
             }
             // Otherwise focus moves by geometry, to floating and tiled windows alike.
-            let candidates: Vec<_> = self
-                .active_floating_windows_in_workspace(window_store, space)
+            let candidates: Vec<_> = floating
                 .into_iter()
                 .chain(tiled.iter().copied())
                 .filter(|&window| Some(window) != previous)
                 .filter_map(|window| Some((window, frame(window)?)))
                 .collect();
-            if let Some(window) = previous.and_then(frame).and_then(|source| {
+            if let Some(window) =
                 crate::layout_engine::floating::directional_window(source, candidates, direction)
-            }) {
+            {
                 let raise = if tiled.contains(&window) {
                     tiled
                 } else {
@@ -6099,8 +6097,7 @@ mod flag_floating_tests {
 
     /// An app rule floats the calculator's window. The user turns its workspace's floating on,
     /// off and on again. The window still floats because of its rule, so it keeps floating when
-    /// macOS moves it to the tiled display (decisions log: a window drops floating on a native
-    /// move "unless an app rule floats it"), as it does after turning the flag on once.
+    /// macOS moves it to the tiled display, as it does after turning the flag on once.
     #[test]
     fn an_app_rule_float_keeps_floating_on_a_native_move_after_the_flag_is_cycled() {
         let journey = |flag: &[bool]| {
@@ -6156,8 +6153,7 @@ mod flag_floating_tests {
     /// Three displays: the left and right workspaces tile, the middle one floats. A window the
     /// user floated on the left is moved by macOS to the middle display, is laid out there, and
     /// is then moved on to the right display. It left a floating workspace for a tiled one, so
-    /// it tiles: origin/main and e7e6734 do that, and so does this tree for the same two steps
-    /// made with move_window_to_workspace.
+    /// it tiles, as it does for the same two steps made with move_window_to_workspace.
     #[test]
     fn a_hand_float_that_stayed_on_a_floating_workspace_tiles_when_macos_moves_it_on() {
         let mut rig = Rig::new(3);
@@ -6237,8 +6233,8 @@ mod flag_floating_tests {
     }
 
     /// One display and a tiled workspace whose three windows all float by hand, so there are no
-    /// tiles: 1 and 2 share a centre and 3 sits to one side. Left and Right used to step through
-    /// all three (origin/main); every window stays reachable from every other.
+    /// tiles: 1 and 2 share a centre and 3 sits to one side. Every window stays reachable from
+    /// every other.
     #[test]
     fn three_hand_floats_two_sharing_a_centre_stay_reachable() {
         let mut failures = Vec::new();
@@ -6279,8 +6275,7 @@ mod flag_floating_tests {
     }
 
     /// Three displays, each with a window; the middle workspace floats and holds two fullscreen
-    /// windows. Walking right from the left display used to pass through both of them
-    /// (origin/main: 3, 1, 2, 4); both stay reachable from the neighbouring displays.
+    /// windows. Both stay reachable from the neighbouring displays.
     #[test]
     fn two_fullscreen_windows_between_two_displays_stay_reachable() {
         let mut rig = Rig::new(3);
@@ -6309,8 +6304,7 @@ mod flag_floating_tests {
 
     /// One display and a floating workspace with three windows side by side. Nothing lies right
     /// of the rightmost window or left of the leftmost one, and there is no other display, so
-    /// focus stays where it is (origin/main; decisions log: "with nothing that way, focus goes
-    /// to the neighbouring display or stays put"). It must not jump to a window the other way.
+    /// focus stays where it is. It must not jump to a window the other way.
     #[test]
     fn focus_stays_put_at_the_edge_of_a_floating_workspace() {
         let mut rig = Rig::new(1);
@@ -6387,9 +6381,7 @@ mod config_reload_floating_tests {
     struct Rig {
         engine: LayoutEngine,
         store: WindowStore,
-        config: Config,
         shown: SpaceId,
-        apps: HashMap<i32, AppInfo>,
     }
 
     impl Rig {
@@ -6401,16 +6393,10 @@ mod config_reload_floating_tests {
             let shown = SpaceId::new(1);
             engine.workspaces.ensure_visible_spaces(&[shown], 1, |_| None);
             let _ = engine.handle_event(&mut store, LayoutEvent::SpaceExposed(shown, SCREEN.size));
-            Self {
-                engine,
-                store,
-                config,
-                shown,
-                apps: HashMap::default(),
-            }
+            Self { engine, store, shown }
         }
 
-        /// Mirrors `Reactor::apply_config` (`src/actor/reactor/events/command.rs:239-284`).
+        /// Mirrors `Reactor::apply_config`.
         fn reload_toml(&mut self, toml: &str) {
             let new_config = Config::parse(toml).expect("valid reload config");
             let issues = new_config.validate();
@@ -6420,26 +6406,15 @@ mod config_reload_floating_tests {
                 .workspaces()
                 .plan_settings(&new_config.virtual_workspaces)
                 .expect("plan_settings failed");
-            let rules_changed =
-                self.config.virtual_workspaces.app_rules != new_config.virtual_workspaces.app_rules;
-            self.config = new_config;
-            self.engine.set_layout_settings(&self.config.settings.layout);
+            self.engine.set_layout_settings(&new_config.settings.layout);
             self.engine.update_virtual_workspace_settings(
                 &self.store,
-                &self.config.virtual_workspaces,
+                &new_config.virtual_workspaces,
                 plan,
             );
-            if rules_changed {
-                let apps: Vec<_> =
-                    self.apps.iter().map(|(&pid, info)| (pid, info.clone())).collect();
-                for (pid, info) in apps {
-                    let windows: Vec<_> = self.store.window_ids_for_pid(pid).collect();
-                    self.process_windows_for_app_rules(windows, info, false);
-                }
-            }
         }
 
-        /// Mirrors `Reactor::process_windows_for_app_rules` (`src/actor/reactor.rs:5096-5144`).
+        /// Mirrors `Reactor::process_windows_for_app_rules`.
         fn process_windows_for_app_rules(
             &mut self,
             window_ids: Vec<WindowId>,
@@ -6502,7 +6477,6 @@ mod config_reload_floating_tests {
                 bundle_id: app_id.map(str::to_string),
                 localized_name: app_id.map(str::to_string),
             };
-            self.apps.insert(window.pid, app_info.clone());
             let mut state: WindowState =
                 crate::actor::reactor::testing::make_window_info(frame, None, "Window", None)
                     .into();
@@ -6606,7 +6580,10 @@ workspace_rules = [{ workspace = "two", floating = true }]
 
         // Title change triggers process_windows_for_app_rules(..., reapply_effects = true).
         rig.store.window_mut(w(1, 1)).unwrap().info.title = "New Tab".into();
-        let app_info = rig.apps[&1].clone();
+        let app_info = AppInfo {
+            bundle_id: Some("com.browser".into()),
+            localized_name: Some("com.browser".into()),
+        };
         rig.process_windows_for_app_rules(vec![w(1, 1)], app_info, true);
         assert!(
             !rig.engine.floating.floated_by_hand(w(1, 1)),

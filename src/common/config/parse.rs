@@ -411,7 +411,7 @@ pub fn removed_layout_warnings(text: &str) -> Vec<String> {
 
 /// The layout a value names: `"bsp"`, or the enum-table spellings `{ bsp = {} }` and
 /// `{ bsp = [] }`.
-fn layout_name(item: &toml_edit::Item) -> Option<&str> {
+pub(super) fn layout_name(item: &toml_edit::Item) -> Option<&str> {
     if let Some(name) = item.as_str() {
         return Some(name);
     }

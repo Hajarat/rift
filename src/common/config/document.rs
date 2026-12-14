@@ -327,10 +327,7 @@ fn patch(
                     // changes its layout or floating. Then the spelling goes, and floating is
                     // written from the edited values unless the rule names it itself.
                     if old_table.get("layout").is_some_and(|layout| {
-                        layout.as_str() == Some("floating")
-                            || layout.as_inline_table().is_some_and(|table| {
-                                table.len() == 1 && table.contains_key("floating")
-                            })
+                        super::parse::layout_name(&Item::Value(layout.clone())) == Some("floating")
                     }) && (new_rule.get("layout").is_some()
                         || new_rule.get("floating") != before.get("floating"))
                     {

@@ -762,9 +762,8 @@ fn restoring_a_tiled_file_into_a_floating_workspace_tiles_every_window() {
 }
 
 /// The left display's workspace floats; window 1 floats there only for the flag, at a frame of
-/// its own. macOS moves it to the right display's tiled workspace: it tiles (the first half,
-/// which passes). After a restart from the saved file the same move must tile it as well; it
-/// tiled on origin/main, where a floating workspace's windows carried no floating mark.
+/// its own. macOS moves it to the right display's tiled workspace, where it tiles, and it does
+/// the same after a restart from the saved file.
 #[test]
 fn after_a_restart_a_window_floating_for_the_flag_still_tiles_on_a_native_move() {
     let settings = VirtualWorkspaceSettings::default();
@@ -797,7 +796,7 @@ fn after_a_restart_a_window_floating_for_the_flag_still_tiles_on_a_native_move()
     assert_eq!(
         native_move(&mut engine, &mut store),
         (false, vec![w2, w1]),
-        "without a restart the window does not tile either"
+        "without a restart the window tiles"
     );
 
     let (engine, store) = session();
