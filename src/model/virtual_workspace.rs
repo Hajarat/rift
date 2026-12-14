@@ -243,8 +243,8 @@ pub struct VirtualWorkspace {
     pub floating: bool,
     #[serde(default)]
     pub(crate) layout_state: WorkspaceLayoutState,
-    /// While the workspace floats, its windows in the order origin/main's floating layout kept
-    /// them: each arrival after the selected window, and the first to arrive selected. The flag
+    /// While the workspace floats, its windows in floating order: each arrival after the
+    /// selected window, and the first to arrive selected. The flag
     /// going off tiles them in this order. Not saved: a restored workspace tiles in its tree's
     /// order.
     #[serde(skip)]
@@ -368,8 +368,8 @@ impl VirtualWorkspace {
         self.float_order = (order, selected);
     }
 
-    /// A window arrives on the floating workspace: after the selected one, as origin/main's
-    /// floating layout added it, and selected when it is the first.
+    /// A window arrives on the floating workspace: after the selected one, and selected when it
+    /// is the first.
     pub(crate) fn hold_float(&mut self, window: WindowId) {
         let (order, selected) = &mut self.float_order;
         if order.contains(&window) {

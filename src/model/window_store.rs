@@ -1594,11 +1594,13 @@ impl WindowStore {
                 record.workspace = replacement;
             }
         }
-        self.departed.retain(|_, workspace| *workspace != old || replacement.is_some());
-        for workspace in self.departed.values_mut().filter(|workspace| **workspace == old) {
-            if let Some(id) = replacement {
-                *workspace = id;
+        match replacement {
+            Some(id) => {
+                for workspace in self.departed.values_mut().filter(|workspace| **workspace == old) {
+                    *workspace = id;
+                }
             }
+            None => self.departed.retain(|_, workspace| *workspace != old),
         }
         for wid in self.claims.values().flatten() {
             if let Some(claim) = self.windows.get_mut(wid).and_then(|r| r.claim.as_mut())

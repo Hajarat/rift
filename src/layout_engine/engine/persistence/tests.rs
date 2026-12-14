@@ -1945,7 +1945,7 @@ mod floating_records_and_shown_windows {
     }
 
     #[test]
-    fn an_app_rule_float_tiled_after_a_floating_workspace_tiles_on_a_native_move() {
+    fn an_app_rule_float_tiled_by_hand_then_floated_by_a_flag_tiles_on_a_native_move() {
         let mut settings = VirtualWorkspaceSettings::default();
         settings.app_rules.push(AppWorkspaceRule {
             app_id: Some("com.apple.Calculator".into()),
@@ -1972,7 +1972,7 @@ mod floating_records_and_shown_windows {
         open_with_app_rule(&mut eng, &mut st, left, w_calc, "com.apple.Calculator");
 
         // Move w_calc from floating ws_l[0] to tiled ws_l[1]: it floats on for its rule, as a
-        // drop or native move keeps it (verify-10 blocker 20). Tiling it by hand there clears
+        // drop or native move keeps it. Tiling it by hand there clears
         // the rule reason.
         let _ = eng.handle_virtual_workspace_command(
             &mut st,
@@ -4653,8 +4653,7 @@ mod verify_9_floating_repros {
         let mut st = WindowStore::default();
         expose(&mut eng, &mut st, &[s1, s2]);
         // A hand float over s2's tiles: a floating workspace's own windows do not set the
-        // floating focus (origin/main's floating layout did not), so the round-10 setup with one
-        // no longer reaches the dangling focus.
+        // floating focus.
         let w_dead = win(1, 1);
         let _ = open_win(
             &mut eng,
@@ -4718,7 +4717,8 @@ mod verify_9_floating_repros {
 }
 
 #[cfg(test)]
-/// Verify-10 blockers 14–26 (the verifier's redteam/r10 repros), with their assertions.
+/// Floating membership, hand records and floating focus through moves, minimising, layout
+/// replacement and restores: the verifier's checks with their assertions as written.
 mod verify_10_floating_repros {
     use super::*;
     use crate::common::config::{
@@ -4877,12 +4877,9 @@ mod verify_10_floating_repros {
         );
     }
 
-    /// Bug 1a: `relocate_window_to_workspace` never calls `self.floating.attach(window)`.
-    /// After a float is detached by `WindowRemovedPreserveFloating`, moving it through any of the
-    /// six callers of `relocate_window_to_workspace` leaves it permanently detached: invisible to
-    /// layout, `space_with_window`, and removal change reporting (origin/main keeps it active).
+    /// A float kept by a preserve-floating removal takes part again wherever a move takes it.
     #[test]
-    fn redteam_relocate_window_to_workspace_leaves_detached_float_orphaned() {
+    fn a_float_kept_by_a_native_move_rejoins_where_it_is_moved() {
         let (s1, s2) = (SpaceId::new(10), SpaceId::new(20));
         let screen = rect(0., 0., 1440., 900.);
         let w1 = win(1, 1);
@@ -5166,11 +5163,9 @@ mod verify_10_floating_repros {
         );
     }
 
-    /// Bug 1b: A minimized tile detached by `set_workspace_floating(ws0, true)` stays detached
-    /// after being unminimized and moved via `MoveWindowToWorkspace` onto floating `ws1`, so it
-    /// never appears in layout or `space_with_window`.
+    /// A minimised tile of a workspace that starts floating is found where a move takes it.
     #[test]
-    fn redteam_minimized_tile_detached_by_flag_stays_detached_after_move() {
+    fn a_minimised_tile_of_a_newly_floating_workspace_is_found_after_a_move() {
         let s1 = SpaceId::new(10);
         let screen = rect(0., 0., 1440., 900.);
         let mut eng =
@@ -5223,12 +5218,10 @@ mod verify_10_floating_repros {
         );
     }
 
-    /// Bug 2: `set_workspace_floating(ws, true)` detaches minimized tiles instead of keeping them
-    /// as non-participating workspace members. `space_with_window` returns `None`, and both
-    /// `WindowRemoved` and `AppClosed` report `changed == false`, diverging from `origin/main`
-    /// (`Some(s1)`, `true`, `true`) and from windows minimized after the flag turns on.
+    /// A minimised tile stays in its workspace when the workspace starts floating, as origin/main's
+    /// floating layout kept it.
     #[test]
-    fn redteam_minimized_tile_floated_by_flag_diverges_from_main_membership() {
+    fn a_minimised_tile_stays_a_member_when_its_workspace_starts_floating() {
         let s1 = SpaceId::new(10);
         // Case A: minimized tile -> flag on -> space_with_window & WindowRemoved
         let (sw_a, rem_a) = {
@@ -5313,12 +5306,10 @@ mod verify_10_floating_repros {
         );
     }
 
-    /// Bug 3a: `switch_workspace_layout_mode` (via `SetWorkspaceLayout` or
-    /// `update_virtual_workspace_settings`) replaces `workspace.layout_system` and only restores
-    /// `inactive` for tiled windows. A minimized floating window loses its `inactive` mark, so
-    /// unminimizing it (`WindowAdded`) reports `changed == false` (origin/main: `true`).
+    /// A minimised float keeps sitting out through a layout mode switch, so unminimising it is a
+    /// change.
     #[test]
-    fn redteam_switch_layout_mode_clears_inactive_on_minimized_float() {
+    fn a_layout_mode_switch_keeps_a_minimised_float_sitting_out() {
         let s1 = SpaceId::new(10);
         // Path 1: minimized hand float on tiled bsp -> SetWorkspaceLayout(MasterStack) -> WindowAdded
         let add_tiled = {
@@ -5391,11 +5382,10 @@ mod verify_10_floating_repros {
         );
     }
 
-    /// Bug 3b: `restore_native_layout` replaces `current.layout_system` and only re-applies
-    /// `set_window_participation` for tiled windows in `desired`. A minimized hand float loses its
-    /// `inactive` mark, so unminimizing it (`WindowAdded`) reports `changed == false` (origin/main: `true`).
+    /// A minimised hand float keeps sitting out when a native layout is restored, so unminimising
+    /// it is a change.
     #[test]
-    fn redteam_restore_native_layout_clears_inactive_on_minimized_float() {
+    fn a_restored_native_layout_keeps_a_minimised_float_sitting_out() {
         let (s1, s2) = (SpaceId::new(10), SpaceId::new(20));
         let mut eng =
             LayoutEngine::new(&VirtualWorkspaceSettings::default(), &LayoutSettings::default());
@@ -5458,13 +5448,10 @@ mod verify_10_floating_repros {
         );
     }
 
-    /// Bug 4: `remove_window_internal` computes `for_flag` from `window_store.workspace_for_window`
-    /// rather than `last_workspace_for_window`. When the store dropped a flag-only float into
-    /// `departed` before `WindowRemovedPreserveFloating`, `for_flag` is false, leaving a reasonless
-    /// detached float and stale `departed` entry; re-adding it on a tiled workspace floats it with
-    /// no reason `(true, false, false)` (origin/main unfloats and tiles it).
+    /// A window that floated only for the flag, removed after the store dropped it, does not float
+    /// on elsewhere.
     #[test]
-    fn redteam_preserve_floating_after_store_drop_leaves_reasonless_float() {
+    fn a_flag_float_the_store_dropped_does_not_travel() {
         let (s1, s2) = (SpaceId::new(10), SpaceId::new(20));
         let mut eng =
             LayoutEngine::new(&VirtualWorkspaceSettings::default(), &LayoutSettings::default());
@@ -5508,11 +5495,9 @@ mod verify_10_floating_repros {
         );
     }
 
-    /// Bug 5: `WindowStore::replace_window_identity` never removes `to` from `departed`.
-    /// When a live floating window on `s2` is rekeyed onto an older `WindowId` left in `departed`
-    /// for `s1`, clearing its workspace assignment causes `space_with_window` to resurrect `Some(s1)`.
+    /// A window given another identity keeps no departed workspace under either id.
     #[test]
-    fn redteam_stale_departed_survives_replace_identity_and_resurrects_wrong_space() {
+    fn a_rekeyed_window_has_no_departed_workspace() {
         let (s1, s2) = (SpaceId::new(10), SpaceId::new(20));
         let mut eng =
             LayoutEngine::new(&VirtualWorkspaceSettings::default(), &LayoutSettings::default());
@@ -5558,12 +5543,10 @@ mod verify_10_floating_repros {
         );
     }
 
-    /// Bug 6a: `WindowObserved` unconditionally calls `add_floating_for_flag` on a floating
-    /// workspace even when it is hidden. On startup restore of a hand float saved on a hidden
-    /// floating workspace, `adopt_saved_window` restores `by_hand = true`, then `WindowObserved`
-    /// wipes it to `false` — disagreeing with no restart, `restore_layout`, and `settle_awaited_windows`.
+    /// Restoring at startup keeps hand records on a hidden floating workspace until it lays the
+    /// windows out.
     #[test]
-    fn redteam_startup_restore_wipes_by_hand_on_hidden_floating_workspace() {
+    fn startup_restore_keeps_hand_records_on_a_hidden_floating_workspace() {
         let s1 = SpaceId::new(10);
         let settings = VirtualWorkspaceSettings::default();
         let mut eng = LayoutEngine::new(&settings, &LayoutSettings::default());
@@ -5611,10 +5594,9 @@ mod verify_10_floating_repros {
         );
     }
 
-    /// Bug 6b: Without any restart, a title-change `WindowObserved` on a hand float parked on a
-    /// hidden floating workspace wipes `by_hand` while the workspace is still hidden.
+    /// Observing a hand float again on a hidden floating workspace keeps its hand record.
     #[test]
-    fn redteam_window_observed_on_hidden_floating_workspace_wipes_by_hand() {
+    fn observing_a_window_keeps_its_hand_record_on_a_hidden_floating_workspace() {
         let s1 = SpaceId::new(10);
         let mut eng =
             LayoutEngine::new(&VirtualWorkspaceSettings::default(), &LayoutSettings::default());
@@ -5648,14 +5630,9 @@ mod verify_10_floating_repros {
         );
     }
 
-    /// Bug 7: `relocate_window_to_workspace` forces `was_floating = false` whenever
-    /// `source_floating_layout` is true under `WindowRelocation::Workspace`, overriding
-    /// `own_reasons` and tiling both app-rule floats (`by_rule`) and hidden hand floats (`by_hand`)
-    /// when moved off a floating workspace to a tiled workspace via `MoveWindowToWorkspace`,
-    /// `move_window_to_space`, `relocate_window_to_active_workspace`, or PerDisplay
-    /// `move_active_workspace_to_space`.
+    /// A move off a floating workspace keeps floating the windows that float for their own reasons.
     #[test]
-    fn redteam_move_window_to_workspace_off_floating_ws_tiles_own_reason_floats() {
+    fn a_move_off_a_floating_workspace_keeps_floats_with_their_own_reason() {
         let (s1, s2) = (SpaceId::new(10), SpaceId::new(20));
 
         // Case A: app-rule float (`by_rule = true`) moved from floating ws0 to tiled ws1
@@ -5738,11 +5715,9 @@ mod verify_10_floating_repros {
         );
     }
 
-    /// Bug 8: PerDisplay `remap_space` calls `add_window_to_layout` on rehomed minimized windows,
-    /// which sets `window_participates = true` despite `is_temporarily_unavailable`, so later
-    /// unminimizing (`WindowAdded`) reports `changed == false` (origin/main: `true`).
+    /// A minimised window rehomed by remap_space keeps sitting out.
     #[test]
-    fn redteam_remap_space_unsuspends_minimized_rehomed_window() {
+    fn remap_space_keeps_a_rehomed_minimised_window_sitting_out() {
         let (s1, s2) = (SpaceId::new(10), SpaceId::new(20));
         let mut settings = VirtualWorkspaceSettings::default();
         settings.mode = WorkspaceMode::PerDisplay;
@@ -5775,19 +5750,15 @@ mod verify_10_floating_repros {
         );
     }
 
-    /// Bug 9: `restore_layout` drops pending entries for replaced workspaces via
-    /// `self.persistence.pending.retain(...)` at `restore.rs:202` without clearing
-    /// `self.floating.last_focus()`, leaving `last_floating_focus` pointing to a dead window
-    /// (same class as verify-9 blocker 20, missed in `restore_layout`).
+    /// restore_layout forgets a floating focus on a saved window it drops.
     #[test]
-    fn redteam_restore_layout_leaves_dangling_last_floating_focus_after_dropping_pending() {
+    fn restore_layout_forgets_a_floating_focus_on_a_dropped_saved_window() {
         let s1 = SpaceId::new(10);
         let settings = VirtualWorkspaceSettings::default();
         let mut eng = LayoutEngine::new(&settings, &LayoutSettings::default());
         let mut st = WindowStore::default();
         expose(&mut eng, &mut st, &[s1]);
-        // Rewritten setup (round 11): a floating workspace's own windows no longer set the
-        // floating focus (origin/main's floating layout did not; R1 blocker 12), so the focused
+        // A floating workspace's own windows do not set the floating focus, so the focused
         // float is a hand float over tiles.
         let w_dead = win(1, 1);
         let _ = open_win(
@@ -5807,7 +5778,7 @@ mod verify_10_floating_repros {
         let mut eng_empty = LayoutEngine::new(&settings, &LayoutSettings::default());
         let mut st_empty = WindowStore::default();
         expose(&mut eng_empty, &mut st_empty, &[s1]);
-        let empty_path = std::env::temp_dir().join("redteam_r10_restore_dangling_focus.ron");
+        let empty_path = std::env::temp_dir().join("restore_dangling_focus.ron");
         eng_empty.save_current_layout(empty_path.clone(), &st_empty, Some(s1)).unwrap();
 
         let mut eng2 = LayoutEngine::deserialize_from_str(&saved_with_dead).unwrap();
@@ -5838,11 +5809,9 @@ mod verify_10_floating_repros {
         );
     }
 
-    /// Bug 10: `discard_saved_window` clears `self.floating.last_focus()` without checking whether
-    /// that `WindowId` belongs to a live floating window. A colliding saved ID discarded during
-    /// scoped or unmatched `restore_layout` wipes live floating focus (including on an untouched display).
+    /// Discarding a saved window leaves the floating focus on a live window with the same id.
     #[test]
-    fn redteam_discard_saved_window_wipes_live_floating_focus_on_id_collision() {
+    fn a_discarded_saved_window_leaves_a_live_floating_focus_with_its_id() {
         let (s1, s2) = (SpaceId::new(10), SpaceId::new(20));
         let mut settings = VirtualWorkspaceSettings::default();
         settings.mode = WorkspaceMode::PerDisplay;
@@ -5862,7 +5831,7 @@ mod verify_10_floating_repros {
             101,
             rect(10., 10., 400., 300.),
         );
-        let path = std::env::temp_dir().join("redteam_r10_collide_focus.ron");
+        let path = std::env::temp_dir().join("collide_focus.ron");
         eng_save.save_current_layout(path.clone(), &st_save, Some(s1)).unwrap();
 
         // Case A: w_id is a live focused floating window on untouched floating s2
@@ -5870,8 +5839,7 @@ mod verify_10_floating_repros {
             let mut eng = LayoutEngine::new(&settings, &LayoutSettings::default());
             let mut st = WindowStore::default();
             expose(&mut eng, &mut st, &[s1, s2]);
-            // Rewritten setup (round 11): a floating workspace's own windows no longer set the
-            // floating focus (origin/main's floating layout did not; R1 blocker 12), so the focused
+            // A floating workspace's own windows do not set the floating focus, so the focused
             // float is a hand float over tiles.
             let _ = open_win(
                 &mut eng,
@@ -5943,12 +5911,9 @@ mod verify_10_floating_repros {
         );
     }
 
-    /// Bug 11: When a live already-assigned tiled window (`laid_out == true`) changes title while
-    /// `is_restoring()` and matches a pending saved float on another workspace, `adopt_saved_window`
-    /// moves and floats it before `WindowObserved` runs without detaching it, so `WindowObserved`
-    /// reports `changed == false` (origin/main: `true`).
+    /// A title change that matches a tile to a saved float is a change.
     #[test]
-    fn redteam_title_change_reapply_matching_pending_float_reports_changed_false() {
+    fn a_title_change_that_matches_a_saved_float_is_a_change() {
         let s1 = SpaceId::new(10);
         let settings = VirtualWorkspaceSettings::default();
         let mut eng = LayoutEngine::new(&settings, &LayoutSettings::default());
@@ -5995,12 +5960,10 @@ mod verify_10_floating_repros {
         );
     }
 
-    /// Bug 12: External claims remove the window from `workspace_windows(ws)`, so
-    /// `set_workspace_floating(ws, false)` (and PerDisplay `remap_space`) never clears a flag-only
-    /// float on a claimed window. When released and readmitted (`claims.rs:92-119`), the window
-    /// returns to the now-tiled workspace as a reasonless float `(true, false, false)` (origin/main tiles it).
+    /// A claimed window that floated for the flag tiles when it is readmitted after the flag went
+    /// off.
     #[test]
-    fn redteam_claimed_flag_float_survives_flag_off_as_reasonless_float() {
+    fn a_claimed_flag_float_tiles_when_readmitted_after_the_flag_goes() {
         let (s1, s2) = (SpaceId::new(10), SpaceId::new(20));
 
         // Case A: flag turned off while window is claimed
@@ -6080,12 +6043,9 @@ mod verify_10_floating_repros {
         );
     }
 
-    /// Bug 13 (Low / main-parity divergence): Because `floating_membership` applies
-    /// `FloatingLayout` semantics to hand floats on tiled workspaces as well, suspended and
-    /// inactive hand floats and `AppClosed` on hand floats diverge from `origin/main`'s
-    /// `active_floating_windows` semantics.
+    /// Events on suspended and sitting-out hand floats report changes as origin/main does.
     #[test]
-    fn redteam_suspended_and_inactive_hand_float_events_diverge_from_main() {
+    fn hand_float_events_report_changes_as_main_does() {
         let s1 = SpaceId::new(10);
         // Active hand float -> WindowSuspended -> space_with_window, WindowRemoved
         let (sw_susp, rem_after_susp) = {
@@ -6166,8 +6126,6 @@ mod verify_10_floating_repros {
              sw_susp={sw_susp:?}, rem_after_susp={rem_after_susp}, inact_susp={inact_susp}, inact_rem={inact_rem}, app_closed={app_closed}"
         );
     }
-
-    // Round 11 checks (the implementer's), each the guard of one round-11 change.
 
     /// toggle_focus_floating from a tile goes to a float shown over that display's tiles, never
     /// to the float focused last on another display.
@@ -6326,6 +6284,85 @@ mod verify_10_floating_repros {
         assert!(
             !resp.changed,
             "a title change on a floating workspace reported a change"
+        );
+    }
+
+    /// A hand float moved onto a hidden floating workspace keeps its hand record until that
+    /// workspace lays it out, so moved on to a tiled workspace first it still floats.
+    #[test]
+    fn a_hand_float_passing_through_a_hidden_floating_workspace_keeps_floating() {
+        let s1 = SpaceId::new(10);
+        let mut eng =
+            LayoutEngine::new(&VirtualWorkspaceSettings::default(), &LayoutSettings::default());
+        let mut st = WindowStore::default();
+        expose(&mut eng, &mut st, &[s1]);
+        let hidden = eng.workspaces.workspace_ids(s1)[1];
+        assert!(eng.set_workspace_floating(&st, hidden, true));
+        let w = win(1, 1);
+        let _ = open_win(
+            &mut eng,
+            &mut st,
+            s1,
+            w,
+            "com.t.A",
+            "A",
+            101,
+            rect(10., 10., 400., 300.),
+        );
+        toggle_float_hand(&mut eng, &mut st, s1, w);
+        for index in [1, 2] {
+            let _ = eng.handle_virtual_workspace_command(
+                &mut st,
+                s1,
+                &LayoutCommand::MoveWindowToWorkspace {
+                    workspace: rift_protocol::WorkspaceSelector::Index(index),
+                    follow: false,
+                    window_id: Some(w.idx.get()),
+                },
+            );
+        }
+        assert!(
+            eng.floating.is_floating(w),
+            "a hand float that passed through a hidden floating workspace tiled"
+        );
+    }
+
+    /// A minimised float of a floating workspace keeps sitting out when a native layout is
+    /// restored there, so unminimising it is a change.
+    #[test]
+    fn a_restored_native_layout_keeps_a_floating_workspace_float_sitting_out() {
+        let (s1, s2) = (SpaceId::new(10), SpaceId::new(20));
+        let mut eng =
+            LayoutEngine::new(&VirtualWorkspaceSettings::default(), &LayoutSettings::default());
+        let mut st = WindowStore::default();
+        expose(&mut eng, &mut st, &[s1, s2]);
+        let ws1 = eng.workspaces.active_workspace(s1).unwrap();
+        let ws2 = eng.workspaces.active_workspace(s2).unwrap();
+        let (w_t1, w_t2, w_fl) = (win(1, 1), win(1, 2), win(2, 1));
+        for (w, app, sys) in [
+            (w_t1, "com.t.T", 101),
+            (w_t2, "com.t.T", 102),
+            (w_fl, "com.t.F", 201),
+        ] {
+            let _ = open_win(&mut eng, &mut st, s1, w, app, "W", sys, rect(0., 0., 700., 900.));
+        }
+        assert!(eng.set_workspace_floating(&st, ws1, true));
+        eng.begin_native_reconcile(&st, &[(w_t2, s2)]);
+        let _ = eng.handle_event(&mut st, LayoutEvent::WindowRemovedPreserveFloating(w_t2));
+        eng.workspaces.assign_window_to_workspace(&mut st, s2, w_t2, ws2);
+        let _ = eng.handle_event(&mut st, LayoutEvent::WindowAdded(s2, w_t2));
+        eng.finish_native_reconcile(&st);
+
+        st.set_minimized_visibility(w_fl, true);
+        assert!(eng.handle_event(&mut st, LayoutEvent::WindowSuspended(w_fl)).response.changed);
+        let _ = eng.handle_event(&mut st, LayoutEvent::WindowRemovedPreserveFloating(w_t2));
+        eng.workspaces.assign_window_to_workspace(&mut st, s1, w_t2, ws1);
+        let _ = eng.handle_event(&mut st, LayoutEvent::WindowAdded(s1, w_t2));
+
+        st.set_minimized_visibility(w_fl, false);
+        assert!(
+            eng.handle_event(&mut st, LayoutEvent::WindowAdded(s1, w_fl)).response.changed,
+            "the restored native layout took the minimised float back in"
         );
     }
 }

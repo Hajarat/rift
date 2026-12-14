@@ -62,7 +62,7 @@ impl Translated {
 }
 
 /// What reading a config file met: the removed names it translated, and the parts an edit must
-/// write back as they were written, each as written.
+/// write back as the file had them.
 #[derive(Default, Debug)]
 pub(super) struct Written {
     /// Each removed name or setting translated, in reading order.
@@ -362,18 +362,19 @@ pub(super) fn keep_removed_names(
     };
     let as_value =
         |written: &toml::Value| written.serialize(toml_edit::ser::ValueSerializer::new()).ok();
-    let rules = |table: Option<&toml::Value>| {
-        table?.get("workspace_rules").and_then(toml::Value::as_array).cloned()
-    };
-    let names = |table: Option<&toml::Value>| {
-        table?.get("workspace_names").and_then(toml::Value::as_array).cloned()
+    let list = |table: Option<&toml::Value>, key: &str| {
+        table?.get(key).and_then(toml::Value::as_array).cloned()
     };
     if let (Some(old), Some(new), Some(slots)) = (
-        rules(before),
-        rules(Some(after)),
+        list(before, "workspace_rules"),
+        list(Some(after), "workspace_rules"),
         value.get_mut("workspace_rules").and_then(toml_edit::Value::as_array_mut),
     ) {
-        let paired = super::document::pair_rules(&old, &new, [names(before), names(Some(after))]);
+        let names = [
+            list(before, "workspace_names"),
+            list(Some(after), "workspace_names"),
+        ];
+        let paired = super::document::pair_rules(&old, &new, names);
         for (index, paired) in paired.into_iter().enumerate() {
             if let Some(old_index) = paired.filter(|&old_index| old[old_index] == new[index])
                 && let Some(rule) = written.rules.get(old_index)

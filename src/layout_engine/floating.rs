@@ -105,11 +105,13 @@ impl FloatingManager {
         self.by_rule.insert(window_id);
     }
 
-    /// A floating workspace lays the window out, so from now on it floats for the flag, unless
-    /// an app rule floats it as well.
-    pub(crate) fn add_floating_for_flag(&mut self, window_id: WindowId) {
+    /// The window floats for its workspace's flag. Its hand record goes once that workspace lays
+    /// it out (`laid_out`, the workspace is shown); a hidden workspace keeps it until then.
+    pub(crate) fn add_floating_for_flag(&mut self, window_id: WindowId, laid_out: bool) {
         self.add_floating(window_id);
-        self.by_hand.remove(&window_id);
+        if laid_out {
+            self.by_hand.remove(&window_id);
+        }
     }
 
     pub(crate) fn floated_by_hand(&self, window_id: WindowId) -> bool {
@@ -496,7 +498,7 @@ mod tests {
     fn identity_transfer_and_app_exit_carry_the_hand_float_record() {
         let mut floating = FloatingManager::new();
         let (saved_hand, live_flag) = (WindowId::new(10, 1), WindowId::new(20, 1));
-        floating.add_floating_for_flag(live_flag);
+        floating.add_floating_for_flag(live_flag, true);
         floating.add_floating_by_hand(saved_hand);
         floating.transfer_window_identity(saved_hand, live_flag);
         assert!(
@@ -505,7 +507,7 @@ mod tests {
         );
 
         let (from_flag, to_hand) = (WindowId::new(30, 1), WindowId::new(40, 1));
-        floating.add_floating_for_flag(from_flag);
+        floating.add_floating_for_flag(from_flag, true);
         floating.add_floating_by_hand(to_hand);
         floating.transfer_window_identity(from_flag, to_hand);
         assert!(
