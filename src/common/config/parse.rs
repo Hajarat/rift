@@ -428,16 +428,11 @@ pub(super) fn layout_name(item: &toml_edit::Item) -> Option<&str> {
 pub(super) fn removed_layout_set_at(text: &str, key: &str) -> Option<String> {
     let parts: Vec<&str> = key.split('.').collect();
     find_removed_layouts(text).into_iter().find_map(|found| {
-        let name_at: Vec<String> = found
-            .name_at
-            .iter()
-            .map(|segment| match segment {
-                Segment::Key(key) => key.clone(),
-                Segment::Index(index) => index.to_string(),
-            })
-            .collect();
-        // The key sets the name, a table holding it, or a part of an enum-table spelling.
-        name_at.iter().zip(&parts).all(|(name, part)| name == part).then(|| {
+        let matches = |(segment, part): (&Segment, &&str)| match segment {
+            Segment::Key(name) => name == part,
+            Segment::Index(index) => index.to_string() == *part,
+        };
+        found.name_at.iter().zip(&parts).all(matches).then(|| {
             format!(
                 "{key} names a removed layout. The layouts are bsp, master_stack and scrolling; \
                  floating is a workspace flag (floating = true)"
@@ -518,16 +513,10 @@ fn find_removed_layouts(text: &str) -> Vec<RemovedLayout> {
         for index in 0.. {
             let Some(rule) = rules.get(index) else { break };
             // A rule can also be written positionally: [workspace, layout, display, floating].
-            let positional = rule.is_array();
-            let (layout_at, floating) = if positional {
-                (Segment::Index(1), rule.get(3))
+            let (layout_at, layout, floating) = if rule.is_array() {
+                (Segment::Index(1), rule.get(1), rule.get(3))
             } else {
-                (key("layout"), rule.get("floating"))
-            };
-            let layout = if positional {
-                rule.get(1)
-            } else {
-                rule.get("layout")
+                (key("layout"), rule.get("layout"), rule.get("floating"))
             };
             let Some(layout) = layout else { continue };
             let Some(name) = layout_name(layout) else { continue };
@@ -593,15 +582,10 @@ fn find_removed_layouts(text: &str) -> Vec<RemovedLayout> {
                     continue;
                 };
                 // Its arguments can also be written positionally: [workspace, mode].
-                let mode_at = if args.is_array() {
-                    Segment::Index(1)
+                let (mode_at, mode) = if args.is_array() {
+                    (Segment::Index(1), args.get(1))
                 } else {
-                    key("mode")
-                };
-                let mode = if args.is_array() {
-                    args.get(1)
-                } else {
-                    args.get("mode")
+                    (key("mode"), args.get("mode"))
                 };
                 let Some(mode) = mode else { continue };
                 let Some(name) = layout_name(mode) else { continue };

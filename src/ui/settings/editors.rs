@@ -2635,8 +2635,6 @@ workspace_rules = [
         }
     }
 
-    const THREE_WORKSPACES: &str = "[settings]\n[keys]\n[virtual_workspaces]\nmode='global'\ndefault_workspace_count=3\nworkspace_names=['one','two','three']\n";
-
     /// Saves `edit` of `rules` the way the sheet's Done action does, as one edit of the whole
     /// draft, and checks that the saved text loads back to the draft, floating flags and layouts
     /// included.
@@ -2644,7 +2642,7 @@ workspace_rules = [
         use crate::model::virtual_workspace::WorkspaceStore;
         use crate::sys::screen::SpaceId;
 
-        let doc = ConfigDocument::parse(&format!("{THREE_WORKSPACES}{rules}\n")).unwrap();
+        let doc = ConfigDocument::parse(&format!("[settings]\n[keys]\n[virtual_workspaces]\nmode='global'\ndefault_workspace_count=3\nworkspace_names=['one','two','three']\n{rules}\n")).unwrap();
         let mut draft = doc.source().unwrap();
         edit(&mut draft);
         let wire: ConfigSource =
@@ -2683,7 +2681,10 @@ workspace_rules = [
         saved
     }
 
-    const OLD_FLOATING_RULE: &str = r#"[settings]
+    /// An edited rule still spelled `layout = "floating"` is written the new way.
+    #[test]
+    fn a_display_edit_writes_an_old_floating_rule_the_new_way() {
+        let text = r#"[settings]
 [keys]
 [virtual_workspaces]
 mode = "global"
@@ -2694,11 +2695,7 @@ workspace_rules = [
     layout = "floating", display = "builtin" },
 ]
 "#;
-
-    /// An edited rule still spelled `layout = "floating"` is written the new way.
-    #[test]
-    fn a_display_edit_writes_an_old_floating_rule_the_new_way() {
-        let mut doc = ConfigDocument::parse(OLD_FLOATING_RULE).unwrap();
+        let mut doc = ConfigDocument::parse(text).unwrap();
         doc.update(|s| set_workspace_display(s, 1, vec!["right".into()])).unwrap();
         assert!(workspace_floats(&doc.runtime().unwrap(), 1));
         let text = doc.to_string();

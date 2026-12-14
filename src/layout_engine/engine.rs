@@ -5710,7 +5710,7 @@ mod hand_floating_tests {
     }
 
     /// Two windows of a floating workspace, both fullscreen, share one frame; Left and Right still
-    /// move focus between them, as they did when floating was a layout.
+    /// move focus between them.
     #[test]
     fn two_fullscreen_windows_on_a_floating_workspace_stay_reachable() {
         let mut rig = Rig::new();
@@ -6188,7 +6188,7 @@ mod flag_floating_tests {
 
     /// One display and a floating workspace with three windows: 1 and 2 are fullscreen, 3 sits
     /// to one side. Every window can be brought into focus from every other with move_focus,
-    /// as when floating was a layout, whichever side window 3 is on.
+    /// whichever side window 3 is on.
     #[test]
     fn two_fullscreen_windows_and_a_third_on_a_floating_workspace_stay_reachable() {
         let mut failures = Vec::new();
@@ -6232,7 +6232,7 @@ mod flag_floating_tests {
         assert!(
             failures.is_empty(),
             "windows 1 and 2 are fullscreen on a floating workspace beside window 3, on the only \
-             display, and a window can no longer be brought into focus: {failures:#?}"
+             display, and a window cannot be brought into focus: {failures:#?}"
         );
     }
 
@@ -6273,7 +6273,7 @@ mod flag_floating_tests {
         assert!(
             failures.is_empty(),
             "three windows float by hand on a tiled workspace with no tiles, on the only \
-             display; 1 and 2 share a centre, and a window can no longer be brought into focus: \
+             display; 1 and 2 share a centre, and a window cannot be brought into focus: \
              {failures:#?}"
         );
     }
@@ -7405,7 +7405,7 @@ mod hidden_floating_workspace_tests {
     /// A hand float on a tiled workspace is still one after a restart: parked on a hidden
     /// floating desktop and moved back, it keeps floating.
     #[test]
-    fn restart_on_tiled_workspace_loses_hand_float_record() {
+    fn a_hand_float_on_a_tiled_workspace_keeps_its_record_across_a_restart() {
         let settings = VirtualWorkspaceSettings::default();
         let (left, right) = (SpaceId::new(900), SpaceId::new(901));
         let w_hand = WindowId::new(8, 3);

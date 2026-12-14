@@ -277,17 +277,16 @@ fn patch(
                             && if same_count {
                                 old.get("workspace") == selector
                             } else {
-                                old == new
-                                    || ["layout", "floating", "display"].iter().any(|property| {
-                                        new.get(property).is_none()
-                                            && old.get(property).is_some()
-                                            && old
-                                                .as_table()
-                                                .unwrap()
-                                                .iter()
-                                                .filter(|(key, _)| key.as_str() != *property)
-                                                .eq(new.as_table().unwrap().iter())
-                                    })
+                                ["layout", "floating", "display"].iter().any(|property| {
+                                    new.get(property).is_none()
+                                        && old.get(property).is_some()
+                                        && old
+                                            .as_table()
+                                            .unwrap()
+                                            .iter()
+                                            .filter(|(key, _)| key.as_str() != *property)
+                                            .eq(new.as_table().unwrap().iter())
+                                })
                             }
                     }) {
                         matched[index] = Some(old);
@@ -299,21 +298,6 @@ fn patch(
                     if matched[index].is_none()
                         && let Some(old) = values.iter().enumerate().position(|(i, old)| {
                             !used[i] && old.get("workspace") == new.get("workspace")
-                        })
-                    {
-                        matched[index] = Some(old);
-                        used[old] = true;
-                    }
-                }
-                // A renamed workspace's rule differs from its old self only in the selector.
-                fn without_selector(rule: &toml::Value) -> Option<Vec<(&String, &toml::Value)>> {
-                    let rule = rule.as_table()?;
-                    Some(rule.iter().filter(|(key, _)| key.as_str() != "workspace").collect())
-                }
-                for (index, new) in new_values.iter().enumerate() {
-                    if matched[index].is_none()
-                        && let Some(old) = values.iter().enumerate().position(|(i, old)| {
-                            !used[i] && without_selector(old) == without_selector(new)
                         })
                     {
                         matched[index] = Some(old);
