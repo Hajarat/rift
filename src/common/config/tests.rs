@@ -2007,3 +2007,291 @@ mod positional_layouts {
         );
     }
 }
+
+/// Over random rule lists and random edits (each rule kept, changed in one property or removed,
+/// and new rules put in anywhere), Settings pairs every rule the edit kept with an equal old rule,
+/// never reorders rules, and keeps as many unchanged rules as the edit did.
+#[test]
+fn rule_pairing_keeps_every_untouched_rule_in_order_over_random_edits() {
+    use toml::Value;
+
+    let mut state = 0x2545_f491_4f6c_dd1du64;
+    let mut below = |n: usize| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state % n as u64) as usize
+    };
+    let mut rule = |below: &mut dyn FnMut(usize) -> usize| {
+        let mut table = toml::map::Map::new();
+        table.insert("workspace".into(), Value::Integer(below(2) as i64));
+        match below(3) {
+            0 => {}
+            1 => drop(table.insert("layout".into(), Value::String("bsp".into()))),
+            _ => drop(table.insert("layout".into(), Value::String("scrolling".into()))),
+        }
+        if below(2) == 0 {
+            table.insert("display".into(), Value::String("left".into()));
+        }
+        if below(2) == 0 {
+            table.insert("floating".into(), Value::Boolean(true));
+        }
+        Value::Table(table)
+    };
+    for case in 0..20_000 {
+        let old: Vec<Value> = (0..below(6)).map(|_| rule(&mut below)).collect();
+        // The edit, with the old rule each new rule came from and whether it changed.
+        let mut new = Vec::new();
+        let mut truth = Vec::new();
+        for (index, value) in old.iter().enumerate() {
+            match below(5) {
+                0 => continue,
+                1 => {
+                    let mut changed = value.as_table().unwrap().clone();
+                    let property = ["layout", "display", "floating"][below(3)];
+                    if changed.remove(property).is_none() {
+                        changed.insert(property.into(), Value::Boolean(true));
+                    }
+                    new.push(Value::Table(changed));
+                    truth.push(None);
+                }
+                _ => {
+                    new.push(value.clone());
+                    truth.push(Some(index));
+                }
+            }
+        }
+        if below(3) == 0 {
+            let at = below(new.len() + 1);
+            new.insert(at, rule(&mut below));
+            truth.insert(at, None);
+        }
+        let paired = super::document::pair_rules(&old, &new);
+        let order: Vec<usize> = paired.iter().flatten().copied().collect();
+        assert!(
+            order.windows(2).all(|pair| pair[0] < pair[1]),
+            "case {case}: rules reordered {paired:?}\nold {old:?}\nnew {new:?}"
+        );
+        // A changed or new rule can come out equal to some old rule; the edit is then ambiguous
+        // and only the count of unchanged rules below holds.
+        let ambiguous =
+            (truth.iter().zip(&new)).any(|(kept, value)| kept.is_none() && old.contains(value));
+        for (index, kept) in truth.iter().enumerate() {
+            if let Some(kept) = kept
+                && !ambiguous
+            {
+                assert!(
+                    paired[index].is_some_and(|from| old[from] == old[*kept]),
+                    "case {case}: kept rule {index} (old {kept}) paired with {:?}\nold {old:?}\nnew {new:?}",
+                    paired[index]
+                );
+            }
+        }
+        let unchanged = (paired.iter().enumerate())
+            .filter(|(index, from)| from.is_some_and(|from| old[from] == new[*index]))
+            .count();
+        assert!(unchanged >= truth.iter().flatten().count(), "case {case}");
+    }
+}
+
+/// Verify-8's config repros (blockers 1–4, 6–8), ported with their assertions.
+mod verify8 {
+    use serde_json::json;
+
+    use crate::common::config::*;
+
+    #[test]
+    fn redteam_r8_accept_named_ignore_unknown_field() {
+        let text = "[settings]\n[keys]\n'Alt + 1'={set_workspace_layout={workspace=2,mode='floating',extra=1}}\n";
+        let cfg = Config::parse_validated(text).unwrap();
+        println!("named extra: {:?}", cfg.binding_mode_specs);
+    }
+
+    #[test]
+    fn redteam_r8_reject_ambiguous_binding() {
+        let text =
+            "[settings]\n[keys]\n'Alt + 1'={exec='hello',set_workspace_layout={mode='floating'}}\n";
+        assert!(
+            Config::parse_validated(text).is_err(),
+            "accepted two commands as one: {:?}",
+            Config::parse_validated(text).unwrap().binding_mode_specs
+        );
+    }
+
+    #[test]
+    fn redteam_r8_reject_positional_stack() {
+        let text = "[settings.layout]\nstack=[4,35]\n[keys]\n";
+        assert!(
+            Config::parse_validated(text).is_err(),
+            "accepted positional stack: {:?}",
+            Config::parse_validated(text).unwrap().settings.layout.stack
+        );
+    }
+
+    #[test]
+    fn redteam_r8_json_runtime_preserves_default() {
+        let cfg = Config::parse_validated("[settings.layout]\nmode='floating'\n[keys]\n").unwrap();
+        let rt: Config = serde_json::from_value(serde_json::to_value(&cfg).unwrap()).unwrap();
+        assert!(cfg.settings.layout == rt.settings.layout, "JSON default changed");
+    }
+
+    #[test]
+    fn redteam_r8_ron_runtime_preserves_default() {
+        let cfg = Config::parse_validated("[settings.layout]\nmode='floating'\n[keys]\n").unwrap();
+        let rt: Config = ron::de::from_str(&ron::ser::to_string(&cfg).unwrap()).unwrap();
+        assert!(
+            cfg.settings.layout == rt.settings.layout,
+            "replay default changed"
+        );
+    }
+
+    #[test]
+    fn redteam_r8_animate_keeps_floating() {
+        let text = "settings=[true,0.3,60.0,'linear',false,false,false,false,'top-to-bottom','Fn',true,[],{mode='floating'}]\n[keys]\n";
+        let (mut doc, cfg) = ConfigDocument::load(text).unwrap();
+        doc.update(|s| s.settings.animate = false).unwrap();
+        let reloaded = Config::parse_validated(&doc.to_string()).unwrap();
+        assert!(
+            cfg.settings.layout == reloaded.settings.layout,
+            "animate edit changed default"
+        );
+    }
+
+    #[test]
+    fn redteam_set_positional_containers() {
+        let mut bad = vec![];
+        for name in [
+            "traditional",
+            "stack",
+            "floating",
+            "bsp",
+            "master_stack",
+            "scrolling",
+        ] {
+            for mode in [json!(name), json!({(name):{}}), json!({(name):[]})] {
+                let removed = matches!(name, "traditional" | "stack" | "floating");
+                for (key, value) in [
+                    (
+                        "virtual_workspaces",
+                        json!([
+                            "global",
+                            true,
+                            2,
+                            true,
+                            true,
+                            false,
+                            false,
+                            false,
+                            false,
+                            ["one", "two"],
+                            0,
+                            false,
+                            [],
+                            [[0, mode]]
+                        ]),
+                    ),
+                    (
+                        "settings",
+                        json!([true,0.3,60.0,"linear",false,false,false,false,"top-to-bottom","Fn",true,[],{"mode":mode}]),
+                    ),
+                    ("virtual_workspaces.workspace_rules", json!([[0, mode]])),
+                    (
+                        "virtual_workspaces.workspace_rules",
+                        json!([{"workspace":0,"layout":mode}]),
+                    ),
+                    ("settings.layout.mode", mode.clone()),
+                    ("settings.layout", json!({"mode":mode})),
+                ] {
+                    let mut doc = ConfigDocument::parse("[settings]\n[keys]\n").unwrap();
+                    let result = doc.set(key, &value);
+                    if result.is_err() != removed {
+                        bad.push(format!("{key} {mode} -> {:?}", result.err()));
+                    }
+                }
+            }
+        }
+        assert!(bad.is_empty(), "{}/108 decisions wrong: {bad:?}", bad.len());
+    }
+
+    #[test]
+    fn redteam_dotted_enum_warning_lines() {
+        for (text, lines) in [
+            (
+                "settings.layout.mode.stack={}\n[keys]\n[[virtual_workspaces.workspace_rules]]\nworkspace=0\nlayout.floating=[]\n",
+                [1, 5],
+            ),
+            (
+                "[settings.layout.mode.stack]\n[keys]\n[[virtual_workspaces.workspace_rules]]\nworkspace=0\n[virtual_workspaces.workspace_rules.layout.floating]\n",
+                [1, 5],
+            ),
+            (
+                "[settings.layout.mode]\n# layout name below\nstack={}\n[keys]\n[[virtual_workspaces.workspace_rules]]\nworkspace=0\n[virtual_workspaces.workspace_rules.layout]\n# dormant for future overrides\nfloating=[]\n",
+                [3, 9],
+            ),
+            (
+                "[settings.layout]\nmode={\n  stack={}\n}\n[keys]\n[[virtual_workspaces.workspace_rules]]\nworkspace=0\nlayout={\n  floating=[]\n}\n",
+                [3, 9],
+            ),
+        ] {
+            Config::parse_validated(text).unwrap();
+            let warnings = removed_layout_warnings(text);
+            assert!(
+                warnings.len() == 2
+                    && warnings
+                        .iter()
+                        .zip(lines)
+                        .all(|(w, n)| w.starts_with(&format!("line {n}:"))),
+                "{text} => {warnings:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn redteam_apply_settings_source_legacy_default() {
+        let doc = ConfigDocument::parse("[settings.layout]\nmode='scrolling'\n[keys]\n").unwrap();
+        let mut v = serde_json::to_value(doc.source().unwrap()).unwrap();
+        v["settings"]["layout"]["mode"] = json!("floating");
+        // Same decode and edit as RiftRequest::ApplySettingsSource. Refusal is OK;
+        // accepting the request as an instruction to tile every workspace isn't.
+        if let Ok(request) = serde_json::from_value::<ConfigSource>(v) {
+            let edited = doc
+                .edited(|s| {
+                    *s = request;
+                    Ok(())
+                })
+                .unwrap();
+            assert!(
+                edited.config.settings.layout.floating,
+                "accepted floating but wrote {}",
+                edited.document
+            );
+        }
+    }
+
+    #[test]
+    fn redteam_ipc_removed_traditional_not_accepted() {
+        let doc = ConfigDocument::parse("[settings.layout]\nmode='scrolling'\n[keys]\n").unwrap();
+        let mut v = serde_json::to_value(doc.source().unwrap()).unwrap();
+        v["settings"]["layout"]["mode"] = json!("traditional");
+        let request = rift_protocol::RiftRequest::ApplySettingsSource {
+            expected_revision: 0,
+            source: v,
+        };
+        let bytes = serde_json::to_vec(&request).unwrap();
+        let Ok(rift_protocol::RiftRequest::ApplySettingsSource { source, .. }) =
+            serde_json::from_slice(&bytes)
+        else {
+            return;
+        };
+        let Ok(incoming) = serde_json::from_value::<ConfigSource>(source) else {
+            return;
+        };
+        let edited = doc.edited(|s| {
+            *s = incoming;
+            Ok(())
+        });
+        if let Ok(edited) = edited {
+            panic!("traditional accepted over IPC: {}", edited.document);
+        }
+    }
+}

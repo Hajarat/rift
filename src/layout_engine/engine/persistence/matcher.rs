@@ -133,15 +133,14 @@ impl LayoutEngine {
                 .update(WindowChange::Remove(live));
             // An app rule's reason counts only while the window's rule still floats it: one
             // removed from the config since the file was saved leaves no reason behind. A file
-            // written before the reasons were saved records none; off a floating workspace such
-            // a window floated by hand or for its rule, and the rule's last result tells which.
-            let by_rule =
-                saved.by_rule || (!saved.by_hand && !self.workspaces[saved.workspace].floating);
-            self.floating.add_restored_floating(
-                live,
-                saved.by_hand,
-                by_rule && window_store.rule_floating(live),
-            );
+            // written before the reasons were saved (origin/main's among them) records none; off
+            // a floating workspace such a window floated for its rule if the rule floats it
+            // still, and by hand otherwise.
+            let unrecorded =
+                !saved.by_hand && !saved.by_rule && !self.workspaces[saved.workspace].floating;
+            let by_rule = (saved.by_rule || unrecorded) && window_store.rule_floating(live);
+            let by_hand = saved.by_hand || (unrecorded && !by_rule);
+            self.floating.add_restored_floating(live, by_hand, by_rule);
             self.floating_positions.store(saved.workspace, live, frame);
         } else {
             self.floating.remove_floating(live);

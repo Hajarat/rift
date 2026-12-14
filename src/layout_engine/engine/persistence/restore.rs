@@ -255,6 +255,11 @@ impl LayoutEngine {
                 // It floated for the flag the file turned off, so it tiles with the rest.
                 self.floating.remove_floating(live);
             }
+            // A workspace the file makes floating floats all it holds, minimised windows too,
+            // which are not laid out now.
+            if self.workspaces[target].floating && !self.floating.is_floating(live) {
+                self.floating.add_floating(live);
+            }
             if !matched && self.floating.is_floating(live) {
                 self.floating_positions.store_if_absent(target, live, frame);
             }
@@ -277,6 +282,7 @@ impl LayoutEngine {
             .collect();
         self.discard_saved_windows(unmatched);
         report.unmatched = scoped.saturating_sub(report.matched);
+        self.refresh_floating_projection(window_store);
         tracing::info!(path = %path.display(), ?report, "Persisted layout restore completed");
         Ok(report)
     }

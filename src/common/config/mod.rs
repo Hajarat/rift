@@ -22,4 +22,6 @@ pub fn load_any(text: &str) {
     let _ = ConfigDocument::load(text);
 }
 #[cfg(test)]
+mod roundtrip_tests;
+#[cfg(test)]
 mod tests;

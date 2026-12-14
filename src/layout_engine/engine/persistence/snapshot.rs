@@ -267,6 +267,7 @@ impl PersistedLayout {
             retile_workspaces: Default::default(),
             evicted: HashMap::default(),
             spread_floating: Default::default(),
+            floating_projection: Default::default(),
             floating: self.floating,
             floating_positions: FloatingPositionStore::default(),
             app_rules: AppRuleEngine::default(),
@@ -314,6 +315,11 @@ impl LayoutEngine {
             }
         };
         for (&window, saved) in &self.persistence.pending {
+            // A live window can take a pending one's id (a native tab replacement rekeys it):
+            // then the live window is the one written, with its own place and reasons.
+            if window_store.workspace_for_window(window).is_some() {
+                continue;
+            }
             identities.windows.insert(window, saved.fingerprint.clone());
             if let Some(frame) = saved.frame {
                 floating.store(saved.workspace, window, frame);

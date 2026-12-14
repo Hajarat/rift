@@ -2351,6 +2351,40 @@ mod tests {
     use super::*;
     use crate::common::config::ConfigDocument;
 
+    // Verify-8's Settings pairing repros (blocker 5), ported with their assertions.
+    #[test]
+    fn redteam_r8_display_reset_untouched_first() {
+        let input = "[settings]\n[keys]\n[virtual_workspaces]\nworkspace_rules=[\n  {workspace=0,layout='floating'},\n  {workspace=0,layout='floating',display='left'},\n]\n";
+        let mut doc = ConfigDocument::parse(input).unwrap();
+        doc.update(|s| set_workspace_display(s, 0, vec![])).unwrap();
+        let saved = doc.to_string();
+        assert!(
+            saved.contains("workspace_rules=[\n  {workspace=0,layout='floating'},"),
+            "untouched first rule changed: {saved}"
+        );
+    }
+
+    #[test]
+    fn redteam_r8_display_reset_deletes_and_collides() {
+        let input = "[settings]\n[keys]\n[virtual_workspaces]\nworkspace_rules=[\n  {workspace=0,display='right'},\n  # keep first surviving rule\n  {workspace=0,layout='floating'},\n  {workspace=0,layout='floating',display='left'},\n]\n";
+        let mut doc = ConfigDocument::parse(input).unwrap();
+        doc.update(|s| set_workspace_display(s, 0, vec![])).unwrap();
+        let saved = doc.to_string();
+        assert!(saved.contains("workspace_rules=[\n  # keep first surviving rule\n  {workspace=0,layout='floating'},"),"untouched first survivor moved: {saved}");
+    }
+
+    #[test]
+    fn redteam_pick_same_as_predecessor() {
+        let input = "[settings]\n[keys]\n[virtual_workspaces]\nworkspace_rules=[\n  {workspace=0,layout='traditional'},\n  {workspace=0,layout='scrolling'},\n]\n";
+        let mut doc = ConfigDocument::parse(input).unwrap();
+        doc.update(|s| set_workspace_layout(s, 0, Some(LayoutMode::Bsp))).unwrap();
+        let saved = doc.to_string();
+        assert!(
+            saved.contains("workspace_rules=[\n  {workspace=0,layout='traditional'},"),
+            "untouched first rule changed: {saved}"
+        );
+    }
+
     #[test]
     fn workspace_edits_preserve_named_rule_and_file_style() {
         let mut repeated = ConfigDocument::parse(

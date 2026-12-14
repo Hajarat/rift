@@ -752,8 +752,10 @@ mod tests {
 
         let snap0 = actor.source_snapshot().unwrap();
         assert!(
-            !snap0.source.settings.layout.floating,
-            "the editable source never holds the old floating default"
+            snap0.source.settings.layout.floating
+                && serde_json::to_value(&snap0.source).unwrap()["settings"]["layout"]["mode"]
+                    == "floating",
+            "the source holds the old floating default as it was written"
         );
         let mut s1 = wire(&snap0.source);
 

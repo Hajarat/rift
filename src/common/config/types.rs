@@ -132,7 +132,7 @@ pub struct VirtualWorkspaceSettings {
 /// Read through `legacy::ConfigRule`, which translates the removed layout names.
 #[serde_with::serde_as]
 #[derive(Serialize, Deserialize, Debug, PartialEq, Clone)]
-#[serde(from = "super::legacy::ConfigRule")]
+#[serde(try_from = "super::legacy::ConfigRule")]
 pub struct WorkspaceLayoutRule {
     pub workspace: WorkspaceSelector,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1376,51 +1376,39 @@ pub struct BspLayoutSettings {
     pub single_window_aspect_ratio: Option<f64>,
 }
 
+/// `[settings.layout]`. It reads and writes through [`super::legacy::LayoutWire`], which keeps an
+/// old `mode = "floating"` as it was written.
 #[derive(Serialize, Deserialize, Debug, PartialEq, Clone, Default, ConfigSchema)]
-#[serde(deny_unknown_fields)]
+#[serde(
+    try_from = "super::legacy::LayoutWire",
+    into = "super::legacy::LayoutWire"
+)]
 pub struct LayoutSettings {
     /// Settings inherited by every layout type unless overridden by its table.
-    #[serde(flatten)]
     #[setting(ignore)]
     pub base: BaseLayoutSettings,
     /// Layout used by workspaces without their own layout override.
-    #[serde(default, deserialize_with = "super::legacy::mode")]
     #[setting(label = "Default layout", choices)]
     pub mode: LayoutMode,
     /// Exit fullscreen on the selected window when moving focus directionally.
-    #[serde(default)]
     #[setting(ignore)]
     pub exit_fullscreen_on_move_focus: bool,
-    /// Workspaces without a `floating` workspace rule start floating. Only the runtime config
-    /// holds it, set from an old `mode = "floating"`; the editable source never does.
-    #[serde(skip)]
+    /// Workspaces without a `floating` workspace rule start floating: an old `mode = "floating"`,
+    /// with `mode` bsp. It writes back as that `mode` while `mode` stays bsp.
     #[setting(ignore)]
     pub floating: bool,
-    /// The removed traditional layout's table: read and ignored.
-    #[serde(
-        default,
-        skip_serializing,
-        deserialize_with = "super::legacy::traditional"
-    )]
-    #[setting(ignore)]
-    pub traditional: (),
     /// BSP layout configuration
-    #[serde(default)]
     #[setting(ignore)]
     pub bsp: BspLayoutSettings,
     /// Stack system configuration
-    #[serde(default)]
     #[setting(ignore)]
     pub stack: StackSettings,
     /// Master/stack layout configuration
-    #[serde(default)]
     #[setting(ignore)]
     pub master_stack: MasterStackSettings,
-    #[serde(default)]
     #[setting(ignore)]
     pub gaps: GapSettings,
     /// Scrolling layout configuration (niri-style columns)
-    #[serde(default)]
     #[setting(ignore)]
     pub scrolling: ScrollingLayoutSettings,
 }
@@ -1666,14 +1654,10 @@ pub enum StackDefaultOrientation {
 #[derive(Serialize, Deserialize, Debug, PartialEq, Clone, ConfigSchema)]
 #[serde(deny_unknown_fields)]
 pub struct StackSettings {
-    /// The removed stack layout's insertion point: read and ignored.
-    #[serde(
-        default,
-        skip_serializing,
-        deserialize_with = "super::legacy::insertion_point"
-    )]
+    /// The removed stack layout's shared settings: read, kept and ignored.
+    #[serde(flatten, deserialize_with = "super::legacy::insertion_point")]
     #[setting(ignore)]
-    pub window_insertion_point: (),
+    pub base: BaseLayoutSettings,
     /// Stack offset - how much each stacked window is offset (in pixels)
     /// With the enhanced stacking system, this creates meaningful visible edges
     /// for each window in the stack while the focused window remains fully visible.
@@ -1743,7 +1727,7 @@ pub struct GapOverride {
 impl Default for StackSettings {
     fn default() -> Self {
         Self {
-            window_insertion_point: (),
+            base: BaseLayoutSettings::default(),
             stack_offset: default_stack_offset(),
             default_orientation: default_stack_orientation(),
         }

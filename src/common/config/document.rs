@@ -120,9 +120,11 @@ impl ConfigDocument {
                 .and_then(Item::as_table_like_mut)
                 .ok_or_else(|| anyhow::anyhow!("Invalid config path: {key}"))?;
         }
-        if let Some(refusal) =
-            super::parse::removed_layout_set_at(&candidate.document.to_string(), key)
-        {
+        if let Some(refusal) = super::parse::removed_layout_set_at(
+            &self.document.to_string(),
+            &candidate.document.to_string(),
+            key,
+        ) {
             anyhow::bail!(refusal);
         }
         let runtime = candidate.runtime()?;
@@ -240,87 +242,7 @@ fn patch(
             if key == "workspace_rules"
                 && let Some(values) = old_values
             {
-                matched.resize(new_values.len(), None);
-                let mut used = vec![false; values.len()];
-                // Rules the edit leaves alone keep their own text. Pair equal rules in order (a
-                // longest common run, its pairs taken from the end, so that removing one of two
-                // equal rules keeps the other's text where it was), then any other equal rule.
-                let mut common = vec![vec![0usize; new_values.len() + 1]; values.len() + 1];
-                for (i, old) in values.iter().enumerate() {
-                    for (j, new) in new_values.iter().enumerate() {
-                        common[i + 1][j + 1] = if old == new {
-                            common[i][j] + 1
-                        } else {
-                            common[i][j + 1].max(common[i + 1][j])
-                        };
-                    }
-                }
-                let (mut i, mut j) = (values.len(), new_values.len());
-                while i > 0 && j > 0 {
-                    if values[i - 1] == new_values[j - 1] {
-                        matched[j - 1] = Some(i - 1);
-                        used[i - 1] = true;
-                        (i, j) = (i - 1, j - 1);
-                    } else if common[i - 1][j] >= common[i][j - 1] {
-                        i -= 1;
-                    } else {
-                        j -= 1;
-                    }
-                }
-                for (index, new) in new_values.iter().enumerate() {
-                    if matched[index].is_none()
-                        && let Some(old) =
-                            values.iter().enumerate().position(|(i, old)| !used[i] && old == new)
-                    {
-                        matched[index] = Some(old);
-                        used[old] = true;
-                    }
-                }
-                // Equal selector occurrence counts mean property edits, not row
-                // deletion. Pair them in source order. When clearing deletes empty
-                // rows, also match the surviving row with just that property removed.
-                for (index, new) in new_values.iter().enumerate() {
-                    if matched[index].is_some() {
-                        continue;
-                    }
-                    let selector = new.get("workspace");
-                    let same_count = values
-                        .iter()
-                        .filter(|old| old.get("workspace") == selector)
-                        .count()
-                        == new_values.iter().filter(|new| new.get("workspace") == selector).count();
-                    if let Some(old) = values.iter().enumerate().position(|(i, old)| {
-                        !used[i]
-                            && if same_count {
-                                old.get("workspace") == selector
-                            } else {
-                                ["layout", "floating", "display"].iter().any(|property| {
-                                    new.get(property).is_none()
-                                        && old.get(property).is_some()
-                                        && old
-                                            .as_table()
-                                            .unwrap()
-                                            .iter()
-                                            .filter(|(key, _)| key.as_str() != *property)
-                                            .eq(new.as_table().unwrap().iter())
-                                })
-                            }
-                    }) {
-                        matched[index] = Some(old);
-                        used[old] = true;
-                    }
-                }
-                // Reserve unchanged occurrences before pairing edited selectors.
-                for (index, new) in new_values.iter().enumerate() {
-                    if matched[index].is_none()
-                        && let Some(old) = values.iter().enumerate().position(|(i, old)| {
-                            !used[i] && old.get("workspace") == new.get("workspace")
-                        })
-                    {
-                        matched[index] = Some(old);
-                        used[old] = true;
-                    }
-                }
+                matched = pair_rules(values, new_values);
             }
             for (index, element) in array.iter_mut().enumerate() {
                 let source = if key == "workspace_rules" {
@@ -402,6 +324,52 @@ fn patch(
         insert_value(table, actual, value);
     }
     Ok(())
+}
+
+/// Pairs each new workspace rule with the old rule it keeps or edits, in order, so rules an edit
+/// leaves alone keep their own text and place. An edit changes rules in place, removes them or
+/// adds them; it never reorders them. So the pairing is the order-keeping one with the most
+/// unchanged rules, then the most edited rules, then the fewest changed properties. A rule
+/// counts as edited when it keeps its selector, or keeps everything else (a rename). Among equal
+/// pairings a rule pairs with the first rule it can, so of equal old rules the first keeps its text
+/// where it was.
+pub(super) fn pair_rules(old: &[toml::Value], new: &[toml::Value]) -> Vec<Option<usize>> {
+    const UNCHANGED: usize = 1000;
+    const EDITED: usize = 100;
+    let score = |old: &toml::Value, new: &toml::Value| -> Option<usize> {
+        if old == new {
+            return Some(UNCHANGED);
+        }
+        let (old, new) = (old.as_table()?, new.as_table()?);
+        let changed: Vec<&String> = old
+            .keys()
+            .chain(new.keys().filter(|key| !old.contains_key(*key)))
+            .filter(|key| old.get(*key) != new.get(*key))
+            .collect();
+        let selector_kept = !changed.iter().any(|key| *key == "workspace");
+        (selector_kept || changed.len() == 1).then(|| EDITED - changed.len())
+    };
+    // The best score for old[i..] against new[j..].
+    let mut best = vec![vec![0usize; new.len() + 1]; old.len() + 1];
+    for i in (0..old.len()).rev() {
+        for j in (0..new.len()).rev() {
+            let paired = score(&old[i], &new[j]).map(|s| best[i + 1][j + 1] + s);
+            best[i][j] = best[i + 1][j].max(best[i][j + 1]).max(paired.unwrap_or(0));
+        }
+    }
+    let mut matched = vec![None; new.len()];
+    let (mut i, mut j) = (0, 0);
+    while i < old.len() && j < new.len() {
+        if score(&old[i], &new[j]).is_some_and(|s| best[i][j] == best[i + 1][j + 1] + s) {
+            matched[j] = Some(i);
+            (i, j) = (i + 1, j + 1);
+        } else if best[i + 1][j] >= best[i][j + 1] {
+            i += 1;
+        } else {
+            j += 1;
+        }
+    }
+    matched
 }
 
 // Commented examples provide insertion anchors, never semantic values.

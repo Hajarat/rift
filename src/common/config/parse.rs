@@ -149,8 +149,7 @@ impl Config {
         // Attempt to deserialize. If it fails, and the error indicates an unknown enum
         // variant, attempt to provide a helpful suggestion.
         match parse_source(buf) {
-            Ok((mut c, translated)) => {
-                c.settings.layout.floating = translated.contains(&Translated::FloatingDefault);
+            Ok((mut c, _)) => {
                 if c.binding_modes.contains_key("default") {
                     bail!("`default` is reserved and cannot be defined in [binding_modes]");
                 }
@@ -432,26 +431,40 @@ pub(super) fn layout_name(item: &toml_edit::Item) -> Option<&str> {
     (entries.next().is_none() && empty).then_some(name)
 }
 
-/// What `config set` says when `key` would set a layout the cut removed in `text`.
-pub(super) fn removed_layout_set_at(text: &str, key: &str) -> Option<String> {
+/// What `config set` says when its edit of `key`, from `before` to `after`, sets a layout the cut
+/// removed.
+pub(super) fn removed_layout_set_at(before: &str, after: &str, key: &str) -> Option<String> {
     let parts: Vec<&str> = key.split('.').collect();
-    find_removed_layouts(text).into_iter().find_map(|found| {
+    let refusal = format!(
+        "{key} names a removed layout. The layouts are bsp, master_stack and scrolling; \
+         floating is a workspace flag (floating = true)"
+    );
+    let placed = find_removed_layouts(after).into_iter().any(|found| {
         let matches = |(segment, part): (&Segment, &&str)| match segment {
             Segment::Key(name) => name == part,
             Segment::Index(index) => index.to_string() == *part,
         };
         // A removed layout's own settings stay settable and removable: they are only ignored.
-        let names_layout = !matches!(
-            found.found,
-            Found::Read(Translated::Traditional | Translated::InsertionPoint)
-        );
-        (names_layout && found.name_at.iter().zip(&parts).all(matches)).then(|| {
-            format!(
-                "{key} names a removed layout. The layouts are bsp, master_stack and scrolling; \
-                 floating is a workspace flag (floating = true)"
-            )
-        })
-    })
+        let names_layout =
+            !matches!(found.found, Found::Read(translated) if !translated.names_layout());
+        names_layout && found.name_at.iter().zip(&parts).all(matches)
+    });
+    // A name inside a positional container has no place in the text, so a layout name read
+    // after the edit that the config did not hold before is the one it set.
+    let names = |text: &str| -> Vec<Translated> {
+        parse_source(text)
+            .map(|(_, read)| read.into_iter().filter(|name| name.names_layout()).collect())
+            .unwrap_or_default()
+    };
+    let mut held = names(before);
+    let added = names(after).into_iter().any(|name| match held.iter().position(|h| *h == name) {
+        Some(index) => {
+            held.swap_remove(index);
+            false
+        }
+        None => true,
+    });
+    (placed || added).then_some(refusal)
 }
 
 fn find_removed_layouts(text: &str) -> Vec<RemovedLayout> {
@@ -459,9 +472,16 @@ fn find_removed_layouts(text: &str) -> Vec<RemovedLayout> {
         return Vec::new();
     };
     let root = document.as_item();
-    // A table's own span can be missing; its key in the header always has one.
+    // A table's own span can be missing; its key in the header always has one. A name written
+    // as an enum table (`mode = { stack = {} }`, or `stack = {}` under `[settings.layout.mode]`)
+    // is its key, on that key's line.
     let line = |item: &toml_edit::Item, key: Option<&toml_edit::Key>| {
-        item.span()
+        let name_key = layout_name(item)
+            .zip(item.as_table_like())
+            .and_then(|(name, table)| table.key(name))
+            .and_then(toml_edit::Key::span);
+        name_key
+            .or_else(|| item.span())
             .or_else(|| key.and_then(toml_edit::Key::span))
             .map(|span| format!("line {}", text[..span.start].matches('\n').count() + 1))
             .unwrap_or_else(|| "config".into())
@@ -669,17 +689,17 @@ fn migrate_removed_layout_bindings(text: &str, document: &mut toml::Value) {
             }
             continue;
         }
-        let Some(command) = target else { continue };
-        let Some(args) = command.get("set_workspace_layout") else {
+        // A command table naming another command too stays as written, so it fails as
+        // ambiguous as it did before; so do extra positional arguments. Other named
+        // arguments were ignored and still are.
+        let Some(command) =
+            target.filter(|command| command.as_table().is_some_and(|c| c.len() == 1))
+        else {
             continue;
         };
-        let workspace = match args {
-            toml::Value::Array(values) if values.len() <= 2 => values.first(),
-            toml::Value::Table(table)
-                if table.keys().all(|key| key == "workspace" || key == "mode") =>
-            {
-                table.get("workspace")
-            }
+        let workspace = match command.get("set_workspace_layout") {
+            Some(toml::Value::Array(values)) if values.len() <= 2 => values.first(),
+            Some(toml::Value::Table(table)) => table.get("workspace"),
             _ => continue,
         };
         let mut args = toml::map::Map::new();

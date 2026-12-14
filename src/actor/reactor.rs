@@ -6279,9 +6279,11 @@ impl Reactor {
             .collect::<Vec<_>>();
 
         if !floating_windows_in_workspace.is_empty() {
-            self.layout_manager
-                .layout_engine
-                .store_floating_window_positions(space, &floating_windows_in_workspace);
+            self.layout_manager.layout_engine.store_floating_window_positions(
+                &self.windows,
+                space,
+                &floating_windows_in_workspace,
+            );
         }
     }
 }
