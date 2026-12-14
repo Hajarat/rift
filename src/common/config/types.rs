@@ -1655,7 +1655,7 @@ pub enum StackDefaultOrientation {
 #[serde(deny_unknown_fields)]
 pub struct StackSettings {
     /// The removed stack layout's shared settings: read, kept and ignored.
-    #[serde(flatten, deserialize_with = "super::legacy::insertion_point")]
+    #[serde(flatten, deserialize_with = "super::legacy::stack_base")]
     #[setting(ignore)]
     pub base: BaseLayoutSettings,
     /// Stack offset - how much each stacked window is offset (in pixels)

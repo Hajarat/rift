@@ -38,12 +38,7 @@ impl Translated {
 
     /// Whether the editable source writes the name back as it was read: the floating default
     /// and the removed layouts' own settings.
-    fn kept(self) -> bool {
-        matches!(
-            self,
-            Translated::FloatingDefault | Translated::Traditional | Translated::InsertionPoint
-        )
-    }
+    fn kept(self) -> bool { self == Translated::FloatingDefault || !self.names_layout() }
 
     /// The warning for a translation the config text cannot place on a line.
     pub(super) fn warning(self) -> &'static str {
@@ -80,16 +75,20 @@ fn note<E: serde::de::Error>(translated: Translated) -> Result<(), E> {
             Ok(())
         }
         None if translated.kept() => Ok(()),
-        None => Err(E::custom(format!(
-            "{} names a removed layout. The layouts are bsp, master_stack and scrolling; \
-             floating is a workspace flag (floating = true)",
-            if translated == Translated::Mode {
-                "settings.layout.mode"
-            } else {
-                "a workspace rule's layout"
-            }
-        ))),
+        None => Err(E::custom(refusal(if translated == Translated::Mode {
+            "settings.layout.mode"
+        } else {
+            "a workspace rule's layout"
+        }))),
     })
+}
+
+/// What reading or setting a removed layout name says: `what` is the key that names it.
+pub(super) fn refusal(what: &str) -> String {
+    format!(
+        "{what} names a removed layout. The layouts are bsp, master_stack and scrolling; \
+         floating is a workspace flag (floating = true)"
+    )
 }
 
 /// Runs `read` and returns what it translated, in reading order.
@@ -103,7 +102,7 @@ pub(super) fn recording<T>(read: impl FnOnce() -> T) -> (T, Vec<Translated>) {
 /// A layout name as a config may write it.
 #[derive(Clone, Copy, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub(super) enum ConfigLayout {
+enum ConfigLayout {
     Bsp,
     MasterStack,
     Scrolling,
@@ -146,7 +145,7 @@ impl From<LayoutMode> for ConfigLayout {
 /// every workspace floating, and writes back as `mode = "floating"` while the layout stays bsp,
 /// so a config that holds it keeps it through any edit and through the runtime config's JSON and
 /// RON. A `floating` key of its own is not a setting. The removed traditional layout's table is
-/// checked as origin/main checked it, then ignored.
+/// keeps its old checks (its own keys and the shared ones), then is ignored.
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct LayoutWire {
@@ -212,8 +211,8 @@ impl From<LayoutSettings> for LayoutWire {
     }
 }
 
-/// The removed traditional layout's table, as origin/main read it, so a config that names it
-/// still has its values checked.
+/// The removed traditional layout's table, so a config that names it still has its values
+/// checked.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct TraditionalLayoutSettings {
@@ -229,7 +228,7 @@ fn traditional<'de, D: Deserializer<'de>>(deserializer: D) -> Result<(), D::Erro
 }
 
 /// `settings.layout.stack`'s shared settings, which only the removed stack layout read.
-pub(super) fn insertion_point<'de, D: Deserializer<'de>>(
+pub(super) fn stack_base<'de, D: Deserializer<'de>>(
     deserializer: D,
 ) -> Result<BaseLayoutSettings, D::Error> {
     let base = BaseLayoutSettings::deserialize(deserializer)?;

@@ -2008,6 +2008,23 @@ mod positional_layouts {
     }
 }
 
+/// Keeping one unchanged rule outweighs pairing any number of edited ones.
+#[test]
+fn rule_pairing_keeps_an_unchanged_rule_over_many_edited_ones() {
+    let rule = |workspace: i64, layout: &str| {
+        toml::Value::Table(toml::map::Map::from_iter([
+            ("workspace".to_string(), toml::Value::Integer(workspace)),
+            ("layout".to_string(), toml::Value::String(layout.into())),
+        ]))
+    };
+    let unchanged = rule(99, "bsp");
+    let old: Vec<_> = (0..12).map(|w| rule(w, "bsp")).chain([unchanged.clone()]).collect();
+    let new: Vec<_> =
+        [unchanged].into_iter().chain((0..12).map(|w| rule(w, "scrolling"))).collect();
+    let paired = super::document::pair_rules(&old, &new);
+    assert_eq!(paired[0], Some(12), "{paired:?}");
+}
+
 /// Over random rule lists and random edits (each rule kept, changed in one property or removed,
 /// and new rules put in anywhere), Settings pairs every rule the edit kept with an equal old rule,
 /// never reorders rules, and keeps as many unchanged rules as the edit did.
@@ -2022,7 +2039,7 @@ fn rule_pairing_keeps_every_untouched_rule_in_order_over_random_edits() {
         state ^= state << 17;
         (state % n as u64) as usize
     };
-    let mut rule = |below: &mut dyn FnMut(usize) -> usize| {
+    let rule = |below: &mut dyn FnMut(usize) -> usize| {
         let mut table = toml::map::Map::new();
         table.insert("workspace".into(), Value::Integer(below(2) as i64));
         match below(3) {
@@ -2094,21 +2111,21 @@ fn rule_pairing_keeps_every_untouched_rule_in_order_over_random_edits() {
     }
 }
 
-/// Verify-8's config repros (blockers 1–4, 6–8), ported with their assertions.
-mod verify8 {
+/// Removed layouts in bindings, positional containers and applied sources, and the floating
+/// default through every representation.
+mod removed_layouts_everywhere {
     use serde_json::json;
 
     use crate::common::config::*;
 
     #[test]
-    fn redteam_r8_accept_named_ignore_unknown_field() {
+    fn a_floating_binding_ignores_an_unknown_named_argument() {
         let text = "[settings]\n[keys]\n'Alt + 1'={set_workspace_layout={workspace=2,mode='floating',extra=1}}\n";
-        let cfg = Config::parse_validated(text).unwrap();
-        println!("named extra: {:?}", cfg.binding_mode_specs);
+        Config::parse_validated(text).unwrap();
     }
 
     #[test]
-    fn redteam_r8_reject_ambiguous_binding() {
+    fn a_binding_naming_two_commands_is_rejected() {
         let text =
             "[settings]\n[keys]\n'Alt + 1'={exec='hello',set_workspace_layout={mode='floating'}}\n";
         assert!(
@@ -2119,7 +2136,7 @@ mod verify8 {
     }
 
     #[test]
-    fn redteam_r8_reject_positional_stack() {
+    fn a_positional_stack_table_is_rejected() {
         let text = "[settings.layout]\nstack=[4,35]\n[keys]\n";
         assert!(
             Config::parse_validated(text).is_err(),
@@ -2129,14 +2146,14 @@ mod verify8 {
     }
 
     #[test]
-    fn redteam_r8_json_runtime_preserves_default() {
+    fn the_runtime_config_keeps_the_floating_default_through_json() {
         let cfg = Config::parse_validated("[settings.layout]\nmode='floating'\n[keys]\n").unwrap();
         let rt: Config = serde_json::from_value(serde_json::to_value(&cfg).unwrap()).unwrap();
         assert!(cfg.settings.layout == rt.settings.layout, "JSON default changed");
     }
 
     #[test]
-    fn redteam_r8_ron_runtime_preserves_default() {
+    fn the_runtime_config_keeps_the_floating_default_through_ron() {
         let cfg = Config::parse_validated("[settings.layout]\nmode='floating'\n[keys]\n").unwrap();
         let rt: Config = ron::de::from_str(&ron::ser::to_string(&cfg).unwrap()).unwrap();
         assert!(
@@ -2146,7 +2163,7 @@ mod verify8 {
     }
 
     #[test]
-    fn redteam_r8_animate_keeps_floating() {
+    fn an_unrelated_edit_keeps_a_positional_floating_default() {
         let text = "settings=[true,0.3,60.0,'linear',false,false,false,false,'top-to-bottom','Fn',true,[],{mode='floating'}]\n[keys]\n";
         let (mut doc, cfg) = ConfigDocument::load(text).unwrap();
         doc.update(|s| s.settings.animate = false).unwrap();
@@ -2158,7 +2175,7 @@ mod verify8 {
     }
 
     #[test]
-    fn redteam_set_positional_containers() {
+    fn config_set_refuses_removed_layouts_in_positional_containers() {
         let mut bad = vec![];
         for name in [
             "traditional",
@@ -2214,7 +2231,7 @@ mod verify8 {
     }
 
     #[test]
-    fn redteam_dotted_enum_warning_lines() {
+    fn warnings_name_the_line_of_an_enum_tables_key() {
         for (text, lines) in [
             (
                 "settings.layout.mode.stack={}\n[keys]\n[[virtual_workspaces.workspace_rules]]\nworkspace=0\nlayout.floating=[]\n",
@@ -2247,7 +2264,7 @@ mod verify8 {
     }
 
     #[test]
-    fn redteam_apply_settings_source_legacy_default() {
+    fn applying_a_source_keeps_the_floating_default() {
         let doc = ConfigDocument::parse("[settings.layout]\nmode='scrolling'\n[keys]\n").unwrap();
         let mut v = serde_json::to_value(doc.source().unwrap()).unwrap();
         v["settings"]["layout"]["mode"] = json!("floating");
@@ -2269,7 +2286,7 @@ mod verify8 {
     }
 
     #[test]
-    fn redteam_ipc_removed_traditional_not_accepted() {
+    fn applying_a_source_that_names_traditional_is_refused() {
         let doc = ConfigDocument::parse("[settings.layout]\nmode='scrolling'\n[keys]\n").unwrap();
         let mut v = serde_json::to_value(doc.source().unwrap()).unwrap();
         v["settings"]["layout"]["mode"] = json!("traditional");

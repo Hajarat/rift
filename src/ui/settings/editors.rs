@@ -2351,9 +2351,9 @@ mod tests {
     use super::*;
     use crate::common::config::ConfigDocument;
 
-    // Verify-8's Settings pairing repros (blocker 5), ported with their assertions.
+    // Edits keep the rules they leave alone where they were.
     #[test]
-    fn redteam_r8_display_reset_untouched_first() {
+    fn a_display_reset_leaves_the_first_rule_in_place() {
         let input = "[settings]\n[keys]\n[virtual_workspaces]\nworkspace_rules=[\n  {workspace=0,layout='floating'},\n  {workspace=0,layout='floating',display='left'},\n]\n";
         let mut doc = ConfigDocument::parse(input).unwrap();
         doc.update(|s| set_workspace_display(s, 0, vec![])).unwrap();
@@ -2365,7 +2365,7 @@ mod tests {
     }
 
     #[test]
-    fn redteam_r8_display_reset_deletes_and_collides() {
+    fn a_display_reset_that_deletes_a_rule_keeps_the_first_survivor() {
         let input = "[settings]\n[keys]\n[virtual_workspaces]\nworkspace_rules=[\n  {workspace=0,display='right'},\n  # keep first surviving rule\n  {workspace=0,layout='floating'},\n  {workspace=0,layout='floating',display='left'},\n]\n";
         let mut doc = ConfigDocument::parse(input).unwrap();
         doc.update(|s| set_workspace_display(s, 0, vec![])).unwrap();
@@ -2374,7 +2374,7 @@ mod tests {
     }
 
     #[test]
-    fn redteam_pick_same_as_predecessor() {
+    fn picking_a_layout_leaves_an_equal_translated_rule_in_place() {
         let input = "[settings]\n[keys]\n[virtual_workspaces]\nworkspace_rules=[\n  {workspace=0,layout='traditional'},\n  {workspace=0,layout='scrolling'},\n]\n";
         let mut doc = ConfigDocument::parse(input).unwrap();
         doc.update(|s| set_workspace_layout(s, 0, Some(LayoutMode::Bsp))).unwrap();

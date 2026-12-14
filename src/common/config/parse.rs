@@ -435,10 +435,7 @@ pub(super) fn layout_name(item: &toml_edit::Item) -> Option<&str> {
 /// removed.
 pub(super) fn removed_layout_set_at(before: &str, after: &str, key: &str) -> Option<String> {
     let parts: Vec<&str> = key.split('.').collect();
-    let refusal = format!(
-        "{key} names a removed layout. The layouts are bsp, master_stack and scrolling; \
-         floating is a workspace flag (floating = true)"
-    );
+    let refusal = super::legacy::refusal(key);
     let placed = find_removed_layouts(after).into_iter().any(|found| {
         let matches = |(segment, part): (&Segment, &&str)| match segment {
             Segment::Key(name) => name == part,
@@ -689,9 +686,8 @@ fn migrate_removed_layout_bindings(text: &str, document: &mut toml::Value) {
             }
             continue;
         }
-        // A command table naming another command too stays as written, so it fails as
-        // ambiguous as it did before; so do extra positional arguments. Other named
-        // arguments were ignored and still are.
+        // A command table that names a second command, or has extra positional arguments, stays
+        // as written and fails to parse; other named arguments are ignored.
         let Some(command) =
             target.filter(|command| command.as_table().is_some_and(|c| c.len() == 1))
         else {
@@ -718,8 +714,7 @@ pub(super) fn parse_config_file(buf: &str) -> Result<ConfigSource, toml::de::Err
     parse_source(buf).map(|(source, _)| source)
 }
 
-/// The editable source, and the removed names it translated: an old `mode = "floating"` makes
-/// workspaces start floating, which only the runtime config keeps.
+/// The editable source, and the removed names reading it translated.
 fn parse_source(buf: &str) -> Result<(ConfigSource, Vec<Translated>), toml::de::Error> {
     let mut document = toml::from_str::<toml::Value>(buf)?;
     migrate_legacy_resize_bindings(&mut document);

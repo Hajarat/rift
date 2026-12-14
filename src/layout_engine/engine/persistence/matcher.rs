@@ -133,7 +133,7 @@ impl LayoutEngine {
                 .update(WindowChange::Remove(live));
             // An app rule's reason counts only while the window's rule still floats it: one
             // removed from the config since the file was saved leaves no reason behind. A file
-            // written before the reasons were saved (origin/main's among them) records none; off
+            // written before the reasons were saved records none; off
             // a floating workspace such a window floated for its rule if the rule floats it
             // still, and by hand otherwise.
             let unrecorded =

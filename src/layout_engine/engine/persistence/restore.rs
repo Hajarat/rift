@@ -257,7 +257,7 @@ impl LayoutEngine {
             }
             // A workspace the file makes floating floats all it holds, minimised windows too,
             // which are not laid out now.
-            if self.workspaces[target].floating && !self.floating.is_floating(live) {
+            if self.workspaces[target].floating {
                 self.floating.add_floating(live);
             }
             if !matched && self.floating.is_floating(live) {

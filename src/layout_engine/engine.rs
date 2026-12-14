@@ -257,8 +257,8 @@ pub struct LayoutEngine {
     // Workspaces whose flag just turned on: their windows spread out when next shown.
     spread_floating: HashSet<VirtualWorkspaceId>,
     /// Where each floating window was shown when the last event, command, layout pass or other
-    /// change to floating state (a restore, a flag, a drop, a workspace shown or moved) finished:
-    /// what the reactor was last told, as a tree's membership is for tiles. Nothing decides layout or
+    /// change to floating state finished: what the reactor was last told, as a tree's membership
+    /// is for tiles. Nothing decides layout or
     /// focus from it; it tells a membership event whether the floating windows shown changed,
     /// and the space of a floating window the store has already forgotten.
     floating_projection: HashMap<WindowId, SpaceId>,
@@ -1162,8 +1162,7 @@ impl LayoutEngine {
 
     fn apply_focus_response(
         &mut self,
-        window_store: &mut WindowStore,
-        _space: SpaceId,
+        window_store: &WindowStore,
         ws_id: VirtualWorkspaceId,
         layout: LayoutId,
         response: &EventResponse,
@@ -1195,7 +1194,7 @@ impl LayoutEngine {
 
         let commit = |engine: &mut Self,
                       window_store: &mut WindowStore,
-                      (destination, ws, target_layout),
+                      (_, ws, target_layout),
                       window,
                       raise_windows| {
             let mut response = EventResponse {
@@ -1224,7 +1223,7 @@ impl LayoutEngine {
                     response.layout_space = Some(space);
                 }
             }
-            engine.apply_focus_response(window_store, destination, ws, target_layout, &response);
+            engine.apply_focus_response(window_store, ws, target_layout, &response);
             response
         };
         let visible =
@@ -1902,17 +1901,16 @@ impl LayoutEngine {
             .catalog()
             .find_map(|id| self.projected_space_in(window_store, id, wid))
             .or_else(|| {
-                window_store
-                    .window(wid)
-                    .is_none()
-                    .then(|| self.floating_projection.get(&wid).copied())
-                    .flatten()
+                self.floating_projection
+                    .get(&wid)
+                    .copied()
+                    .filter(|_| window_store.window(wid).is_none())
             })
     }
 
     /// Records where each floating window is shown now.
     fn refresh_floating_projection(&mut self, window_store: &WindowStore) {
-        let shown: HashMap<WindowId, SpaceId> = self
+        self.floating_projection = self
             .floating
             .windows()
             .into_iter()
@@ -1922,7 +1920,6 @@ impl LayoutEngine {
                 self.floating_shown(window_store, space, window).then_some((window, space))
             })
             .collect();
-        self.floating_projection = shown;
     }
 
     fn active_workspace_id_and_name(
@@ -2466,7 +2463,6 @@ impl LayoutEngine {
                         && self.workspaces[ws_id]
                             .layout_system
                             .selection_contains_window(layout, wid);
-                    self.focused_window = Some(wid);
                     let selection_changed =
                         self.workspaces[ws_id].layout_system.selected_window(layout) != Some(wid);
                     if !preserve_selection {
@@ -2475,7 +2471,7 @@ impl LayoutEngine {
                             .focus(layout, Focus::Select(wid))
                             .handled;
                     }
-                    self.workspaces.set_last_focused_window(space, ws_id, Some(wid));
+                    self.record_focus(window_store, wid);
                     return EventResponse {
                         changed: selection_changed
                             && self.active_layout_mode_at(space) == LayoutMode::Scrolling,
@@ -2788,7 +2784,7 @@ impl LayoutEngine {
                 focus_window,
                 ..Default::default()
             };
-            self.apply_focus_response(window_store, space, workspace_id, layout, &response);
+            self.apply_focus_response(window_store, workspace_id, layout, &response);
             return response;
         }
 
@@ -2847,7 +2843,7 @@ impl LayoutEngine {
                     raise_windows: focus_window.into_iter().collect(),
                     ..Default::default()
                 };
-                self.apply_focus_response(window_store, space, workspace_id, layout, &response);
+                self.apply_focus_response(window_store, workspace_id, layout, &response);
                 return response;
             }
 
@@ -3146,40 +3142,6 @@ impl LayoutEngine {
         all_screens: &[CGRect],
         groups: Option<&mut Vec<GroupContainerInfo>>,
         finish_scrolling: bool,
-        parked: impl FnMut(WindowId, crate::model::hidden_window_placement::ParkingLocation, CGRect),
-    ) -> Vec<(WindowId, CGRect)>
-    where
-        F: Fn(WindowId) -> Option<CGRect>,
-    {
-        let frames = self.arrange_space(
-            window_store,
-            space,
-            screen,
-            gaps,
-            stack_line,
-            get_window_frame,
-            parking,
-            all_screens,
-            groups,
-            finish_scrolling,
-            parked,
-        );
-        self.refresh_floating_projection(window_store);
-        frames
-    }
-
-    fn arrange_space<F>(
-        &mut self,
-        window_store: &WindowStore,
-        space: SpaceId,
-        screen: CGRect,
-        gaps: &crate::common::config::GapSettings,
-        stack_line: crate::common::config::StackLineReserve,
-        get_window_frame: F,
-        parking: CGRect,
-        all_screens: &[CGRect],
-        groups: Option<&mut Vec<GroupContainerInfo>>,
-        finish_scrolling: bool,
         mut parked: impl FnMut(WindowId, crate::model::hidden_window_placement::ParkingLocation, CGRect),
     ) -> Vec<(WindowId, CGRect)>
     where
@@ -3400,6 +3362,7 @@ impl LayoutEngine {
             positions.insert(wid, hidden_rect);
         }
 
+        self.refresh_floating_projection(window_store);
         // Membership survives native fullscreen; geometry never targets it.
         positions
             .into_iter()
@@ -3921,9 +3884,7 @@ impl LayoutEngine {
                 ..EventResponse::default()
             };
         }
-        self.workspaces
-            .set_last_focused_window(target_space, target_workspace_id, Some(window_id));
-        self.focused_window = Some(window_id);
+        self.record_focus(window_store, window_id);
 
         EventResponse {
             changed: true,
@@ -4127,8 +4088,7 @@ impl LayoutEngine {
         }
         self.workspaces[source].layout_system.update(WindowChange::Remove(window));
         // A floating workspace floats whatever arrives, also by a directional move. Elsewhere a
-        // window floats on only for its own reasons: one that floated only for its workspace's
-        // flag tiles when it leaves it.
+        // window floats on only for its own reasons.
         let own_reasons =
             self.floating.floated_by_hand(window) || self.floating.floated_by_rule(window);
         let project_as_floating =
@@ -4153,9 +4113,9 @@ impl LayoutEngine {
             }
             if was_floating {
                 self.floating_positions.remove_window(window);
-            }
-            if was_floating && self.floating.is_floating(window) {
-                self.floating.set_last_focus(Some(window));
+                if self.floating.is_floating(window) {
+                    self.floating.set_last_focus(Some(window));
+                }
             }
         }
 
@@ -4309,7 +4269,7 @@ impl LayoutEngine {
     }
 
     /// Keeps the frames of a workspace's floating windows before it is switched away from. A
-    /// floating workspace keeps only the windows it shows, as origin/main's floating layout did:
+    /// floating workspace keeps only the windows it shows:
     /// a minimised or hidden window's frame (a fullscreen one's, the screen) is not its own.
     pub fn store_floating_window_positions(
         &mut self,
@@ -7945,11 +7905,9 @@ mod focus_crossing_tests {
     }
 }
 
-// Red team, round 8 (seat B): repros for the round-8 focus findings. Each test fails at a090f8e
-// and passes on origin/main (b8a8cfe), where redteam/r8/repro.sh runs the same text with the
-// floating layout in place of the flag.
+// Focus memory on floating workspaces across displays and switches, and the frames a switch keeps.
 #[cfg(test)]
-mod redteam_round8 {
+mod floating_focus_memory_tests {
     use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 
     use super::*;
@@ -8139,8 +8097,8 @@ mod redteam_round8 {
         }
     }
 
-    /// origin/main's rule for entering the row: step from the window focused last there in the
-    /// direction of travel; with nothing that way, take the display's first window.
+    /// The rule for entering the row: step from the window focused last there in the direction
+    /// of travel; with nothing that way, take the display's first window.
     fn expected_entry(last: u32) -> u32 {
         match last {
             2 => 3,
@@ -8150,12 +8108,10 @@ mod redteam_round8 {
     }
 
     /// Focus enters a floating display from the window that was focused last *on that display*,
-    /// whatever has been focused since on other displays. The branch remembers one floating
-    /// focus for all displays, so focusing any floating window elsewhere (the very window the
-    /// key is pressed on, when the display it leaves floats too) makes it forget, and focus
-    /// lands on the window that opened first.
+    /// whatever has been focused since on other displays, the window the key is pressed on
+    /// included.
     #[test]
-    fn redteam_crossing_onto_a_floating_display_remembers_the_window_focused_last_there() {
+    fn crossing_onto_a_floating_display_remembers_the_window_focused_last_there() {
         let mut failures = Vec::new();
         let mut scenes = 0;
         for scene in [
@@ -8185,7 +8141,7 @@ mod redteam_round8 {
                     failures.push(format!(
                         "{scene}; the right display floats windows 2, 3, 4 from left to right, \
                          window {last} focused last there: Right from window 1 lands on window \
-                         {landed} (origin/main: {expected})"
+                         {landed} (expected {expected})"
                     ));
                 }
             }
@@ -8200,11 +8156,9 @@ mod redteam_round8 {
     }
 
     /// A floating workspace that is switched away from and back gives focus to the window that
-    /// was focused last on it. The branch records a floating window as the workspace's last
-    /// focus only when a switch commits it (or while it was still a tile), so a later focus
-    /// event is forgotten and the switch back focuses the stale window.
+    /// was focused last on it, by a focus event as well as by a switch.
     #[test]
-    fn redteam_a_floating_workspace_gets_its_last_focused_window_back_after_a_switch() {
+    fn a_floating_workspace_gets_its_last_focused_window_back_after_a_switch() {
         let mut failures = Vec::new();
         for scene in [
             "an earlier switch",
@@ -8234,7 +8188,7 @@ mod redteam_round8 {
             if back != Some(w(2)) {
                 failures.push(format!(
                     "{scene}: window 2 was focused last on the floating workspace, and the \
-                     switch back focuses {:?} (origin/main: window 2)",
+                     switch back focuses {:?} (expected window 2)",
                     back.map(|window| window.idx.get())
                 ));
             }
@@ -8248,11 +8202,10 @@ mod redteam_round8 {
 
     /// A fullscreen window on a floating workspace that is minimised while the workspace is
     /// switched away from and back keeps the floating frame it leaves fullscreen to. Before a
-    /// switch the reactor stores the frame of every floating window of the workspace
-    /// (`store_current_floating_positions`); origin/main's floating layout ignored a window
-    /// that was not shown, the branch stores the minimised window's last frame, the screen.
+    /// switch the reactor stores the frames of the workspace's floating windows
+    /// (`store_current_floating_positions`); a window that is not shown keeps the frame it had.
     #[test]
-    fn redteam_a_minimised_fullscreen_window_keeps_its_floating_frame_over_a_switch() {
+    fn a_minimised_fullscreen_window_keeps_its_floating_frame_over_a_switch() {
         let mut rig = Rig::new();
         let space = rig.left;
         rig.float_workspace(space);
@@ -8297,21 +8250,20 @@ mod redteam_round8 {
         assert_eq!(
             left_at, frame,
             "window 1 was dragged to {frame:?}, went fullscreen, was minimised over a workspace \
-             switch and left fullscreen: it lands on {left_at:?} (origin/main: its own frame)"
+             switch and left fullscreen: it lands on {left_at:?} (expected its own frame)"
         );
     }
 
-    /// A floating display nobody has focused yet (windows found at startup): origin/main enters
-    /// it by stepping from its floating layout's selected window, the branch takes the window
-    /// that opened first. By the letter of "focus equals origin/main's" this is a mismatch.
+    /// A floating display nobody has focused yet (windows found at startup) is entered by
+    /// stepping from its first window in the direction of travel.
     #[test]
-    fn redteam_crossing_onto_a_floating_display_nobody_focused_lands_where_origin_main_did() {
+    fn crossing_onto_an_unfocused_floating_display_steps_from_its_first_window() {
         let mut rig = Rig::with_a_floating_row_on_the_right();
         let landed = rig.press(w(1), Direction::Right).idx.get();
         assert_eq!(
             landed, 3,
             "the right display floats windows 2, 3, 4 from left to right and none was focused: \
-             Right from window 1 lands on window {landed} (origin/main: 3)"
+             Right from window 1 lands on window {landed} (expected 3)"
         );
     }
 }

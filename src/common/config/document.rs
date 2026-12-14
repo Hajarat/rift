@@ -238,12 +238,10 @@ fn patch(
             let old_array = table.get(actual).and_then(Item::as_array).or(flattened.as_ref());
             let old_values = before.get(key).and_then(toml::Value::as_array);
             let new_values = new.as_array().unwrap();
-            let mut matched = Vec::new();
-            if key == "workspace_rules"
-                && let Some(values) = old_values
-            {
-                matched = pair_rules(values, new_values);
-            }
+            let matched = match old_values {
+                Some(values) if key == "workspace_rules" => pair_rules(values, new_values),
+                _ => Vec::new(),
+            };
             for (index, element) in array.iter_mut().enumerate() {
                 let source = if key == "workspace_rules" {
                     matched.get(index).copied().flatten()
@@ -334,11 +332,12 @@ fn patch(
 /// pairings a rule pairs with the first rule it can, so of equal old rules the first keeps its text
 /// where it was.
 pub(super) fn pair_rules(old: &[toml::Value], new: &[toml::Value]) -> Vec<Option<usize>> {
-    const UNCHANGED: usize = 1000;
-    const EDITED: usize = 100;
-    let score = |old: &toml::Value, new: &toml::Value| -> Option<usize> {
+    // (unchanged rules, edited rules, properties kept by the edited ones), compared in order.
+    type Score = (usize, usize, isize);
+    let add = |(a, b, c): Score, (x, y, z): Score| (a + x, b + y, c + z);
+    let score = |old: &toml::Value, new: &toml::Value| -> Option<Score> {
         if old == new {
-            return Some(UNCHANGED);
+            return Some((1, 0, 0));
         }
         let (old, new) = (old.as_table()?, new.as_table()?);
         let changed: Vec<&String> = old
@@ -347,20 +346,23 @@ pub(super) fn pair_rules(old: &[toml::Value], new: &[toml::Value]) -> Vec<Option
             .filter(|key| old.get(*key) != new.get(*key))
             .collect();
         let selector_kept = !changed.iter().any(|key| *key == "workspace");
-        (selector_kept || changed.len() == 1).then(|| EDITED - changed.len())
+        (selector_kept || changed.len() == 1).then(|| (0, 1, -(changed.len() as isize)))
     };
     // The best score for old[i..] against new[j..].
-    let mut best = vec![vec![0usize; new.len() + 1]; old.len() + 1];
+    let mut best = vec![vec![(0, 0, 0); new.len() + 1]; old.len() + 1];
     for i in (0..old.len()).rev() {
         for j in (0..new.len()).rev() {
-            let paired = score(&old[i], &new[j]).map(|s| best[i + 1][j + 1] + s);
-            best[i][j] = best[i + 1][j].max(best[i][j + 1]).max(paired.unwrap_or(0));
+            let skip = best[i + 1][j].max(best[i][j + 1]);
+            best[i][j] = match score(&old[i], &new[j]) {
+                Some(s) => skip.max(add(best[i + 1][j + 1], s)),
+                None => skip,
+            };
         }
     }
     let mut matched = vec![None; new.len()];
     let (mut i, mut j) = (0, 0);
     while i < old.len() && j < new.len() {
-        if score(&old[i], &new[j]).is_some_and(|s| best[i][j] == best[i + 1][j + 1] + s) {
+        if score(&old[i], &new[j]).is_some_and(|s| best[i][j] == add(best[i + 1][j + 1], s)) {
             matched[j] = Some(i);
             (i, j) = (i + 1, j + 1);
         } else if best[i + 1][j] >= best[i][j + 1] {

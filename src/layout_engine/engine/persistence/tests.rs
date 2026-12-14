@@ -913,7 +913,7 @@ mod floating_records_and_shown_windows {
     }
 
     #[test]
-    fn redteam_v8_an_older_file_keeps_a_hand_float_on_a_tiled_workspace() {
+    fn an_older_file_keeps_a_hand_float_on_a_tiled_workspace_restoring_the_saved_space() {
         let settings = VirtualWorkspaceSettings::default();
         let (left, right) = (SpaceId::new(900), SpaceId::new(901));
         let w_hand = WindowId::new(8, 3);
@@ -949,7 +949,7 @@ mod floating_records_and_shown_windows {
         assert!(eng.floating.floated_by_hand(w_hand));
         eng.save_current_layout(saved_file.clone(), &st, Some(left)).unwrap();
 
-        // A file written before the reasons were saved (by origin/main, or before round 7).
+        // A file written before the reasons were saved.
         let text = std::fs::read_to_string(&saved_file).unwrap();
         let older = text.replace(&format!("by_hand:[{}]", ron::to_string(&w_hand).unwrap()), "");
         assert_ne!(older, text, "{text}");
@@ -1762,7 +1762,7 @@ mod floating_records_and_shown_windows {
         let _ = eng.activate_workspace(&mut st, space, ws[1], Some(w_other));
         assert_eq!(eng.workspaces.active_workspace(space), Some(ws[1]));
 
-        // Unrelated config reload or app rediscovery re-evaluates rules with NO rule change.
+        // An unrelated config reload or app rediscovery evaluates the rules, unchanged.
         let effects = match eng
             .assign_window_with_app_info(
                 &mut st,
@@ -2265,15 +2265,7 @@ mod floating_records_and_shown_windows {
                                 .handle_event(&mut self.st, LayoutEvent::WindowRemoved(window))
                                 .response
                                 .changed;
-                            if shown && !changed {
-                                self.fail(
-                                    seed,
-                                    format!(
-                                        "closing shown floating {} changed nothing",
-                                        window.idx
-                                    ),
-                                );
-                            }
+                            self.expect_changed(seed, shown, changed, "closing", window);
                             self.alive.retain(|&w| w != window);
                             self.closed.push(window);
                         }
@@ -2366,15 +2358,7 @@ mod floating_records_and_shown_windows {
                                 .handle_event(&mut self.st, LayoutEvent::WindowSuspended(window))
                                 .response
                                 .changed;
-                            if shown && !changed {
-                                self.fail(
-                                    seed,
-                                    format!(
-                                        "minimising shown floating {} changed nothing",
-                                        window.idx
-                                    ),
-                                );
-                            }
+                            self.expect_changed(seed, shown, changed, "minimising", window);
                         }
                     }
                     10 => {
@@ -2443,6 +2427,14 @@ mod floating_records_and_shown_windows {
                             }
                         }
                     }
+                    13 => {
+                        if let Some(window) = self.pick(rng, true) {
+                            let direction = DIRECTIONS[rng.below(4)];
+                            self.steps.push(format!("move {} {direction:?}", window.idx));
+                            let space = self.focus(window);
+                            let _ = self.command(space, LayoutCommand::MoveNode(direction));
+                        }
+                    }
                     14 => {
                         // A drag drops the window on another workspace (the overview or another
                         // display), as events/drag.rs does.
@@ -2461,14 +2453,6 @@ mod floating_records_and_shown_windows {
                                     frame: Some(rect(100., 100., 500., 400.)),
                                 },
                             );
-                        }
-                    }
-                    13 => {
-                        if let Some(window) = self.pick(rng, true) {
-                            let direction = DIRECTIONS[rng.below(4)];
-                            self.steps.push(format!("move {} {direction:?}", window.idx));
-                            let space = self.focus(window);
-                            let _ = self.command(space, LayoutCommand::MoveNode(direction));
                         }
                     }
                     _ => {
@@ -2522,6 +2506,23 @@ mod floating_records_and_shown_windows {
                         from.idx, target.idx, at.idx
                     ),
                 );
+            }
+
+            /// Hiding a shown floating window is a change the reactor must hear of.
+            fn expect_changed(
+                &self,
+                seed: u64,
+                shown: bool,
+                changed: bool,
+                what: &str,
+                window: WindowId,
+            ) {
+                if shown && !changed {
+                    self.fail(
+                        seed,
+                        format!("{what} shown floating {} changed nothing", window.idx),
+                    );
+                }
             }
 
             fn floating_shown(&self, window: WindowId) -> bool {
@@ -2645,9 +2646,8 @@ mod floating_records_and_shown_windows {
 }
 
 #[cfg(test)]
-/// Verify-8's floating state and focus repros (blockers 9, 10, 12–14, 16–20), ported with
-/// their assertions.
-mod redteam_r8_c {
+/// Change reporting, focus memory and floating reasons across moves, restores and saves.
+mod floating_changes_focus_and_reasons {
     use super::*;
     use crate::common::collections::HashMap;
     use crate::common::config::{
@@ -2682,12 +2682,9 @@ mod redteam_r8_c {
         frames
     }
 
-    // -------------------------------------------------------------------------
-    // BUG 1: WindowSuspended returns changed == false for minimized/unavailable
-    // floating windows (both hand-floated and on a floating workspace).
-    // -------------------------------------------------------------------------
+    /// Suspending a shown floating window, hand-floated or on a floating workspace, is a change.
     #[test]
-    fn redteam_suspend_floating_window_returns_changed_false() {
+    fn suspending_a_shown_float_is_a_change() {
         for workspace_floats in [false, true] {
             let mut eng =
                 LayoutEngine::new(&VirtualWorkspaceSettings::default(), &LayoutSettings::default());
@@ -2733,12 +2730,9 @@ mod redteam_r8_c {
         }
     }
 
-    // -------------------------------------------------------------------------
-    // BUG 2a: WindowAdded returns changed == false when a floating window moves
-    // natively onto another Space (reassign_window_to_authoritative_space).
-    // -------------------------------------------------------------------------
+    /// A floating window that macOS moves onto another space is a change when it is added there.
     #[test]
-    fn redteam_window_added_after_native_move_of_floating_window_returns_changed_false() {
+    fn a_float_added_after_a_native_move_is_a_change() {
         let mut eng =
             LayoutEngine::new(&VirtualWorkspaceSettings::default(), &LayoutSettings::default());
         let mut st = WindowStore::default();
@@ -2774,12 +2768,9 @@ mod redteam_r8_c {
         );
     }
 
-    // -------------------------------------------------------------------------
-    // BUG 2b: WindowObserved returns changed == false on startup restore of a
-    // floating window (so Reactor skips arranging its restored frame).
-    // -------------------------------------------------------------------------
+    /// Observing a restored floating window at startup is a change, so its frame is arranged.
     #[test]
-    fn redteam_window_observed_on_startup_restore_of_floating_window_returns_changed_false() {
+    fn observing_a_restored_float_at_startup_is_a_change() {
         let settings = VirtualWorkspaceSettings::default();
         let layout_settings = LayoutSettings::default();
         let space = SpaceId::new(900);
@@ -2855,12 +2846,9 @@ mod redteam_r8_c {
         );
     }
 
-    // -------------------------------------------------------------------------
-    // BUG 3: WindowRemoved returns changed == false (and space_with_window
-    // returns None) after WindowStore has already dropped a floating window.
-    // -------------------------------------------------------------------------
+    /// Removing a floating window the store already dropped is a change, and its space is known.
     #[test]
-    fn redteam_window_removed_after_store_drop_of_floating_window_returns_changed_false() {
+    fn removing_a_float_the_store_dropped_is_a_change() {
         for workspace_floats in [false, true] {
             let mut eng =
                 LayoutEngine::new(&VirtualWorkspaceSettings::default(), &LayoutSettings::default());
@@ -2887,7 +2875,7 @@ mod redteam_r8_c {
             }
             assert_eq!(eng.space_with_window(&st, w), Some(space));
 
-            // WindowStore drops the record before WindowRemoved runs (documented at engine.rs:1703).
+            // WindowStore drops the record before WindowRemoved runs (as the reactor does).
             st.remove_window(w);
             let space_after_drop = eng.space_with_window(&st, w);
             let removed = eng.handle_event(&mut st, LayoutEvent::WindowRemoved(w));
@@ -2906,12 +2894,9 @@ mod redteam_r8_c {
         }
     }
 
-    // -------------------------------------------------------------------------
-    // BUG 4: transfer_workspace on a hidden floating workspace returns a
-    // floating window from the source Space's ACTIVE workspace as focus_window.
-    // -------------------------------------------------------------------------
+    /// Moving a hidden floating workspace focuses its own window, not one on the active workspace.
     #[test]
-    fn redteam_transfer_workspace_on_hidden_floating_workspace_focuses_wrong_workspace_window() {
+    fn transferring_a_hidden_floating_workspace_focuses_its_own_window() {
         let mut settings = VirtualWorkspaceSettings::default();
         settings.mode = WorkspaceMode::Global;
         let mut eng = LayoutEngine::new(&settings, &LayoutSettings::default());
@@ -2957,13 +2942,9 @@ mod redteam_r8_c {
         );
     }
 
-    // -------------------------------------------------------------------------
-    // BUG 5a: Crossing between two floating displays forgets the target
-    // display's last focused window because WindowFocused/apply_focus_response
-    // never update workspaces[ws].last_focused() for floating windows.
-    // -------------------------------------------------------------------------
+    /// Crossing between floating displays steps from the window focused last on the target one.
     #[test]
-    fn redteam_cross_display_between_two_floating_workspaces_forgets_last_focused() {
+    fn crossing_between_floating_displays_steps_from_the_last_focused_window() {
         let mut eng =
             LayoutEngine::new(&VirtualWorkspaceSettings::default(), &LayoutSettings::default());
         let mut st = WindowStore::default();
@@ -2997,8 +2978,7 @@ mod redteam_r8_c {
         let _ = eng.handle_event(&mut st, LayoutEvent::WindowFocused(right, r2));
         let _ = eng.handle_event(&mut st, LayoutEvent::WindowFocused(left, l1));
 
-        // Crossing Right onto `right` must step Right from `right`'s last focused window (r2 -> r3),
-        // matching origin/main and engine.rs:1296's own design.
+        // Crossing Right onto `right` steps Right from `right`'s last focused window (r2 -> r3).
         let resp = eng.handle_command(
             &mut st,
             Some(left),
@@ -3016,12 +2996,9 @@ mod redteam_r8_c {
         );
     }
 
-    // -------------------------------------------------------------------------
-    // BUG 5b: Switching between two floating workspaces forgets the previous
-    // floating workspace's last focused window.
-    // -------------------------------------------------------------------------
+    /// Switching between floating workspaces returns to each one's last focused window.
     #[test]
-    fn redteam_workspace_switch_across_floating_workspaces_forgets_last_focused() {
+    fn switching_between_floating_workspaces_returns_to_each_last_focus() {
         let mut eng =
             LayoutEngine::new(&VirtualWorkspaceSettings::default(), &LayoutSettings::default());
         let mut st = WindowStore::default();
@@ -3065,12 +3042,9 @@ mod redteam_r8_c {
         );
     }
 
-    // -------------------------------------------------------------------------
-    // BUG 6a: An app rule relocating a flag-floating window from a floating
-    // workspace to a tiled workspace leaves it floating with NO reason.
-    // -------------------------------------------------------------------------
+    /// An app rule moving a flag-floating window to a tiled workspace leaves no reasonless float.
     #[test]
-    fn redteam_app_rule_moving_window_off_floating_workspace_leaves_reasonless_float() {
+    fn an_app_rule_move_off_a_floating_workspace_leaves_no_reasonless_float() {
         let mut settings = VirtualWorkspaceSettings::default();
         settings.app_rules.push(AppWorkspaceRule {
             app_id: Some("com.example.Mover".into()),
@@ -3146,13 +3120,9 @@ mod redteam_r8_c {
         );
     }
 
-    // -------------------------------------------------------------------------
-    // BUG 6b: Dragging/dropping a flag-floating window from a floating
-    // workspace onto a tiled workspace leaves it floating with NO reason
-    // (or rejects the drop when frame is None).
-    // -------------------------------------------------------------------------
+    /// A drop of a flag-floating window on a tiled workspace leaves no reasonless float.
     #[test]
-    fn redteam_drop_moving_window_off_floating_workspace_leaves_reasonless_float() {
+    fn a_drop_off_a_floating_workspace_leaves_no_reasonless_float() {
         let mut eng =
             LayoutEngine::new(&VirtualWorkspaceSettings::default(), &LayoutSettings::default());
         let mut st = WindowStore::default();
@@ -3169,7 +3139,7 @@ mod redteam_r8_c {
         assert!(eng.is_window_floating(w));
         assert!(!eng.floating.floated_by_hand(w) && !eng.floating.floated_by_rule(w));
 
-        // Mirrors events/drag.rs:178-199 (cross-display / overview drop of floating window).
+        // As a cross-display or overview drop of a floating window does.
         assert!(eng.relocate_window_with_drop(&mut st, &WorkspaceDropRequest {
             window: w,
             workspace: ws_tiled,
@@ -3190,13 +3160,9 @@ mod redteam_r8_c {
         );
     }
 
-    // -------------------------------------------------------------------------
-    // BUG 7: MoveNode moving a window off a floating workspace onto a tiled
-    // display tiles the window and then sets last_floating_focus to that tiled
-    // window, breaking ToggleFocusFloating.
-    // -------------------------------------------------------------------------
+    /// Moving a node off a floating workspace leaves the floating focus on a floating window.
     #[test]
-    fn redteam_move_node_off_floating_workspace_leaves_tiled_window_as_last_floating_focus() {
+    fn move_node_off_a_floating_workspace_keeps_the_floating_focus_on_a_float() {
         let mut eng =
             LayoutEngine::new(&VirtualWorkspaceSettings::default(), &LayoutSettings::default());
         let mut st = WindowStore::default();
@@ -3243,7 +3209,7 @@ mod redteam_r8_c {
         assert!(!eng.is_window_floating(w_move), "w_move must tile on right");
 
         // Now focus tiled w_tiled on `right` and press ToggleFocusFloating: must focus w_float,
-        // NOT the now-tiled w_move!
+        // not the now-tiled w_move.
         let _ = eng.handle_event(&mut st, LayoutEvent::WindowFocused(right, w_tiled));
         let toggled = eng.handle_command(
             &mut st,
@@ -3268,19 +3234,15 @@ mod redteam_r8_c {
         );
     }
 
-    // -------------------------------------------------------------------------
-    // BUG 8: Loading an origin/main layout.ron (which has no by_hand or by_rule
-    // fields) drops by_hand for a hand-floated window on a tiled workspace,
-    // leaving a reasonless float that tiles when parked on a floating desktop.
-    // -------------------------------------------------------------------------
+    /// An older layout file without reasons keeps a hand float on a tiled workspace floating.
     #[test]
-    fn redteam_origin_main_layout_file_drops_by_hand_on_tiled_workspace() {
+    fn an_older_file_keeps_a_hand_float_on_a_tiled_workspace_restoring_the_current_space() {
         let settings = VirtualWorkspaceSettings::default();
         let layout_settings = LayoutSettings::default();
         let (left, right) = (SpaceId::new(900), SpaceId::new(901));
         let w_hand = WindowId::new(7, 1);
         let dir = tempfile::tempdir().unwrap();
-        let saved_file = dir.path().join("origin_main_layout.ron");
+        let saved_file = dir.path().join("older_layout.ron");
 
         let mut eng = LayoutEngine::new(&settings, &layout_settings);
         let mut st = WindowStore::default();
@@ -3310,16 +3272,15 @@ mod redteam_r8_c {
         );
         assert!(eng.floating.floated_by_hand(w_hand));
 
-        // Strip `by_hand:[...]` to produce the exact format written by origin/main (and pre-round-7),
-        // which had no `by_hand` or `by_rule` fields in FloatingManager.
+        // Strip `by_hand:[...]` to produce a file written before the reasons were saved.
         let branch_ron = eng.serialize_to_string(&st);
         let needle = format!(",by_hand:[{}]", ron::to_string(&w_hand).unwrap());
         assert!(branch_ron.contains(&needle), "expected {needle} in {branch_ron}");
-        let origin_main_ron = branch_ron.replace(&needle, "");
-        assert!(!origin_main_ron.contains("by_hand") && !origin_main_ron.contains("by_rule"));
-        std::fs::write(&saved_file, &origin_main_ron).unwrap();
+        let older = branch_ron.replace(&needle, "");
+        assert!(!older.contains("by_hand") && !older.contains("by_rule"));
+        std::fs::write(&saved_file, &older).unwrap();
 
-        // Tile w_hand, then restore the origin/main layout file.
+        // Tile w_hand, then restore the older layout file.
         let _ = eng.handle_event(&mut st, LayoutEvent::WindowFocused(left, w_hand));
         let _ = eng.handle_command(
             &mut st,
@@ -3346,7 +3307,7 @@ mod redteam_r8_c {
         assert!(eng.is_window_floating(w_hand));
         assert!(
             eng.floating.floated_by_hand(w_hand),
-            "origin/main hand float restored off a floating workspace has NO floating reason: \
+            "a hand float restored from an older file off a floating workspace has no floating reason: \
              floating={} by_hand={} by_rule={} ws.floating={}",
             eng.is_window_floating(w_hand),
             eng.floating.floated_by_hand(w_hand),
@@ -3354,8 +3315,8 @@ mod redteam_r8_c {
             eng.workspaces[ws_l].floating
         );
 
-        // Consequence: parking on floating `right` without laying out and returning to tiled `left`
-        // tiles w_hand instead of keeping it floating as origin/main did.
+        // Parking on floating `right` without laying out and returning to tiled `left` keeps
+        // w_hand floating.
         let _ = eng.handle_event(&mut st, LayoutEvent::WindowRemovedPreserveFloating(w_hand));
         eng.workspaces.assign_window_to_workspace(&mut st, right, w_hand, ws_r);
         let _ = eng.handle_event(&mut st, LayoutEvent::WindowRemovedPreserveFloating(w_hand));
@@ -3363,22 +3324,13 @@ mod redteam_r8_c {
         let _ = eng.handle_event(&mut st, LayoutEvent::WindowAdded(left, w_hand));
         assert!(
             eng.is_window_floating(w_hand),
-            "hand float restored from origin/main file tiled on return from parked floating desktop"
+            "a hand float restored from an older file tiled on return from a parked floating desktop"
         );
     }
 
-    // -------------------------------------------------------------------------
-    // BUG 9: Normal startup restore (discovery after resolve_saved_spaces)
-    // clobbers saved by_rule = false to by_rule = true when a floating app rule
-    // matches — disagreeing with no-restart, restore_layout, and early startup.
-    // -------------------------------------------------------------------------
-
-    // -------------------------------------------------------------------------
-    // BUG 10: restore_layout leaves a minimized unmatched window non-floating
-    // on a workspace the file turns floating (and drops it on next save).
-    // -------------------------------------------------------------------------
+    /// restore_layout floats a minimised window on a workspace the file makes floating.
     #[test]
-    fn redteam_restore_layout_leaves_minimized_unmatched_window_unfloated_on_floating_workspace() {
+    fn restore_layout_floats_a_minimised_window_on_a_workspace_it_makes_floating() {
         let settings = VirtualWorkspaceSettings::default();
         let layout_settings = LayoutSettings::default();
         let space = SpaceId::new(900);
@@ -3428,12 +3380,9 @@ mod redteam_r8_c {
         );
     }
 
-    // -------------------------------------------------------------------------
-    // BUG 11: Live/pending WindowId collision during save_current_layout merges
-    // a pending window's by_hand/by_rule reasons onto a live window's identity.
-    // -------------------------------------------------------------------------
+    /// Saving writes a live window's own reasons, not a pending window's with the same id.
     #[test]
-    fn redteam_save_current_layout_leaks_pending_reasons_on_window_id_collision() {
+    fn saving_writes_a_live_windows_own_reasons_over_a_pending_id() {
         let mut settings = VirtualWorkspaceSettings::default();
         settings.app_rules.push(AppWorkspaceRule {
             app_id: Some("com.apple.Calculator".into()),
@@ -3578,7 +3527,7 @@ mod redteam_r8_c {
         eng.transfer_persistent_window_identity(w_live_old, w_collide);
         assert!(
             eng.is_window_floating(w_collide) && !eng.floating.floated_by_hand(w_collide),
-            "live Safari tab floats for the workspace flag only, NOT by hand"
+            "live Safari tab floats for the workspace flag only, not by hand"
         );
 
         let resaved = eng.serialize_to_string(&st);
@@ -3591,12 +3540,9 @@ mod redteam_r8_c {
         );
     }
 
-    // -------------------------------------------------------------------------
-    // BUG 12: restore_layout wipes by_hand on a hand-floated window parked on a
-    // hidden floating workspace (changing (true, true, false) -> (true, false, false)).
-    // -------------------------------------------------------------------------
+    /// restore_layout keeps the hand record of a window parked on a hidden floating workspace.
     #[test]
-    fn redteam_restore_layout_wipes_by_hand_on_hidden_floating_workspace() {
+    fn restore_layout_keeps_the_hand_record_on_a_hidden_floating_workspace() {
         let settings = VirtualWorkspaceSettings::default();
         let layout_settings = LayoutSettings::default();
         let (left, right) = (SpaceId::new(900), SpaceId::new(901));
@@ -3615,7 +3561,7 @@ mod redteam_r8_c {
         assert_eq!(eng.workspaces.active_workspace(right), Some(ws_r0));
 
         // Float w_hand by hand on tiled `left`, then park it on hidden floating `ws_r1`
-        // without laying it out there (per round-6 decision, by_hand stays true).
+        // without laying it out there (by_hand stays true).
         st.insert_window(
             w_hand,
             make_state(w_hand, "com.example.App", "Doc", rect(100., 100., 500., 400.)),
