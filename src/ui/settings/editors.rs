@@ -2599,4 +2599,157 @@ workspace_rules = [
             roundtripped.virtual_workspaces.workspace_rules,
         );
     }
+
+    const OLD_FLOATING_RULE: &str = r#"[settings]
+[keys]
+[virtual_workspaces]
+mode = "global"
+workspace_names = ["one", "two"]
+workspace_rules = [
+  { workspace = "two", layout = "floating", display = "builtin" },
+]
+"#;
+
+    #[test]
+    fn a_display_edit_keeps_an_old_floating_rules_comment() {
+        fn workspace_floats(config: &crate::common::config::Config, index: usize) -> bool {
+            use crate::model::virtual_workspace::WorkspaceStore;
+            use crate::sys::screen::SpaceId;
+
+            let mut store = WorkspaceStore::new_with_config(
+                &config.virtual_workspaces,
+                &config.settings.layout,
+            );
+            let id = store.list_workspaces(SpaceId::new(1))[index].0;
+            store[id].floating
+        }
+
+        let text = OLD_FLOATING_RULE.replace(
+            "layout = \"floating\"",
+            "\n    # keep video calls untiled\n    layout = \"floating\"",
+        );
+        let mut doc = ConfigDocument::parse(&text).unwrap();
+        doc.update(|s| set_workspace_display(s, 1, vec!["right".into()])).unwrap();
+        assert!(workspace_floats(&doc.runtime().unwrap(), 1));
+        assert!(
+            doc.to_string().contains("# keep video calls untiled"),
+            "lost the rule's comment:\n{doc}"
+        );
+    }
+
+    #[test]
+    fn a_display_edit_keeps_the_layout_floating_spelling() {
+        fn workspace_floats(config: &crate::common::config::Config, index: usize) -> bool {
+            use crate::model::virtual_workspace::WorkspaceStore;
+            use crate::sys::screen::SpaceId;
+
+            let mut store = WorkspaceStore::new_with_config(
+                &config.virtual_workspaces,
+                &config.settings.layout,
+            );
+            let id = store.list_workspaces(SpaceId::new(1))[index].0;
+            store[id].floating
+        }
+
+        let mut doc = ConfigDocument::parse(OLD_FLOATING_RULE).unwrap();
+        doc.update(|s| set_workspace_display(s, 1, vec!["right".into()])).unwrap();
+        assert!(workspace_floats(&doc.runtime().unwrap(), 1));
+        assert!(
+            doc.to_string().contains("layout = \"floating\""),
+            "only the display was edited:\n{doc}"
+        );
+    }
+
+    #[test]
+    fn a_rename_keeps_the_layout_floating_spelling() {
+        fn workspace_floats(config: &crate::common::config::Config, index: usize) -> bool {
+            use crate::model::virtual_workspace::WorkspaceStore;
+            use crate::sys::screen::SpaceId;
+
+            let mut store = WorkspaceStore::new_with_config(
+                &config.virtual_workspaces,
+                &config.settings.layout,
+            );
+            let id = store.list_workspaces(SpaceId::new(1))[index].0;
+            store[id].floating
+        }
+
+        let mut doc = ConfigDocument::parse(OLD_FLOATING_RULE).unwrap();
+        // Mirrors workspace_detail's Name editor: rename "two" and point its rules at index 1.
+        doc.update(|s| {
+            s.virtual_workspaces.workspace_names[1] = "scratch".into();
+            for rule in &mut s.virtual_workspaces.workspace_rules {
+                if rule.workspace == WorkspaceSelector::Name("two".into()) {
+                    rule.workspace = WorkspaceSelector::Index(1);
+                }
+            }
+        })
+        .unwrap();
+        assert!(workspace_floats(&doc.runtime().unwrap(), 1));
+        assert!(
+            doc.to_string().contains("layout = \"floating\""),
+            "only the name was edited:\n{doc}"
+        );
+    }
+
+    #[test]
+    fn picking_a_layout_keeps_other_rules_spellings_in_an_array_of_tables() {
+        fn workspace_floats(config: &crate::common::config::Config, index: usize) -> bool {
+            use crate::model::virtual_workspace::WorkspaceStore;
+            use crate::sys::screen::SpaceId;
+
+            let mut store = WorkspaceStore::new_with_config(
+                &config.virtual_workspaces,
+                &config.settings.layout,
+            );
+            let id = store.list_workspaces(SpaceId::new(1))[index].0;
+            store[id].floating
+        }
+
+        let text = r#"[settings]
+[keys]
+[virtual_workspaces]
+workspace_names = ["one", "two"]
+[[virtual_workspaces.workspace_rules]]
+workspace = "two"
+layout = "floating"
+"#;
+        let mut doc = ConfigDocument::parse(text).unwrap();
+        doc.update(|s| set_workspace_layout(s, 0, Some(LayoutMode::Scrolling))).unwrap();
+        assert!(workspace_floats(&doc.runtime().unwrap(), 1));
+        assert!(
+            doc.to_string().contains("layout = \"floating\""),
+            "only workspace one was edited:\n{doc}"
+        );
+    }
+
+    #[test]
+    fn picking_a_layout_keeps_an_explicit_floating_comment() {
+        fn workspace_floats(config: &crate::common::config::Config, index: usize) -> bool {
+            use crate::model::virtual_workspace::WorkspaceStore;
+            use crate::sys::screen::SpaceId;
+
+            let mut store = WorkspaceStore::new_with_config(
+                &config.virtual_workspaces,
+                &config.settings.layout,
+            );
+            let id = store.list_workspaces(SpaceId::new(1))[index].0;
+            store[id].floating
+        }
+
+        let text = r#"[settings]
+[keys]
+[virtual_workspaces]
+workspace_rules = [{ workspace = 0, layout = "floating",
+    # Tile this one even when the default is floating.
+    floating = false }]
+"#;
+        let mut doc = ConfigDocument::parse(text).unwrap();
+        doc.update(|s| set_workspace_layout(s, 0, Some(LayoutMode::Scrolling))).unwrap();
+        assert!(!workspace_floats(&doc.runtime().unwrap(), 0));
+        assert!(
+            doc.to_string().contains("# Tile this one"),
+            "lost the explicit floating comment:\n{doc}"
+        );
+    }
 }

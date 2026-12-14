@@ -1619,3 +1619,60 @@ fn a_non_table_workspace_rule_error_names_the_rule_type() {
     let err = Config::parse_validated(toml).unwrap_err().to_string();
     assert!(err.contains("WorkspaceLayoutRule"), "{err}");
 }
+
+#[test]
+fn config_set_refuses_removed_layout_modes() {
+    for removed in ["traditional", "stack", "floating"] {
+        let (mut doc, _) =
+            ConfigDocument::load("[settings.layout]\nmode = \"bsp\"\n[keys]\n").unwrap();
+        let result = doc.set("settings.layout.mode", &serde_json::json!(removed));
+        assert!(
+            result.is_err(),
+            "config set accepted the removed layout mode {removed:?} and wrote it:\n{doc}"
+        );
+        assert!(!doc.to_string().contains(removed), "{doc}");
+    }
+}
+
+/// A layout written as a TOML enum table (`{ floating = {} }`, or `= []`) loads like its string,
+/// removed layouts included: those fall back with a warning instead of failing to load.
+#[test]
+fn old_enum_spellings_of_layouts_still_load() {
+    use crate::model::virtual_workspace::WorkspaceStore;
+    use crate::sys::screen::SpaceId;
+
+    let mut errors = vec![];
+    for name in ["floating", "traditional", "stack", "scrolling"] {
+        for empty in ["{}", "[]"] {
+            for input in [
+                format!("settings.layout.mode.{name} = {empty}\n[keys]\n"),
+                format!("[settings.layout]\nmode = {{ {name} = {empty} }}\n[keys]\n"),
+                format!(
+                    "[settings]\n[keys]\n[virtual_workspaces]\nworkspace_rules = [{{ workspace = 0, layout = {{ {name} = {empty} }} }}]\n"
+                ),
+                format!(
+                    "[settings]\n[keys]\n[[virtual_workspaces.workspace_rules]]\nworkspace = 0\nlayout.{name} = {empty}\n"
+                ),
+            ] {
+                match Config::parse_validated(&input) {
+                    Ok(config) => {
+                        let mut store = WorkspaceStore::new_with_config(
+                            &config.virtual_workspaces,
+                            &config.settings.layout,
+                        );
+                        let id = store.list_workspaces(SpaceId::new(1))[0].0;
+                        let expected = if name == "scrolling" {
+                            LayoutMode::Scrolling
+                        } else {
+                            LayoutMode::Bsp
+                        };
+                        assert_eq!(store[id].layout_mode, expected, "{input:?}");
+                        assert_eq!(store[id].floating, name == "floating", "{input:?}");
+                    }
+                    Err(error) => errors.push(format!("{input:?}: {error}")),
+                }
+            }
+        }
+    }
+    assert!(errors.is_empty(), "{}", errors.join("\n"));
+}

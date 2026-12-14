@@ -760,3 +760,69 @@ fn restoring_a_tiled_file_into_a_floating_workspace_tiles_every_window() {
     );
     assert_eq!(tree(&engine, id), [w1, w2, w3]);
 }
+
+/// The left display's workspace floats; window 1 floats there only for the flag, at a frame of
+/// its own. macOS moves it to the right display's tiled workspace: it tiles (the first half,
+/// which passes). After a restart from the saved file the same move must tile it as well; it
+/// tiled on origin/main, where a floating workspace's windows carried no floating mark.
+#[test]
+fn after_a_restart_a_window_floating_for_the_flag_still_tiles_on_a_native_move() {
+    let settings = VirtualWorkspaceSettings::default();
+    let (left, right) = (SpaceId::new(900), SpaceId::new(901));
+    let displays = [(left, "left"), (right, "right")];
+    let (w1, w2) = (win(7, 1), win(8, 2));
+    // A floating window is saved as one only with a remembered frame.
+    let frame = CGRect::new(CGPoint::new(100.0, 100.0), CGSize::new(500.0, 400.0));
+    // The engine calls of Reactor::reassign_window_to_authoritative_space.
+    let native_move = |engine: &mut LayoutEngine, store: &mut WindowStore| {
+        let destination = ws(engine, right, 0);
+        let _ = engine.handle_event(store, LayoutEvent::WindowRemovedPreserveFloating(w1));
+        assert!(engine.workspaces.assign_window_to_workspace(store, right, w1, destination));
+        let _ = engine.handle_event(store, LayoutEvent::WindowAdded(right, w1));
+        (engine.is_window_floating(w1), tree(engine, destination))
+    };
+    let session = || {
+        let (mut engine, mut store) = fresh(&settings, &displays);
+        let floating = ws(&engine, left, 0);
+        assert!(engine.set_workspace_floating(&store, floating, true));
+        let tiled = ws(&engine, right, 0);
+        open(&mut engine, &mut store, floating, w1);
+        open(&mut engine, &mut store, tiled, w2);
+        engine.store_floating_position(floating, w1, frame);
+        assert!(engine.is_window_floating(w1) && !engine.is_window_floating(w2));
+        (engine, store)
+    };
+
+    let (mut engine, mut store) = session();
+    assert_eq!(
+        native_move(&mut engine, &mut store),
+        (false, vec![w2, w1]),
+        "without a restart the window does not tile either"
+    );
+
+    let (engine, store) = session();
+    let checkpoint = engine.serialize_to_string(&store);
+    let (mut engine, mut store) = boot(&settings, &checkpoint);
+    resolve(&mut engine, &mut store, &displays, &[
+        ("left", &[left]),
+        ("right", &[right]),
+    ]);
+    for (space, window) in [(left, w1), (right, w2)] {
+        let live = live_state(window);
+        let fingerprint = WindowFingerprint::of(window, &live);
+        store.insert_window(window, live);
+        assert!(observe(&mut engine, &mut store, space, window, &fingerprint));
+        let _ = engine.handle_event(&mut store, LayoutEvent::WindowAdded(space, window));
+    }
+    let floating = ws(&engine, left, 0);
+    assert!(engine.workspaces[floating].floating && engine.is_window_floating(w1));
+    assert_eq!(tree(&engine, ws(&engine, right, 0)), [w2]);
+
+    let (still_floating, tiles) = native_move(&mut engine, &mut store);
+    assert!(
+        !still_floating && tiles == [w2, w1],
+        "after a restart, window 1 (floating only for its workspace's flag) was moved by macOS \
+         to a tiled workspace and still floats there: floating={still_floating}, that \
+         workspace's tiles are {tiles:?}"
+    );
+}

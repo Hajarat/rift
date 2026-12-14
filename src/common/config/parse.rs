@@ -409,6 +409,43 @@ pub fn removed_layout_warnings(text: &str) -> Vec<String> {
     find_removed_layouts(text).into_iter().map(|found| found.warning).collect()
 }
 
+/// The layout a value names: `"bsp"`, or the enum-table spellings `{ bsp = {} }` and
+/// `{ bsp = [] }`.
+fn layout_name(item: &toml_edit::Item) -> Option<&str> {
+    if let Some(name) = item.as_str() {
+        return Some(name);
+    }
+    let mut entries = item.as_table_like()?.iter();
+    let (name, value) = entries.next()?;
+    let empty = value.as_table_like().is_some_and(|table| table.is_empty())
+        || value.as_array().is_some_and(|array| array.is_empty());
+    (entries.next().is_none() && empty).then_some(name)
+}
+
+/// What `config set` says when `key` would set a layout the cut removed in `text`.
+pub(super) fn removed_layout_set_at(text: &str, key: &str) -> Option<String> {
+    find_removed_layouts(text).into_iter().find_map(|found| {
+        let path = found
+            .path
+            .iter()
+            .map(|segment| match segment {
+                Segment::Key(key) => key.clone(),
+                Segment::Index(index) => index.to_string(),
+            })
+            .collect::<Vec<_>>()
+            .join(".");
+        (path == key
+            || path.starts_with(&format!("{key}."))
+            || key.starts_with(&format!("{path}.")))
+        .then(|| {
+            format!(
+                "{key} names a removed layout. The layouts are bsp, master_stack and scrolling; \
+                 floating is a workspace flag (floating = true)"
+            )
+        })
+    })
+}
+
 fn find_removed_layouts(text: &str) -> Vec<RemovedLayout> {
     let Ok(document) = toml_edit::Document::parse(text) else {
         return Vec::new();
@@ -436,7 +473,7 @@ fn find_removed_layouts(text: &str) -> Vec<RemovedLayout> {
 
     let layout = root.get("settings").and_then(|settings| settings.get("layout"));
     if let Some(mode) = layout.and_then(|layout| layout.get("mode"))
-        && let Some(name) = mode.as_str()
+        && let Some(name) = layout_name(mode)
     {
         let path = vec![key("settings"), key("layout"), key("mode")];
         if name == "floating" {
@@ -478,7 +515,7 @@ fn find_removed_layouts(text: &str) -> Vec<RemovedLayout> {
         for index in 0.. {
             let Some(rule) = rules.get(index) else { break };
             let Some(layout) = rule.get("layout") else { continue };
-            let Some(name) = layout.as_str() else { continue };
+            let Some(name) = layout_name(layout) else { continue };
             let path = vec![
                 key("virtual_workspaces"),
                 key("workspace_rules"),

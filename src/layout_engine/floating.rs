@@ -23,9 +23,11 @@ pub(crate) struct FloatingManager {
     last_floating_focus: Option<WindowId>,
     #[serde(skip)]
     fullscreen_windows: HashMap<WindowId, FloatingFullscreenKind>,
-    /// Floating windows that float only because their workspace's flag floated them.
+    /// Floating windows the user floated by hand that no floating workspace has laid out since.
+    /// Every other floating window floats for an app rule (the window store says which) or for
+    /// its workspace's flag, so only this one reason is recorded.
     #[serde(skip)]
-    for_flag: HashSet<WindowId>,
+    by_hand: HashSet<WindowId>,
 }
 
 impl FloatingManager {
@@ -38,6 +40,7 @@ impl FloatingManager {
     /// Saved floating windows leave the live marker set: they exist as restoration candidates
     /// until they match a window.
     pub(crate) fn take_persisted_windows(&mut self) -> BTreeSet<WindowId> {
+        self.by_hand.clear();
         std::mem::take(&mut self.floating_windows)
     }
 
@@ -55,23 +58,27 @@ impl FloatingManager {
 
     pub(crate) fn add_floating(&mut self, window_id: WindowId) {
         self.floating_windows.insert(window_id);
-        self.for_flag.remove(&window_id);
     }
 
-    /// Float a window for its workspace's flag; one already floating keeps its reason.
+    /// The user floats a window with toggle_window_floating.
+    pub(crate) fn add_floating_by_hand(&mut self, window_id: WindowId) {
+        self.floating_windows.insert(window_id);
+        self.by_hand.insert(window_id);
+    }
+
+    /// A floating workspace lays the window out, so from now on it floats for the flag.
     pub(crate) fn add_floating_for_flag(&mut self, window_id: WindowId) {
-        if self.floating_windows.insert(window_id) {
-            self.for_flag.insert(window_id);
-        }
+        self.floating_windows.insert(window_id);
+        self.by_hand.remove(&window_id);
     }
 
-    pub(crate) fn floats_for_flag(&self, window_id: WindowId) -> bool {
-        self.for_flag.contains(&window_id)
+    pub(crate) fn floated_by_hand(&self, window_id: WindowId) -> bool {
+        self.by_hand.contains(&window_id)
     }
 
     pub(crate) fn remove_floating(&mut self, window_id: WindowId) {
         self.floating_windows.remove(&window_id);
-        self.for_flag.remove(&window_id);
+        self.by_hand.remove(&window_id);
         self.fullscreen_windows.remove(&window_id);
         self.remove_active_entries(window_id);
         if self.last_floating_focus == Some(window_id) {
@@ -135,6 +142,11 @@ impl FloatingManager {
         if was_floating {
             self.floating_windows.insert(to);
         }
+        let by_hand = self.by_hand.remove(&from);
+        self.by_hand.remove(&to);
+        if by_hand {
+            self.by_hand.insert(to);
+        }
 
         let fullscreen = self.fullscreen_windows.remove(&from);
         self.fullscreen_windows.remove(&to);
@@ -184,6 +196,7 @@ impl FloatingManager {
 
     pub(crate) fn remove_all_for_pid(&mut self, pid: pid_t) {
         let _ = self.floating_windows.remove_all_for_pid(pid);
+        self.by_hand.retain(|w| w.pid != pid);
 
         self.fullscreen_windows.retain(|w, _| w.pid != pid);
 
@@ -278,8 +291,14 @@ pub(crate) fn directional_window(
             continue;
         }
         let distance = along * along + across * across;
-        if best.is_none_or(|(_, outside, previous)| {
-            (!overlaps).cmp(&outside).then(distance.total_cmp(&previous)).is_lt()
+        // Equal candidates (windows sharing a frame) go to the lowest window id, not to
+        // whichever the caller listed first.
+        if best.is_none_or(|(best_window, outside, previous)| {
+            (!overlaps)
+                .cmp(&outside)
+                .then(distance.total_cmp(&previous))
+                .then(window.cmp(&best_window))
+                .is_lt()
         }) {
             best = Some((window, !overlaps, distance));
         }
@@ -482,5 +501,35 @@ mod tests {
         assert!(!floating.is_floating(provisional_live));
         assert_eq!(floating.fullscreen_kind(provisional_live), None);
         assert!(!floating.is_active(space, provisional_live));
+    }
+
+    #[test]
+    fn identity_transfer_and_app_exit_carry_the_hand_float_record() {
+        let mut floating = FloatingManager::new();
+        let (saved_hand, live_flag) = (WindowId::new(10, 1), WindowId::new(20, 1));
+        floating.add_floating_for_flag(live_flag);
+        floating.add_floating_by_hand(saved_hand);
+        floating.transfer_window_identity(saved_hand, live_flag);
+        assert!(
+            floating.floated_by_hand(live_flag),
+            "transferring a hand float onto a provisional flag float lost the hand record"
+        );
+
+        let (from_flag, to_hand) = (WindowId::new(30, 1), WindowId::new(40, 1));
+        floating.add_floating_for_flag(from_flag);
+        floating.add_floating_by_hand(to_hand);
+        floating.transfer_window_identity(from_flag, to_hand);
+        assert!(
+            !floating.floated_by_hand(to_hand) && !floating.floated_by_hand(from_flag),
+            "transferring a flag float onto a hand float kept the target's stale hand record"
+        );
+
+        let exiting = WindowId::new(50, 1);
+        floating.add_floating_by_hand(exiting);
+        floating.remove_all_for_pid(50);
+        assert!(
+            !floating.floated_by_hand(exiting),
+            "an app's exit left its window in the hand record"
+        );
     }
 }

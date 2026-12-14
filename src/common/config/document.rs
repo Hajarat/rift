@@ -120,6 +120,11 @@ impl ConfigDocument {
                 .and_then(Item::as_table_like_mut)
                 .ok_or_else(|| anyhow::anyhow!("Invalid config path: {key}"))?;
         }
+        if let Some(refusal) =
+            super::parse::removed_layout_set_at(&candidate.document.to_string(), key)
+        {
+            anyhow::bail!(refusal);
+        }
         let runtime = candidate.runtime()?;
         *self = candidate;
         Ok(runtime)
@@ -211,7 +216,24 @@ fn patch(
         }
         let mut value = new.serialize(toml_edit::ser::ValueSerializer::new())?;
         if let Some(array) = value.as_array_mut() {
-            let old_array = table.get(actual).and_then(Item::as_array);
+            // Rules written as an array of tables are matched against their own text too, so
+            // the ones an edit leaves alone keep their spelling when the array is flattened.
+            let flattened: Option<toml_edit::Array> = table
+                .get(actual)
+                .and_then(Item::as_array_of_tables)
+                .filter(|_| key == "workspace_rules")
+                .map(|rules| {
+                    rules
+                        .iter()
+                        .map(|rule| {
+                            let mut rule =
+                                toml_edit::Value::InlineTable(rule.clone().into_inline_table());
+                            rule.decor_mut().set_prefix("\n\t");
+                            rule
+                        })
+                        .collect()
+                });
+            let old_array = table.get(actual).and_then(Item::as_array).or(flattened.as_ref());
             let old_values = before.get(key).and_then(toml::Value::as_array);
             let new_values = new.as_array().unwrap();
             let mut matched = Vec::new();
@@ -263,6 +285,21 @@ fn patch(
                         used[old] = true;
                     }
                 }
+                // A renamed workspace's rule differs from its old self only in the selector.
+                fn without_selector(rule: &toml::Value) -> Option<Vec<(&String, &toml::Value)>> {
+                    let rule = rule.as_table()?;
+                    Some(rule.iter().filter(|(key, _)| key.as_str() != "workspace").collect())
+                }
+                for (index, new) in new_values.iter().enumerate() {
+                    if matched[index].is_none()
+                        && let Some(old) = values.iter().enumerate().position(|(i, old)| {
+                            !used[i] && without_selector(old) == without_selector(new)
+                        })
+                    {
+                        matched[index] = Some(old);
+                        used[old] = true;
+                    }
+                }
             }
             for (index, element) in array.iter_mut().enumerate() {
                 let source = if key == "workspace_rules" {
@@ -285,22 +322,24 @@ fn patch(
                     // selector spelling and field order instead of reserializing it.
                     let mut updated = old_table.clone();
                     let mut before = old_values.unwrap()[old_index].as_table().unwrap().clone();
-                    // An edited rule drops the old `layout = "floating"` spelling: its floating
-                    // and layout are written from the edited values.
-                    if old_table.get("layout").and_then(|layout| layout.as_str())
-                        == Some("floating")
+                    let new_rule = new_values[index].as_table().unwrap();
+                    // A rule still spelled `layout = "floating"` keeps that text until an edit
+                    // changes its layout or floating. Then the spelling goes, and floating is
+                    // written from the edited values unless the rule names it itself.
+                    if old_table.get("layout").is_some_and(|layout| {
+                        layout.as_str() == Some("floating")
+                            || layout.as_inline_table().is_some_and(|table| {
+                                table.len() == 1 && table.contains_key("floating")
+                            })
+                    }) && (new_rule.get("layout").is_some()
+                        || new_rule.get("floating") != before.get("floating"))
                     {
                         updated.remove("layout");
-                        updated.remove("floating");
-                        before.remove("floating");
+                        if !old_table.contains_key("floating") {
+                            before.remove("floating");
+                        }
                     }
-                    patch(
-                        &mut updated,
-                        &before,
-                        new_values[index].as_table().unwrap(),
-                        "workspace_rules",
-                        None,
-                    )?;
+                    patch(&mut updated, &before, new_rule, "workspace_rules", None)?;
                     *element = toml_edit::Value::InlineTable(updated);
                 } else if matches!(
                     key.as_str(),
