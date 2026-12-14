@@ -2881,7 +2881,7 @@ workspace_rules = [{ workspace = 0, layout = "floating",
             let rift_protocol::RiftRequest::ApplySettingsSource { source, .. } =
                 serde_json::from_slice(&serde_json::to_vec(&request).unwrap()).unwrap()
             else {
-                unreachable!()
+                return "the request did not decode as ApplySettingsSource".to_owned();
             };
             let incoming = serde_json::from_value(source).unwrap();
             let edited = doc
