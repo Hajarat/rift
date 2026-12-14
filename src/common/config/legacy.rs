@@ -124,10 +124,11 @@ pub(super) fn insertion_point<'de, D: Deserializer<'de>>(deserializer: D) -> Res
     ignored(deserializer, Translated::InsertionPoint)
 }
 
-/// A workspace rule as a config writes it, in the order a positional rule uses.
+/// A workspace rule as a config writes it, in the order a positional rule uses. Its errors
+/// name the type it reads into.
 #[serde_with::serde_as]
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(deny_unknown_fields, expecting = "struct WorkspaceLayoutRule")]
 pub(super) struct ConfigRule {
     workspace: WorkspaceSelector,
     #[serde(default)]
