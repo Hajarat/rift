@@ -2600,112 +2600,163 @@ workspace_rules = [
         );
     }
 
+    /// Whether workspace `index` floats once `config` is loaded.
+    fn workspace_floats(config: &crate::common::config::Config, index: usize) -> bool {
+        use crate::model::virtual_workspace::WorkspaceStore;
+        use crate::sys::screen::SpaceId;
+
+        let mut store =
+            WorkspaceStore::new_with_config(&config.virtual_workspaces, &config.settings.layout);
+        let id = store.list_workspaces(SpaceId::new(1))[index].0;
+        store[id].floating
+    }
+
+    /// Mirrors workspace_detail's Name editor.
+    fn rename(s: &mut ConfigSource, i: usize, v: String) {
+        let old = s.virtual_workspaces.workspace_names.get(i).cloned();
+        if s.virtual_workspaces.workspace_names.len() <= i {
+            s.virtual_workspaces.workspace_names.resize(i + 1, String::new());
+        }
+        s.virtual_workspaces.workspace_names[i] = v;
+        if let Some(old) = old.filter(|v| !v.is_empty()) {
+            for rule in &mut s.virtual_workspaces.workspace_rules {
+                if rule.workspace == WorkspaceSelector::Name(old.clone()) {
+                    rule.workspace = WorkspaceSelector::Index(i);
+                }
+            }
+            for rule in &mut s.virtual_workspaces.app_rules {
+                if rule.workspace == Some(WorkspaceSelector::Name(old.clone())) {
+                    rule.workspace = Some(WorkspaceSelector::Index(i));
+                }
+            }
+        }
+        while s.virtual_workspaces.workspace_names.last().is_some_and(String::is_empty) {
+            s.virtual_workspaces.workspace_names.pop();
+        }
+    }
+
+    const THREE_WORKSPACES: &str = "[settings]\n[keys]\n[virtual_workspaces]\nmode='global'\ndefault_workspace_count=3\nworkspace_names=['one','two','three']\n";
+
+    /// Saves `edit` of `rules` the way the sheet's Done action does, as one edit of the whole
+    /// draft, and checks that the saved text loads back to the draft, floating flags and layouts
+    /// included.
+    fn save(rules: &str, edit: impl FnOnce(&mut ConfigSource)) -> String {
+        use crate::model::virtual_workspace::WorkspaceStore;
+        use crate::sys::screen::SpaceId;
+
+        let doc = ConfigDocument::parse(&format!("{THREE_WORKSPACES}{rules}\n")).unwrap();
+        let mut draft = doc.source().unwrap();
+        edit(&mut draft);
+        let wire: ConfigSource =
+            serde_json::from_value(serde_json::to_value(&draft).unwrap()).unwrap();
+        assert!(wire == draft);
+        let edited = doc
+            .edited(|s| {
+                *s = wire;
+                Ok(())
+            })
+            .unwrap();
+        let saved = edited.document.to_string();
+        let (doc, runtime) = ConfigDocument::load(&saved).unwrap();
+        assert!(doc.source().unwrap() == draft, "{rules}\n=> {saved}");
+        let mut store =
+            WorkspaceStore::new_with_config(&runtime.virtual_workspaces, &runtime.settings.layout);
+        for (i, (id, name)) in store.list_workspaces(SpaceId::new(1)).iter().enumerate() {
+            let flag = draft
+                .virtual_workspaces
+                .workspace_rules
+                .iter()
+                .rev()
+                .filter(|r| {
+                    r.workspace == WorkspaceSelector::Index(i)
+                        || r.workspace == WorkspaceSelector::Name(name.clone())
+                })
+                .find_map(|r| r.floating)
+                .unwrap_or(false);
+            assert_eq!(store[*id].floating, flag, "{saved}");
+            assert_eq!(
+                store[*id].layout_mode,
+                workspace_layout(&draft, i).unwrap_or(draft.settings.layout.mode),
+                "{saved}"
+            );
+        }
+        saved
+    }
+
     const OLD_FLOATING_RULE: &str = r#"[settings]
 [keys]
 [virtual_workspaces]
 mode = "global"
 workspace_names = ["one", "two"]
 workspace_rules = [
-  { workspace = "two", layout = "floating", display = "builtin" },
+  { workspace = "two",
+    # keep video calls untiled
+    layout = "floating", display = "builtin" },
 ]
 "#;
 
+    /// An edited rule still spelled `layout = "floating"` is written the new way.
     #[test]
-    fn a_display_edit_keeps_an_old_floating_rules_comment() {
-        fn workspace_floats(config: &crate::common::config::Config, index: usize) -> bool {
-            use crate::model::virtual_workspace::WorkspaceStore;
-            use crate::sys::screen::SpaceId;
-
-            let mut store = WorkspaceStore::new_with_config(
-                &config.virtual_workspaces,
-                &config.settings.layout,
-            );
-            let id = store.list_workspaces(SpaceId::new(1))[index].0;
-            store[id].floating
-        }
-
-        let text = OLD_FLOATING_RULE.replace(
-            "layout = \"floating\"",
-            "\n    # keep video calls untiled\n    layout = \"floating\"",
-        );
-        let mut doc = ConfigDocument::parse(&text).unwrap();
+    fn a_display_edit_writes_an_old_floating_rule_the_new_way() {
+        let mut doc = ConfigDocument::parse(OLD_FLOATING_RULE).unwrap();
         doc.update(|s| set_workspace_display(s, 1, vec!["right".into()])).unwrap();
         assert!(workspace_floats(&doc.runtime().unwrap(), 1));
+        let text = doc.to_string();
         assert!(
-            doc.to_string().contains("# keep video calls untiled"),
-            "lost the rule's comment:\n{doc}"
+            !text.contains("layout = \"floating\"") && text.contains("floating = true"),
+            "{text}"
         );
     }
 
     #[test]
-    fn a_display_edit_keeps_the_layout_floating_spelling() {
-        fn workspace_floats(config: &crate::common::config::Config, index: usize) -> bool {
-            use crate::model::virtual_workspace::WorkspaceStore;
-            use crate::sys::screen::SpaceId;
-
-            let mut store = WorkspaceStore::new_with_config(
-                &config.virtual_workspaces,
-                &config.settings.layout,
-            );
-            let id = store.list_workspaces(SpaceId::new(1))[index].0;
-            store[id].floating
-        }
-
-        let mut doc = ConfigDocument::parse(OLD_FLOATING_RULE).unwrap();
-        doc.update(|s| set_workspace_display(s, 1, vec!["right".into()])).unwrap();
-        assert!(workspace_floats(&doc.runtime().unwrap(), 1));
+    fn a_rename_and_a_display_edit_in_one_sheet_keep_the_rule_floating() {
+        let rules = "workspace_rules = [{ workspace = 'two',\n # keep video calls untiled\n layout = 'floating', display = 'builtin' }]";
+        let saved = save(rules, |s| {
+            rename(s, 1, "scratch".into());
+            set_workspace_display(s, 1, vec!["right".into()]);
+        });
         assert!(
-            doc.to_string().contains("layout = \"floating\""),
-            "only the display was edited:\n{doc}"
+            !saved.contains("layout = 'floating'") && saved.contains("floating = true"),
+            "{saved}"
+        );
+    }
+
+    /// A rename edits one of two floating rules of the same workspace: the other keeps its
+    /// text and its comment.
+    #[test]
+    fn a_rename_leaves_an_unchanged_rule_of_the_same_workspace_alone() {
+        let rules = "workspace_rules = [\n  { workspace = 'two',\n    # keep video calls untiled\n    layout = 'floating' },\n  # display rule\n  { workspace = 1, layout = 'floating', display = 'builtin' },\n]";
+        let saved = save(rules, |s| rename(s, 1, "scratch".into()));
+        assert!(
+            saved.contains(
+                "# display rule\n  { workspace = 1, layout = 'floating', display = 'builtin' }"
+            ),
+            "{saved}"
         );
     }
 
     #[test]
-    fn a_rename_keeps_the_layout_floating_spelling() {
-        fn workspace_floats(config: &crate::common::config::Config, index: usize) -> bool {
-            use crate::model::virtual_workspace::WorkspaceStore;
-            use crate::sys::screen::SpaceId;
-
-            let mut store = WorkspaceStore::new_with_config(
-                &config.virtual_workspaces,
-                &config.settings.layout,
-            );
-            let id = store.list_workspaces(SpaceId::new(1))[index].0;
-            store[id].floating
-        }
-
-        let mut doc = ConfigDocument::parse(OLD_FLOATING_RULE).unwrap();
-        // Mirrors workspace_detail's Name editor: rename "two" and point its rules at index 1.
-        doc.update(|s| {
-            s.virtual_workspaces.workspace_names[1] = "scratch".into();
-            for rule in &mut s.virtual_workspaces.workspace_rules {
-                if rule.workspace == WorkspaceSelector::Name("two".into()) {
-                    rule.workspace = WorkspaceSelector::Index(1);
-                }
-            }
-        })
-        .unwrap();
-        assert!(workspace_floats(&doc.runtime().unwrap(), 1));
+    fn a_rename_onto_another_selector_leaves_the_other_rules_alone() {
+        let rules = "workspace_rules = [\n # original\n {workspace='two', layout='floating'},\n # already indexed\n {workspace=1, floating=true},\n # dormant until rename\n {workspace='scratch', layout='stack'}\n]";
+        let saved = save(rules, |s| rename(s, 1, "scratch".into()));
         assert!(
-            doc.to_string().contains("layout = \"floating\""),
-            "only the name was edited:\n{doc}"
+            !saved.contains("layout='floating'")
+                && saved.contains("# already indexed\n {workspace=1, floating=true},")
+                && saved.contains("# dormant until rename\n {workspace='scratch', layout='stack'}"),
+            "{saved}"
         );
+    }
+
+    #[test]
+    fn a_rename_in_an_array_of_tables_leaves_the_unchanged_rule_alone() {
+        let rules = "[[virtual_workspaces.workspace_rules]]\nworkspace = 'two'\nlayout = 'floating'\n[[virtual_workspaces.workspace_rules]]\nworkspace = 1\nlayout = 'floating'\ndisplay = 'builtin'";
+        let saved = save(rules, |s| rename(s, 1, "scratch".into()));
+        assert_eq!(saved.matches("layout = 'floating'").count(), 1, "{saved}");
+        assert!(saved.contains("display = 'builtin'"), "{saved}");
     }
 
     #[test]
     fn picking_a_layout_keeps_other_rules_spellings_in_an_array_of_tables() {
-        fn workspace_floats(config: &crate::common::config::Config, index: usize) -> bool {
-            use crate::model::virtual_workspace::WorkspaceStore;
-            use crate::sys::screen::SpaceId;
-
-            let mut store = WorkspaceStore::new_with_config(
-                &config.virtual_workspaces,
-                &config.settings.layout,
-            );
-            let id = store.list_workspaces(SpaceId::new(1))[index].0;
-            store[id].floating
-        }
-
         let text = r#"[settings]
 [keys]
 [virtual_workspaces]
@@ -2725,18 +2776,6 @@ layout = "floating"
 
     #[test]
     fn picking_a_layout_keeps_an_explicit_floating_comment() {
-        fn workspace_floats(config: &crate::common::config::Config, index: usize) -> bool {
-            use crate::model::virtual_workspace::WorkspaceStore;
-            use crate::sys::screen::SpaceId;
-
-            let mut store = WorkspaceStore::new_with_config(
-                &config.virtual_workspaces,
-                &config.settings.layout,
-            );
-            let id = store.list_workspaces(SpaceId::new(1))[index].0;
-            store[id].floating
-        }
-
         let text = r#"[settings]
 [keys]
 [virtual_workspaces]

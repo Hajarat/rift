@@ -1,3 +1,5 @@
+// Modified in the Hajarat/rift fork, December 2026: three layouts (bsp, master_stack, scrolling) and a workspace floating flag.
+
 use super::*;
 use crate::layout_engine::systems::WindowChange;
 
@@ -142,6 +144,7 @@ impl LayoutEngine {
     }
 
     pub(super) fn discard_saved_window(&mut self, window: WindowId, saved: SavedWindow) {
+        self.floating.forget_saved_window(window);
         let workspace = &mut self.workspaces[saved.workspace];
         if saved.frame.is_none() {
             workspace.layout_system.update(WindowChange::Remove(window));

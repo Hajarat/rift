@@ -1676,3 +1676,84 @@ fn old_enum_spellings_of_layouts_still_load() {
     }
     assert!(errors.is_empty(), "{}", errors.join("\n"));
 }
+
+/// Old configs that name a removed layout by position, and `config set` next to old bindings.
+mod positional_layouts {
+    use serde_json::json;
+
+    use super::*;
+
+    const PREFIX: &str =
+        "[settings]\n[keys]\n[virtual_workspaces]\nmode='global'\nworkspace_names=['one','two']\n";
+
+    #[test]
+    fn positional_key_commands_load() {
+        let mut bad = vec![];
+        for mode in ["bsp", "traditional", "stack", "floating"] {
+            for path in ["[keys]", "[keys]\n[binding_modes.resize]"] {
+                for sequence in [false, true] {
+                    let cmd = format!("{{set_workspace_layout = [1, '{mode}']}}");
+                    let cmd = if sequence {
+                        format!("['next_window', {cmd}]")
+                    } else {
+                        cmd
+                    };
+                    let text = format!("[settings]\n{path}\n'Alt + 1' = {cmd}\n");
+                    if let Err(e) = Config::parse_validated(&text) {
+                        bad.push(format!("{text}{e}"));
+                    }
+                }
+            }
+        }
+        assert!(bad.is_empty(), "{}/16 rejected; first: {}", bad.len(), bad[0]);
+    }
+
+    #[test]
+    fn positional_workspace_modes_load() {
+        let mut bad = vec![];
+        for mode in ["bsp", "traditional", "stack", "floating"] {
+            for value in [
+                format!("'{mode}'"),
+                format!("{{{mode}=[]}}"),
+                format!("{{{mode}={{}}}}"),
+            ] {
+                let text = format!("{PREFIX}workspace_rules = [[0, {value}]]\n");
+                if let Err(e) = Config::parse_validated(&text) {
+                    bad.push(format!("{value}: {e}"));
+                }
+            }
+        }
+        assert!(bad.is_empty(), "{}/12 rejected; {}", bad.len(), bad.join(""));
+    }
+
+    #[test]
+    fn positional_display_still_means_display() {
+        let text = format!("{PREFIX}workspace_rules = [[0, 'scrolling', 'builtin']]\n");
+        let cfg = Config::parse_validated(&text).unwrap();
+        let rule = &cfg.virtual_workspaces.workspace_rules[0];
+        assert_eq!(rule.layout, Some(LayoutMode::Scrolling));
+        assert_eq!(rule.display.as_ref().unwrap(), &["builtin"]);
+    }
+    #[test]
+    fn set_binding_workspace_not_mode() {
+        for mode in ["bsp", "traditional", "stack", "floating"] {
+            let text = format!(
+                "[settings]\n[keys]\n'Alt + 1' = {{set_workspace_layout = {{workspace=1, mode='{mode}'}}}}\n"
+            );
+            let mut doc = ConfigDocument::parse(&text).unwrap();
+            doc.set("keys.Alt + 1.set_workspace_layout.workspace", &json!(2))
+                .unwrap_or_else(|e| panic!("mode={mode}, changing only workspace 1 to 2: {e}"));
+            assert_eq!(doc.to_string(), text.replace("workspace=1", "workspace=2"));
+        }
+    }
+
+    #[test]
+    fn set_sibling_of_dotted_map() {
+        let text = "[settings]\n[keys]\n[binding_modes.'nav.edit']\n'Alt + 1' = {set_workspace_layout = {mode='stack'}}\n";
+        let mut doc = ConfigDocument::parse(text).unwrap();
+        doc.set("binding_modes.nav", &json!({"Alt + 2":"next_window"})).unwrap();
+        let source = doc.source().unwrap();
+        assert!(source.binding_modes.contains_key("nav.edit"));
+        assert!(source.binding_modes.contains_key("nav"));
+    }
+}

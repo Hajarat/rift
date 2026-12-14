@@ -136,15 +136,16 @@ pub struct WorkspaceLayoutRule {
     pub workspace: WorkspaceSelector,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub layout: Option<LayoutMode>,
-    /// Every window of the workspace floats; the layout applies when this is turned off.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub floating: Option<bool>,
     /// Ordered display UUIDs, names, or builtin/left/right/top/bottom selectors.
     /// The first eligible preference wins. Only applies when
     /// `mode = "global"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[serde_as(as = "Option<serde_with::OneOrMany<_>>")]
     pub display: Option<Vec<String>>,
+    /// Every window of the workspace floats; the layout applies when this is turned off. Last,
+    /// so a rule written positionally keeps `display` third.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub floating: Option<bool>,
 }
 
 // Allow specifying a workspace by numeric index or by name in the config.

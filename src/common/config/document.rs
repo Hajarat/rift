@@ -242,10 +242,30 @@ fn patch(
             {
                 matched.resize(new_values.len(), None);
                 let mut used = vec![false; values.len()];
+                // Rules the edit leaves alone keep their own text: pair each with an equal old
+                // rule, at the same place first.
+                for (index, new) in new_values.iter().enumerate() {
+                    if values.get(index) == Some(new) {
+                        matched[index] = Some(index);
+                        used[index] = true;
+                    }
+                }
+                for (index, new) in new_values.iter().enumerate() {
+                    if matched[index].is_none()
+                        && let Some(old) =
+                            values.iter().enumerate().position(|(i, old)| !used[i] && old == new)
+                    {
+                        matched[index] = Some(old);
+                        used[old] = true;
+                    }
+                }
                 // Equal selector occurrence counts mean property edits, not row
                 // deletion. Pair them in source order. When clearing deletes empty
                 // rows, also match the surviving row with just that property removed.
                 for (index, new) in new_values.iter().enumerate() {
+                    if matched[index].is_some() {
+                        continue;
+                    }
                     let selector = new.get("workspace");
                     let same_count = values
                         .iter()
@@ -323,14 +343,12 @@ fn patch(
                     let mut updated = old_table.clone();
                     let mut before = old_values.unwrap()[old_index].as_table().unwrap().clone();
                     let new_rule = new_values[index].as_table().unwrap();
-                    // A rule still spelled `layout = "floating"` keeps that text until an edit
-                    // changes its layout or floating. Then the spelling goes, and floating is
-                    // written from the edited values unless the rule names it itself.
+                    // An edited rule still spelled `layout = "floating"` is written the new way:
+                    // the spelling goes, and floating is written from the edited values unless
+                    // the rule names it itself.
                     if old_table.get("layout").is_some_and(|layout| {
                         super::parse::layout_name(&Item::Value(layout.clone())) == Some("floating")
-                    }) && (new_rule.get("layout").is_some()
-                        || new_rule.get("floating") != before.get("floating"))
-                    {
+                    }) {
                         updated.remove("layout");
                         if !old_table.contains_key("floating") {
                             before.remove("floating");

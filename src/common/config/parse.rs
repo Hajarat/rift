@@ -400,6 +400,8 @@ enum LayoutFix {
 #[derive(Debug)]
 struct RemovedLayout {
     path: Vec<Segment>,
+    /// Where the layout's name sits: `path`, or below it when the fix rewrites more.
+    name_at: Vec<Segment>,
     fix: LayoutFix,
     warning: String,
 }
@@ -424,20 +426,18 @@ pub(super) fn layout_name(item: &toml_edit::Item) -> Option<&str> {
 
 /// What `config set` says when `key` would set a layout the cut removed in `text`.
 pub(super) fn removed_layout_set_at(text: &str, key: &str) -> Option<String> {
+    let parts: Vec<&str> = key.split('.').collect();
     find_removed_layouts(text).into_iter().find_map(|found| {
-        let path = found
-            .path
+        let name_at: Vec<String> = found
+            .name_at
             .iter()
             .map(|segment| match segment {
                 Segment::Key(key) => key.clone(),
                 Segment::Index(index) => index.to_string(),
             })
-            .collect::<Vec<_>>()
-            .join(".");
-        (path == key
-            || path.starts_with(&format!("{key}."))
-            || key.starts_with(&format!("{path}.")))
-        .then(|| {
+            .collect();
+        // The key sets the name, a table holding it, or a part of an enum-table spelling.
+        name_at.iter().zip(&parts).all(|(name, part)| name == part).then(|| {
             format!(
                 "{key} names a removed layout. The layouts are bsp, master_stack and scrolling; \
                  floating is a workspace flag (floating = true)"
@@ -461,10 +461,12 @@ fn find_removed_layouts(text: &str) -> Vec<RemovedLayout> {
     let key = |name: &str| Segment::Key(name.into());
     let mut found = Vec::new();
     let mut push = |path: Vec<Segment>,
+                    below: &[Segment],
                     fix,
                     (item, key): (&toml_edit::Item, Option<&toml_edit::Key>),
                     message: String| {
         found.push(RemovedLayout {
+            name_at: path.iter().chain(below).cloned().collect(),
             path,
             fix,
             warning: format!("{}: {message}", line(item, key)),
@@ -477,10 +479,11 @@ fn find_removed_layouts(text: &str) -> Vec<RemovedLayout> {
     {
         let path = vec![key("settings"), key("layout"), key("mode")];
         if name == "floating" {
-            push(path, LayoutFix::FloatingDefault, (mode, None), "settings.layout.mode = \"floating\" is now a workspace flag; using \"bsp\" with every workspace floating unless its rule sets floating = false".into());
+            push(path, &[], LayoutFix::FloatingDefault, (mode, None), "settings.layout.mode = \"floating\" is now a workspace flag; using \"bsp\" with every workspace floating unless its rule sets floating = false".into());
         } else if REMOVED_LAYOUTS.contains(&name) {
             push(
                 path,
+                &[],
                 LayoutFix::UseBsp,
                 (mode, None),
                 format!("the {name} layout was removed; settings.layout.mode uses \"bsp\""),
@@ -493,7 +496,7 @@ fn find_removed_layouts(text: &str) -> Vec<RemovedLayout> {
         .and_then(|layout| layout.get_key_value("traditional"))
     {
         let path = vec![key("settings"), key("layout"), key("traditional")];
-        push(path, LayoutFix::Ignore, (table, Some(name)), "[settings.layout.traditional] belongs to the removed traditional layout and is ignored".into());
+        push(path, &[], LayoutFix::Ignore, (table, Some(name)), "[settings.layout.traditional] belongs to the removed traditional layout and is ignored".into());
     }
     if let Some(point) = layout
         .and_then(|layout| layout.get("stack"))
@@ -505,7 +508,7 @@ fn find_removed_layouts(text: &str) -> Vec<RemovedLayout> {
             key("stack"),
             key("window_insertion_point"),
         ];
-        push(path, LayoutFix::Ignore, (point, None), "settings.layout.stack.window_insertion_point belonged to the removed stack layout and is ignored".into());
+        push(path, &[], LayoutFix::Ignore, (point, None), "settings.layout.stack.window_insertion_point belonged to the removed stack layout and is ignored".into());
     }
 
     if let Some(rules) = root
@@ -514,7 +517,19 @@ fn find_removed_layouts(text: &str) -> Vec<RemovedLayout> {
     {
         for index in 0.. {
             let Some(rule) = rules.get(index) else { break };
-            let Some(layout) = rule.get("layout") else { continue };
+            // A rule can also be written positionally: [workspace, layout, display, floating].
+            let positional = rule.is_array();
+            let (layout_at, floating) = if positional {
+                (Segment::Index(1), rule.get(3))
+            } else {
+                (key("layout"), rule.get("floating"))
+            };
+            let layout = if positional {
+                rule.get(1)
+            } else {
+                rule.get("layout")
+            };
+            let Some(layout) = layout else { continue };
             let Some(name) = layout_name(layout) else { continue };
             let path = vec![
                 key("virtual_workspaces"),
@@ -522,17 +537,24 @@ fn find_removed_layouts(text: &str) -> Vec<RemovedLayout> {
                 Segment::Index(index),
             ];
             if name == "floating" {
-                let message = if rule.get("floating").is_some() {
+                let message = if floating.is_some() {
                     "workspace rule layout = \"floating\" was removed; the rule's floating setting applies"
                 } else {
                     "workspace rule layout = \"floating\" is now floating = true, which a later layout rule no longer turns off"
                 };
-                push(path, LayoutFix::FloatingRule, (layout, None), message.into());
-            } else if REMOVED_LAYOUTS.contains(&name) {
-                let mut path = path;
-                path.push(key("layout"));
                 push(
                     path,
+                    &[layout_at],
+                    LayoutFix::FloatingRule,
+                    (layout, None),
+                    message.into(),
+                );
+            } else if REMOVED_LAYOUTS.contains(&name) {
+                let mut path = path;
+                path.push(layout_at);
+                push(
+                    path,
+                    &[],
                     LayoutFix::UseBsp,
                     (layout, None),
                     format!("the {name} layout was removed; this workspace rule uses \"bsp\""),
@@ -567,15 +589,26 @@ fn find_removed_layouts(text: &str) -> Vec<RemovedLayout> {
                     }
                     continue;
                 }
-                let Some(mode) =
-                    command.get("set_workspace_layout").and_then(|args| args.get("mode"))
-                else {
+                let Some(args) = command.get("set_workspace_layout") else {
                     continue;
                 };
-                let Some(name) = mode.as_str() else { continue };
+                // Its arguments can also be written positionally: [workspace, mode].
+                let mode_at = if args.is_array() {
+                    Segment::Index(1)
+                } else {
+                    key("mode")
+                };
+                let mode = if args.is_array() {
+                    args.get(1)
+                } else {
+                    args.get("mode")
+                };
+                let Some(mode) = mode else { continue };
+                let Some(name) = layout_name(mode) else { continue };
                 if name == "floating" {
                     push(
                         path,
+                        &[key("set_workspace_layout"), mode_at],
                         LayoutFix::FloatingCommand,
                         (mode, None),
                         format!(
@@ -584,9 +617,10 @@ fn find_removed_layouts(text: &str) -> Vec<RemovedLayout> {
                     );
                 } else if REMOVED_LAYOUTS.contains(&name) {
                     let mut path = path;
-                    path.extend([key("set_workspace_layout"), key("mode")]);
+                    path.extend([key("set_workspace_layout"), mode_at]);
                     push(
                         path,
+                        &[],
                         LayoutFix::UseBsp,
                         (mode, None),
                         format!(
@@ -631,16 +665,31 @@ fn migrate_removed_layouts(text: &str, document: &mut toml::Value) -> bool {
                 }
             }
             LayoutFix::FloatingRule => {
-                if let Some(rule) = target.and_then(toml::Value::as_table_mut) {
-                    rule.remove("layout");
-                    rule.entry("floating").or_insert(toml::Value::Boolean(true));
+                if let Some(rule) = target {
+                    // A positional rule becomes a table: the floating flag has no position
+                    // that leaves the layout out.
+                    if let Some(values) = rule.as_array() {
+                        let fields = ["workspace", "layout", "display", "floating"];
+                        *rule = toml::Value::Table(
+                            fields
+                                .into_iter()
+                                .map(String::from)
+                                .zip(values.iter().cloned())
+                                .collect(),
+                        );
+                    }
+                    if let Some(rule) = rule.as_table_mut() {
+                        rule.remove("layout");
+                        rule.entry("floating").or_insert(toml::Value::Boolean(true));
+                    }
                 }
             }
             LayoutFix::FloatingCommand => {
                 if let Some(command) = target {
                     let mut args = toml::map::Map::new();
-                    if let Some(workspace) =
-                        command.get("set_workspace_layout").and_then(|args| args.get("workspace"))
+                    if let Some(workspace) = command
+                        .get("set_workspace_layout")
+                        .and_then(|args| args.get("workspace").or_else(|| args.as_array()?.first()))
                     {
                         args.insert("workspace".into(), workspace.clone());
                     }

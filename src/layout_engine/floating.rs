@@ -25,9 +25,10 @@ pub(crate) struct FloatingManager {
     fullscreen_windows: HashMap<WindowId, FloatingFullscreenKind>,
     /// Floating windows the user floated by hand that no floating workspace has laid out since.
     /// Every other floating window floats for an app rule (the window store says which) or for
-    /// its workspace's flag, so only this one reason is recorded.
-    #[serde(skip)]
-    by_hand: HashSet<WindowId>,
+    /// its workspace's flag, so only this one reason is recorded. It is saved with the rest, so
+    /// a restart keeps it.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    by_hand: BTreeSet<WindowId>,
 }
 
 impl FloatingManager {
@@ -39,9 +40,20 @@ impl FloatingManager {
 
     /// Saved floating windows leave the live marker set: they exist as restoration candidates
     /// until they match a window.
+    /// The hand-float record stays, keyed by the saved identities, until each is matched to a
+    /// live window or discarded.
     pub(crate) fn take_persisted_windows(&mut self) -> BTreeSet<WindowId> {
-        self.by_hand.clear();
-        std::mem::take(&mut self.floating_windows)
+        let marked = std::mem::take(&mut self.floating_windows);
+        self.by_hand.retain(|window| marked.contains(window));
+        marked
+    }
+
+    /// A saved window that matched no live window leaves no hand-float record behind, unless a
+    /// live window that floats shares its identity.
+    pub(crate) fn forget_saved_window(&mut self, window_id: WindowId) {
+        if !self.floating_windows.contains(&window_id) {
+            self.by_hand.remove(&window_id);
+        }
     }
 
     /// The serialized view of `windows`, which are live and pending floating windows alike.
@@ -51,6 +63,12 @@ impl FloatingManager {
             last_floating_focus: self
                 .last_floating_focus
                 .filter(|focus| floating_windows.contains(focus)),
+            by_hand: self
+                .by_hand
+                .iter()
+                .copied()
+                .filter(|window| floating_windows.contains(window))
+                .collect(),
             floating_windows,
             ..Self::default()
         }
