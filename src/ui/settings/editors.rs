@@ -2859,4 +2859,174 @@ workspace_rules = [{ workspace = 0, layout = "floating",
             "{doc}"
         );
     }
+
+    /// Verifier round 9, config repros (R2), ported with their assertions.
+    mod verify_9_config_repros {
+        use serde_json::json;
+
+        use super::{rename, set_workspace_display, set_workspace_layout};
+        use crate::common::config::*;
+
+        const PREFIX: &str = "[settings]\n[keys]\n[virtual_workspaces]\ndefault_workspace_count=2\nworkspace_names=['one','two']\n";
+
+        fn save(text: &str, change: impl FnOnce(&mut ConfigSource)) -> String {
+            let doc = ConfigDocument::parse(text).unwrap();
+            let mut candidate = doc.source().unwrap();
+            change(&mut candidate);
+            let request = rift_protocol::RiftRequest::ApplySettingsSource {
+                expected_revision: 0,
+                source: serde_json::to_value(&candidate).unwrap(),
+            };
+            let rift_protocol::RiftRequest::ApplySettingsSource { source, .. } =
+                serde_json::from_slice(&serde_json::to_vec(&request).unwrap()).unwrap()
+            else {
+                unreachable!()
+            };
+            let incoming = serde_json::from_value(source).unwrap();
+            let edited = doc
+                .edited(|s| {
+                    *s = incoming;
+                    Ok(())
+                })
+                .unwrap();
+            let saved = edited.document.to_string();
+            assert!(
+                edited.source == ConfigDocument::parse(&saved).unwrap().source().unwrap(),
+                "wrong reload:\n{text} -> {saved}"
+            );
+            saved
+        }
+
+        #[test]
+        fn redteam_display_reset_and_layout_pick_in_one_sheet() {
+            let text = format!(
+                "{PREFIX}workspace_rules=[\n  {{workspace=0,display='left'}},\n  # keep first surviving rule\n  {{workspace=0,layout='traditional'}},\n  {{workspace=0,layout='scrolling',display='right'}},\n]\n"
+            );
+            let saved = save(&text, |s| {
+                set_workspace_display(s, 0, vec![]);
+                set_workspace_layout(s, 0, Some(LayoutMode::Bsp));
+            });
+            assert!(saved.contains("workspace_rules=[\n  # keep first surviving rule\n  {workspace=0,layout='traditional'},"), "first survivor moved: {saved}");
+        }
+
+        #[test]
+        fn redteam_rename_reset_moves_untouched_last_row() {
+            let text = format!(
+                "{PREFIX}workspace_rules=[\n  {{workspace='one',display='left'}},\n  {{workspace='one',layout='floating',display='right'}},\n  # keep last survivor\n  {{workspace=0,layout='floating'}},\n  {{workspace=0,display='right'}},\n]\n"
+            );
+            let saved = save(&text, |s| {
+                rename(s, 0, "scratch".into());
+                set_workspace_display(s, 0, vec![]);
+            });
+            assert!(
+                saved.ends_with("  # keep last survivor\n  {workspace=0,layout='floating'},\n]\n"),
+                "last survivor moved: {saved}"
+            );
+        }
+
+        #[test]
+        fn redteam_set_changes_existing_positional_default() {
+            let text = "settings=[true,0.3,60.0,'linear',false,false,false,false,'top-to-bottom','Fn',true,[],{mode='traditional'}]\n[keys]\n";
+            let mut doc =
+                ConfigDocument::parse(text).expect("must load legacy positional settings");
+            let mut replacement = serde_json::to_value(
+                toml::from_str::<toml::Value>(text).unwrap(),
+            )
+            .unwrap()["settings"]
+                .clone();
+            replacement[12]["mode"] = json!("stack");
+            let result = doc.set("settings", &replacement);
+            assert!(result.is_err(), "config set changed traditional to stack: {doc}");
+            assert_eq!(doc.to_string(), text);
+        }
+
+        #[test]
+        fn redteam_set_replacing_removed_name_with_another() {
+            let mut accepted = Vec::new();
+            for (key, text, value) in [
+                (
+                    "settings",
+                    "[settings.layout]\nmode='traditional'\n[keys]\n".to_owned(),
+                    json!([true,0.3,60.0,"linear",false,false,false,false,"top-to-bottom","Fn",true,[],{"mode":"stack"}]),
+                ),
+                (
+                    "virtual_workspaces",
+                    format!("{PREFIX}workspace_rules=[[0,'traditional']]\n"),
+                    json!(["global",true,2,true,true,false,false,false,false,["one","two"],0,false,[],[[1,{"stack":[]}]]]),
+                ),
+                (
+                    "virtual_workspaces",
+                    format!("{PREFIX}workspace_rules=[[0,'floating']]\n"),
+                    json!([
+                        "global",
+                        true,
+                        2,
+                        true,
+                        true,
+                        false,
+                        false,
+                        false,
+                        false,
+                        ["one", "two"],
+                        0,
+                        false,
+                        [],
+                        [[1, "floating"]]
+                    ]),
+                ),
+            ] {
+                let mut doc = ConfigDocument::parse(&text).unwrap();
+                if doc.set(key, &value).is_ok() {
+                    accepted.push(doc.to_string());
+                }
+            }
+            assert!(
+                accepted.is_empty(),
+                "config set accepted removed names: {accepted:?}"
+            );
+        }
+
+        #[test]
+        fn redteam_multiline_warning_line() {
+            // The layout names are on lines 2, 5 and 8, not on the opening delimiters.
+            let input = "settings.layout.mode=\"\"\"\nstack\"\"\"\n[keys]\n'Alt + 1'={set_workspace_layout={mode='''\nfloating'''}}\n[virtual_workspaces]\nworkspace_rules=[[0,\"\"\"\ntraditional\"\"\"]]\n";
+            Config::parse_validated(input).unwrap();
+            let warnings = removed_layout_warnings(input);
+            assert_eq!(warnings.len(), 3);
+            for (line, name) in [(2, "stack"), (5, "floating"), (8, "traditional")] {
+                assert!(
+                    warnings
+                        .iter()
+                        .any(|w| w.starts_with(&format!("line {line}:")) && w.contains(name)),
+                    "{warnings:?}"
+                );
+            }
+        }
+    }
+
+    mod verify_9_shared_repros {
+        use super::set_workspace_layout;
+        use crate::common::config::*;
+
+        #[test]
+        fn redteam_positional_container_keeps_untouched_names() {
+            let text = "virtual_workspaces = ['global',true,3,true,true,false,false,false,false,['one','two','three'],0,false,[],[[0,'bsp'],[1,'stack'],['three','floating','builtin']]]\n[settings]\n[keys]\n";
+            let mut doc =
+                ConfigDocument::parse(text).expect("must load legacy positional workspaces");
+            doc.update(|s| set_workspace_layout(s, 0, Some(LayoutMode::Scrolling))).unwrap();
+            // Both versions rewrite the outer container; check the untouched rules' layout names,
+            // regardless of the choice of delimiters around each rule or field.
+            let saved = doc.to_string();
+            let rewritten: toml::Value = toml::from_str(&saved).unwrap();
+            let rules = &rewritten["virtual_workspaces"]["workspace_rules"];
+            assert_eq!(
+                (
+                    rules[1].get("layout").and_then(toml::Value::as_str),
+                    rules[2].get("layout").and_then(toml::Value::as_str)
+                ),
+                (Some("stack"), Some("floating")),
+                "untouched names changed: {saved}"
+            );
+        }
+    }
 }

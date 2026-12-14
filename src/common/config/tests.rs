@@ -2021,7 +2021,7 @@ fn rule_pairing_keeps_an_unchanged_rule_over_many_edited_ones() {
     let old: Vec<_> = (0..12).map(|w| rule(w, "bsp")).chain([unchanged.clone()]).collect();
     let new: Vec<_> =
         [unchanged].into_iter().chain((0..12).map(|w| rule(w, "scrolling"))).collect();
-    let paired = super::document::pair_rules(&old, &new);
+    let paired = super::document::pair_rules(&old, &new, [None, None]);
     assert_eq!(paired[0], Some(12), "{paired:?}");
 }
 
@@ -2083,7 +2083,7 @@ fn rule_pairing_keeps_every_untouched_rule_in_order_over_random_edits() {
             new.insert(at, rule(&mut below));
             truth.insert(at, None);
         }
-        let paired = super::document::pair_rules(&old, &new);
+        let paired = super::document::pair_rules(&old, &new, [None, None]);
         let order: Vec<usize> = paired.iter().flatten().copied().collect();
         assert!(
             order.windows(2).all(|pair| pair[0] < pair[1]),

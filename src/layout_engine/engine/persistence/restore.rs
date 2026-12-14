@@ -243,7 +243,7 @@ impl LayoutEngine {
             };
             let frame = window.frame_monotonic;
             let evidence = WindowFingerprint::of(live, window);
-            let matched = self.reconcile_saved_window(window_store, live, &evidence, scope);
+            let matched = self.reconcile_saved_window(window_store, live, &evidence, scope, None);
             report.matched += usize::from(matched);
             if !matched
                 && flagged.contains(&target)
@@ -255,18 +255,18 @@ impl LayoutEngine {
                 // It floated for the flag the file turned off, so it tiles with the rest.
                 self.floating.remove_floating(live);
             }
+            // A match can move the window: the workspace it ends on decides.
+            let owner = window_store.workspace_for_window(live).unwrap_or(target);
             // A workspace the file makes floating floats all it holds, minimised windows too,
             // which are not laid out now.
-            if self.workspaces[target].floating {
+            if self.workspaces[owner].floating {
                 self.floating.add_floating(live);
             }
             if !matched && self.floating.is_floating(live) {
                 self.floating_positions.store_if_absent(target, live, frame);
             }
-            // Rebuild the projection for both outcomes: a matched floating window needs its
-            // runtime-only active entry, and a current window absent from the file needs a slot
+            // Lay it out for both outcomes: a current window absent from the file needs a slot
             // in the replaced tree.
-            let owner = window_store.workspace_for_window(live).unwrap_or(target);
             let (from, space) = (self.workspaces[target].space, self.workspaces[owner].space);
             if from != space {
                 report.moved.push((live, from, space));
@@ -282,7 +282,6 @@ impl LayoutEngine {
             .collect();
         self.discard_saved_windows(unmatched);
         report.unmatched = scoped.saturating_sub(report.matched);
-        self.refresh_floating_projection(window_store);
         tracing::info!(path = %path.display(), ?report, "Persisted layout restore completed");
         Ok(report)
     }

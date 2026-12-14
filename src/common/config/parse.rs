@@ -453,15 +453,80 @@ pub(super) fn removed_layout_set_at(before: &str, after: &str, key: &str) -> Opt
             .map(|(_, read)| read.into_iter().filter(|name| name.names_layout()).collect())
             .unwrap_or_default()
     };
+    let read_after = names(after);
     let mut held = names(before);
-    let added = names(after).into_iter().any(|name| match held.iter().position(|h| *h == name) {
+    let added = read_after.iter().any(|name| match held.iter().position(|h| h == name) {
         Some(index) => {
             held.swap_remove(index);
             false
         }
         None => true,
     });
-    (placed || added).then_some(refusal)
+    // The same kinds can be read after an edit that names another removed layout, or moves one
+    // to another rule, so each name is also compared by where it is written.
+    let mut written = removed_names_written(before);
+    let moved = !read_after.is_empty()
+        && removed_names_written(after).into_iter().any(|name| {
+            match written.iter().position(|w| *w == name) {
+                Some(index) => {
+                    written.swap_remove(index);
+                    false
+                }
+                None => true,
+            }
+        });
+    (placed || added || moved).then_some(refusal)
+}
+
+/// Each removed layout name a config writes, with where it is written: its path in tables, or
+/// inside an array (a positional container or rule) the whole array element that holds it, so
+/// a name moved to another rule or written in place of another is not the one the config held.
+pub(super) fn removed_names_written(text: &str) -> Vec<String> {
+    fn is_removed(name: &str) -> bool { name == "floating" || REMOVED_LAYOUTS.contains(&name) }
+    fn named(value: &toml::Value) -> Option<&str> {
+        match value {
+            toml::Value::String(name) => Some(name),
+            toml::Value::Table(table) if table.len() == 1 => {
+                let (name, inner) = table.iter().next()?;
+                let empty = inner.as_table().is_some_and(toml::Table::is_empty)
+                    || inner.as_array().is_some_and(Vec::is_empty);
+                empty.then_some(name)
+            }
+            _ => None,
+        }
+    }
+    fn walk(value: &toml::Value, path: &str, element: Option<&toml::Value>, out: &mut Vec<String>) {
+        if let Some(name) = named(value).filter(|name| is_removed(name)) {
+            out.push(match element {
+                Some(element) if !std::ptr::eq(element, value) => format!("{name} in {element}"),
+                _ => format!("{name} at {path}"),
+            });
+            return;
+        }
+        match value {
+            toml::Value::Table(table) => {
+                for (key, inner) in table {
+                    walk(inner, &format!("{path}.{key}"), element, out);
+                }
+            }
+            toml::Value::Array(items) => {
+                for (index, inner) in items.iter().enumerate() {
+                    let holder = if inner.is_table() || inner.is_array() {
+                        Some(inner)
+                    } else {
+                        element
+                    };
+                    walk(inner, &format!("{path}[{index}]"), holder, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    if let Ok(value) = toml::from_str::<toml::Value>(text) {
+        walk(&value, "", None, &mut out);
+    }
+    out
 }
 
 fn find_removed_layouts(text: &str) -> Vec<RemovedLayout> {
@@ -477,10 +542,17 @@ fn find_removed_layouts(text: &str) -> Vec<RemovedLayout> {
             .zip(item.as_table_like())
             .and_then(|(name, table)| table.key(name))
             .and_then(toml_edit::Key::span);
+        // A multi-line string's name can start lines below its opening delimiter.
+        let name_at = |span: std::ops::Range<usize>| {
+            item.as_str()
+                .and_then(|name| text.get(span.clone())?.find(name))
+                .map_or(span.start, |offset| span.start + offset)
+        };
         name_key
-            .or_else(|| item.span())
-            .or_else(|| key.and_then(toml_edit::Key::span))
-            .map(|span| format!("line {}", text[..span.start].matches('\n').count() + 1))
+            .map(|span| span.start)
+            .or_else(|| item.span().map(name_at))
+            .or_else(|| key.and_then(toml_edit::Key::span).map(|span| span.start))
+            .map(|start| format!("line {}", text[..start].matches('\n').count() + 1))
             .unwrap_or_else(|| "config".into())
     };
     let key = |name: &str| Segment::Key(name.into());

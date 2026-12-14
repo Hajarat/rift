@@ -217,6 +217,12 @@ fn patch(
             }
         }
         let mut value = new.serialize(toml_edit::ser::ValueSerializer::new())?;
+        if new.is_table()
+            && let Some(old) =
+                table.get(actual).and_then(Item::as_value).filter(|old| old.is_array())
+        {
+            super::legacy::keep_removed_names(old, before.get(key), new, &mut value);
+        }
         if let Some(array) = value.as_array_mut() {
             // Rules written as an array of tables are matched against their own text too, so
             // the ones an edit leaves alone keep their spelling when the array is flattened.
@@ -239,7 +245,12 @@ fn patch(
             let old_values = before.get(key).and_then(toml::Value::as_array);
             let new_values = new.as_array().unwrap();
             let matched = match old_values {
-                Some(values) if key == "workspace_rules" => pair_rules(values, new_values),
+                Some(values) if key == "workspace_rules" => {
+                    let names = |table: &toml::map::Map<String, toml::Value>| {
+                        table.get("workspace_names").and_then(toml::Value::as_array).cloned()
+                    };
+                    pair_rules(values, new_values, [names(before), names(after)])
+                }
                 _ => Vec::new(),
             };
             for (index, element) in array.iter_mut().enumerate() {
@@ -327,29 +338,44 @@ fn patch(
 /// Pairs each new workspace rule with the old rule it keeps or edits, in order, so rules an edit
 /// leaves alone keep their own text and place. An edit changes rules in place, removes them or
 /// adds them; it never reorders them. So the pairing is the order-keeping one with the most
-/// unchanged rules, then the most edited rules, then the fewest changed properties. A rule
-/// counts as edited when it keeps its selector, or keeps everything else (a rename). Among equal
-/// pairings a rule pairs with the first rule it can, so of equal old rules the first keeps its text
-/// where it was.
-pub(super) fn pair_rules(old: &[toml::Value], new: &[toml::Value]) -> Vec<Option<usize>> {
-    // (unchanged rules, edited rules, properties kept by the edited ones), compared in order.
-    type Score = (usize, usize, isize);
-    let add = |(a, b, c): Score, (x, y, z): Score| (a + x, b + y, c + z);
+/// unchanged rules, then the most edited rules, then the most properties the edited ones still
+/// have, then the fewest changed properties. A rule counts as edited when it keeps its
+/// selector, or keeps everything else; a selector naming the same workspace by the old and new
+/// `names` (a rename) is kept. Among equal pairings a rule pairs with the first rule it can, so
+/// of equal old rules the first keeps its text where it was.
+pub(super) fn pair_rules(
+    old: &[toml::Value],
+    new: &[toml::Value],
+    names: [Option<Vec<toml::Value>>; 2],
+) -> Vec<Option<usize>> {
+    // (unchanged rules, edited rules, properties the edited ones still have, minus the
+    // properties they change), compared in order.
+    type Score = (usize, usize, usize, isize);
+    let add = |(a, b, c, d): Score, (w, x, y, z): Score| (a + w, b + x, c + y, d + z);
+    let index = |selector: Option<&toml::Value>, names: &Option<Vec<toml::Value>>| match selector {
+        Some(toml::Value::String(_)) => names.as_ref()?.iter().position(|n| Some(n) == selector),
+        Some(toml::Value::Integer(index)) => usize::try_from(*index).ok(),
+        _ => None,
+    };
     let score = |old: &toml::Value, new: &toml::Value| -> Option<Score> {
         if old == new {
-            return Some((1, 0, 0));
+            return Some((1, 0, 0, 0));
         }
         let (old, new) = (old.as_table()?, new.as_table()?);
+        let (before, after) = (old.get("workspace"), new.get("workspace"));
+        let same_workspace = before == after
+            || index(before, &names[0]).is_some_and(|i| Some(i) == index(after, &names[1]));
         let changed: Vec<&String> = old
             .keys()
             .chain(new.keys().filter(|key| !old.contains_key(*key)))
             .filter(|key| old.get(*key) != new.get(*key))
+            .filter(|key| !(*key == "workspace" && same_workspace))
             .collect();
-        let selector_kept = !changed.iter().any(|key| *key == "workspace");
-        (selector_kept || changed.len() == 1).then(|| (0, 1, -(changed.len() as isize)))
+        let kept = old.keys().filter(|key| new.contains_key(*key)).count();
+        (same_workspace || changed.len() == 1).then(|| (0, 1, kept, -(changed.len() as isize)))
     };
     // The best score for old[i..] against new[j..].
-    let mut best = vec![vec![(0, 0, 0); new.len() + 1]; old.len() + 1];
+    let mut best = vec![vec![(0, 0, 0, 0); new.len() + 1]; old.len() + 1];
     for i in (0..old.len()).rev() {
         for j in (0..new.len()).rev() {
             let skip = best[i + 1][j].max(best[i][j + 1]);

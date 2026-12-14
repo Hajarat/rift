@@ -158,6 +158,7 @@ impl LayoutEngine {
         title: Option<&str>,
         size: CGSize,
         app_id: Option<&str>,
+        rule_floats: Option<bool>,
     ) -> bool {
         if !self.is_restoring() {
             return false;
@@ -172,7 +173,8 @@ impl LayoutEngine {
             height: size.height,
             app_id: app_id.filter(|app_id| !app_id.trim().is_empty()).map(str::to_owned),
         };
-        self.reconcile_saved_window(window_store, window, &live, matcher::MatchScope::Space(space))
+        let scope = matcher::MatchScope::Space(space);
+        self.reconcile_saved_window(window_store, window, &live, scope, rule_floats)
     }
 
     pub(super) fn forget_persisted_window(&mut self, window: WindowId) {
@@ -183,10 +185,23 @@ impl LayoutEngine {
 
     pub(super) fn forget_persisted_app(&mut self, pid: pid_t) {
         self.persistence.pending.retain(|window, _| window.pid != pid);
+        self.forget_floating_focus_if_gone();
     }
 
     pub(super) fn forget_persisted_workspace(&mut self, workspace: VirtualWorkspaceId) {
         self.persistence.pending.retain(|_, saved| saved.workspace != workspace);
+        self.forget_floating_focus_if_gone();
+    }
+
+    /// The floating window focused last names a saved window until it matches; one dropped
+    /// with its app or workspace is no longer there to return to.
+    fn forget_floating_focus_if_gone(&mut self) {
+        if let Some(window) = self.floating.last_focus()
+            && !self.floating.is_floating(window)
+            && !self.persistence.pending.contains_key(&window)
+        {
+            self.floating.set_last_focus(None);
+        }
     }
 }
 

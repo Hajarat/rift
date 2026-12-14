@@ -459,8 +459,17 @@ fn settings_edits_keep_every_config_s_meaning_and_text() {
         let saved2 = doc.to_string();
         if let Some(extra) = diff_outside_animate(toml_text, &saved2) {
             // A positional `settings` container has no keys to patch, so an edit writes it
-            // again as a table; its meaning is checked below.
-            if toml_text.starts_with("settings=[") {
+            // again as a table, as origin/main does; its meaning is checked below, and every
+            // removed layout name it held stays written.
+            let names = |text: &str| {
+                let mut names: Vec<String> = super::parse::removed_names_written(text)
+                    .into_iter()
+                    .map(|name| name.split(' ').next().unwrap_or_default().to_owned())
+                    .collect();
+                names.sort();
+                names
+            };
+            if toml_text.starts_with("settings=[") && names(toml_text) == names(&saved2) {
                 positional_rewrites += 1;
             } else {
                 edit_file_diffs.push(format!(

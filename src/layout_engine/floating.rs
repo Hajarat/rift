@@ -34,6 +34,10 @@ pub(crate) struct FloatingManager {
     opened: HashMap<WindowId, u64>,
     #[serde(skip)]
     next_opened: u64,
+    /// Floating windows removed from their workspace with their floating state kept (a native
+    /// move between spaces): they rejoin a workspace when they are added again.
+    #[serde(skip)]
+    detached: BTreeSet<WindowId>,
 }
 
 impl FloatingManager {
@@ -133,12 +137,26 @@ impl FloatingManager {
         self.by_rule.contains(&window_id)
     }
 
+    pub(crate) fn detach(&mut self, window_id: WindowId) {
+        if self.is_floating(window_id) {
+            self.detached.insert(window_id);
+        }
+    }
+
+    pub(crate) fn attach(&mut self, window_id: WindowId) { self.detached.remove(&window_id); }
+
+    /// The window floats and belongs to a workspace.
+    pub(crate) fn is_member(&self, window_id: WindowId) -> bool {
+        self.is_floating(window_id) && !self.detached.contains(&window_id)
+    }
+
     pub(crate) fn remove_floating(&mut self, window_id: WindowId) {
         self.floating_windows.remove(&window_id);
         self.by_hand.remove(&window_id);
         self.by_rule.remove(&window_id);
         self.opened.remove(&window_id);
         self.fullscreen_windows.remove(&window_id);
+        self.detached.remove(&window_id);
         if self.last_floating_focus == Some(window_id) {
             self.last_floating_focus = None;
         }
@@ -175,6 +193,7 @@ impl FloatingManager {
             &mut self.floating_windows,
             &mut self.by_hand,
             &mut self.by_rule,
+            &mut self.detached,
         ] {
             if set.remove(&from) {
                 set.insert(to);
@@ -214,6 +233,7 @@ impl FloatingManager {
         let _ = self.floating_windows.remove_all_for_pid(pid);
         self.by_hand.retain(|w| w.pid != pid);
         self.by_rule.retain(|w| w.pid != pid);
+        self.detached.retain(|w| w.pid != pid);
         self.opened.retain(|w, _| w.pid != pid);
         self.fullscreen_windows.retain(|w, _| w.pid != pid);
 

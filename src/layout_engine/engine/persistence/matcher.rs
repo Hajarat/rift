@@ -63,12 +63,15 @@ impl LayoutEngine {
     /// Exact evidence proves its placeholder stale wherever it is: the window stays put if the
     /// destination is out of scope, and duplicates of its server id go with it. A slot under the
     /// window's own id that it did not select describes a different window it must not inherit.
+    /// `rule_floats` is whether an app rule floats the window, for a window found now whose rule
+    /// result the store does not hold yet.
     pub(super) fn reconcile_saved_window(
         &mut self,
         window_store: &mut WindowStore,
         window: WindowId,
         live: &WindowFingerprint,
         scope: MatchScope<'_>,
+        rule_floats: Option<bool>,
     ) -> bool {
         let pending = &self.persistence.pending;
         let assigned = window_store.workspace_for_window(window);
@@ -106,7 +109,8 @@ impl LayoutEngine {
         };
         let saved = self.persistence.pending.remove(&selected).expect("selected window is pending");
         if self.saved_window_in_scope(&saved, scope) {
-            self.adopt_saved_window(window_store, selected, window, saved);
+            let rule_floats = rule_floats.unwrap_or_else(|| window_store.rule_floating(window));
+            self.adopt_saved_window(window_store, selected, window, saved, rule_floats);
             return true;
         }
         self.discard_saved_window(selected, saved);
@@ -119,7 +123,9 @@ impl LayoutEngine {
         old: WindowId,
         live: WindowId,
         saved: SavedWindow,
+        rule_floats: bool,
     ) {
+        let laid_out = window_store.workspace_for_window(live).is_some();
         if let Some(previous) =
             window_store.workspace_for_window(live).filter(|id| *id != saved.workspace)
         {
@@ -131,16 +137,20 @@ impl LayoutEngine {
             self.workspaces[saved.workspace]
                 .layout_system
                 .update(WindowChange::Remove(live));
-            // An app rule's reason counts only while the window's rule still floats it: one
-            // removed from the config since the file was saved leaves no reason behind. A file
-            // written before the reasons were saved records none; off
-            // a floating workspace such a window floated for its rule if the rule floats it
-            // still, and by hand otherwise.
-            let unrecorded =
-                !saved.by_hand && !saved.by_rule && !self.workspaces[saved.workspace].floating;
-            let by_rule = (saved.by_rule || unrecorded) && window_store.rule_floating(live);
-            let by_hand = saved.by_hand || (unrecorded && !by_rule);
+            // An app rule's reason counts only while the window's rule still floats it. A file
+            // written before the reasons were saved records none; off a floating workspace such
+            // a window floated for its rule if the rule floats it still. Off a floating
+            // workspace a saved float left with no rule to float it floats on by hand, as it
+            // did before the restart.
+            let off_flag = !self.workspaces[saved.workspace].floating;
+            let unrecorded = !saved.by_hand && !saved.by_rule && off_flag;
+            let by_rule = (saved.by_rule || unrecorded) && rule_floats;
+            let by_hand = saved.by_hand || (off_flag && !by_rule);
             self.floating.add_restored_floating(live, by_hand, by_rule);
+            // A window found now joins its workspace when it is observed there.
+            if !laid_out {
+                self.floating.detach(live);
+            }
             self.floating_positions.store(saved.workspace, live, frame);
         } else {
             self.floating.remove_floating(live);
@@ -212,7 +222,7 @@ impl LayoutEngine {
         for (window, live, workspace) in assigned {
             let scope = MatchScope::Space(self.workspaces[workspace].space);
             if self.is_restoring()
-                && self.reconcile_saved_window(window_store, window, &live, scope)
+                && self.reconcile_saved_window(window_store, window, &live, scope, None)
             {
                 let owner = window_store.workspace_for_window(window).unwrap_or(workspace);
                 self.add_window_to_layout(window_store, self.workspaces[owner].space, window);

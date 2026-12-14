@@ -276,3 +276,104 @@ impl TryFrom<ConfigRule> for WorkspaceLayoutRule {
         })
     }
 }
+
+/// A positional container that an edit writes again as a table (`value`, from the edited
+/// `after`) keeps the removed layout names of the parts the edit leaves alone: each rule read
+/// the same as before, and `settings.layout.mode` when the layout settings are unchanged.
+pub(super) fn keep_removed_names(
+    old: &toml_edit::Value,
+    before: Option<&toml::Value>,
+    after: &toml::Value,
+    value: &mut toml_edit::Value,
+) {
+    let Some(raw) = toml::from_str::<toml::Table>(&format!("v = {old}"))
+        .ok()
+        .and_then(|mut table| table.remove("v"))
+    else {
+        return;
+    };
+    let Some(value) = value.as_inline_table_mut() else {
+        return;
+    };
+    // Rules written with a removed name: what each reads as, and the rule as written, as a table.
+    let mut written: Vec<(toml::Value, toml::Value)> = Vec::new();
+    let mut layout_mode = None;
+    let mut walk = vec![&raw];
+    while let Some(node) = walk.pop() {
+        match node {
+            toml::Value::Array(items) => {
+                for item in items {
+                    if let Some(rule) = written_rule(item) {
+                        written.push(rule);
+                    } else {
+                        walk.push(item);
+                    }
+                }
+            }
+            toml::Value::Table(table) => {
+                if let Some(mode) = table.get("mode").filter(|mode| {
+                    ConfigLayout::deserialize((*mode).clone()).is_ok_and(|mode| {
+                        !matches!(
+                            mode,
+                            ConfigLayout::Bsp | ConfigLayout::MasterStack | ConfigLayout::Scrolling
+                        )
+                    })
+                }) {
+                    layout_mode = Some(mode.clone());
+                }
+                walk.extend(table.values());
+            }
+            _ => {}
+        }
+    }
+    let as_value =
+        |value: &toml::Value| value.serialize(toml_edit::ser::ValueSerializer::new()).ok();
+    if let (Some(rules), Some(new_rules)) = (
+        after.get("workspace_rules").and_then(toml::Value::as_array),
+        value.get_mut("workspace_rules").and_then(toml_edit::Value::as_array_mut),
+    ) {
+        for (index, rule) in rules.iter().enumerate() {
+            if let Some(at) = written.iter().position(|(read, _)| read == rule)
+                && let Some(table) = as_value(&written.remove(at).1)
+                && let Some(slot) = new_rules.get_mut(index)
+            {
+                let decor = slot.decor().clone();
+                *slot = table;
+                *slot.decor_mut() = decor;
+            }
+        }
+    }
+    if let Some(mode) = layout_mode
+        && before.and_then(|before| before.get("layout")) == after.get("layout")
+        && let Some(layout) =
+            value.get_mut("layout").and_then(toml_edit::Value::as_inline_table_mut)
+        && let Some(mode) = as_value(&mode)
+    {
+        layout.insert("mode", mode);
+    }
+}
+
+/// A rule written with a removed layout name: what it reads as, and the rule as a table.
+fn written_rule(item: &toml::Value) -> Option<(toml::Value, toml::Value)> {
+    let (rule, _) = recording(|| ConfigRule::deserialize(item.clone()));
+    let rule = rule.ok()?;
+    if !matches!(
+        rule.layout,
+        Some(ConfigLayout::Traditional | ConfigLayout::Stack | ConfigLayout::Floating)
+    ) {
+        return None;
+    }
+    let (read, _) = recording(|| WorkspaceLayoutRule::try_from(rule));
+    let read = toml::Value::try_from(read.ok()?).ok()?;
+    let table = match item {
+        toml::Value::Array(fields) => toml::Value::Table(
+            ["workspace", "layout", "display", "floating"]
+                .into_iter()
+                .zip(fields)
+                .map(|(name, field)| (name.to_owned(), field.clone()))
+                .collect(),
+        ),
+        table => table.clone(),
+    };
+    Some((read, table))
+}

@@ -1730,6 +1730,7 @@ impl WorkspaceStore {
             size,
             focus,
             was_rule_floating,
+            restored: false,
         }))
     }
 
