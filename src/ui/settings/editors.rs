@@ -3379,4 +3379,501 @@ workspace_rules = [{ workspace = 0, layout = "floating",
             );
         }
     }
+
+    /// Settings and `config set` edits around removed layout names: the verifier's round-11 checks
+    /// with their assertions as written.
+    mod verify_11_shared_repros {
+        use serde_json::json;
+
+        use super::{rename, set_workspace_display, set_workspace_layout};
+        use crate::common::config::*;
+
+        const PREFIX: &str = "[settings]\n[keys]\n[virtual_workspaces]\ndefault_workspace_count=2\nworkspace_names=['one','two']\n";
+
+        fn save(text: &str, change: impl FnOnce(&mut ConfigSource)) -> String {
+            let doc = ConfigDocument::parse(text).unwrap();
+            let mut candidate = doc.source().unwrap();
+            change(&mut candidate);
+            let request = rift_protocol::RiftRequest::ApplySettingsSource {
+                expected_revision: 0,
+                source: serde_json::to_value(&candidate).unwrap(),
+            };
+            let rift_protocol::RiftRequest::ApplySettingsSource { source, .. } =
+                serde_json::from_slice(&serde_json::to_vec(&request).unwrap()).unwrap()
+            else {
+                panic!("the request reads back as itself")
+            };
+            let incoming = serde_json::from_value(source).unwrap();
+            let edited = doc
+                .edited(|s| {
+                    *s = incoming;
+                    Ok(())
+                })
+                .unwrap();
+            let saved = edited.document.to_string();
+            assert!(
+                candidate == ConfigDocument::parse(&saved).unwrap().source().unwrap(),
+                "wrong reload: {saved}"
+            );
+            saved
+        }
+
+        /// A rule selecting a list of workspaces is refused, read or set.
+
+        #[test]
+
+        fn list_selector_rejected() {
+            let input = format!("{PREFIX}workspace_rules=[[['one','two'],'stack']]\n");
+            assert!(ConfigDocument::parse(&input).is_err());
+            let mut doc = ConfigDocument::parse(PREFIX).unwrap();
+            assert!(
+                doc.set(
+                    "virtual_workspaces.workspace_rules",
+                    &json!([{"workspace":[0,1],"layout":"bsp"}])
+                )
+                .is_err()
+            );
+        }
+
+        /// An unrelated edit of positional settings keeps the ignored traditional table.
+
+        #[test]
+
+        fn positional_animate_keeps_traditional_table() {
+            let text = "settings=[true,0.3,60.0,'linear',false,false,false,false,'top-to-bottom','Fn',true,[],{mode='traditional',traditional={equalize_nodes=false}}]\n[keys]\n";
+            let saved = save(text, |s| s.settings.animate = false);
+            let raw = toml::from_str::<toml::Value>(&saved).unwrap();
+            let layout = &raw["settings"]["layout"];
+            assert_eq!(
+                layout
+                    .get("traditional")
+                    .and_then(|v| v.get("equalize_nodes"))
+                    .and_then(toml::Value::as_bool),
+                Some(false),
+                "layout keys after animate: {:?}",
+                layout.as_table().unwrap().keys().collect::<Vec<_>>()
+            );
+        }
+
+        /// Clearing and picking a workspace's layout leaves another workspace's rule and comment in
+
+        /// place.
+
+        #[test]
+
+        fn clear_pick_keeps_other_workspace() {
+            let text = format!(
+                "{PREFIX}workspace_rules=[\n  {{workspace=0,layout='stack'}},\n  {{workspace='one',layout='bsp'}},\n  # for workspace two only\n  {{workspace=1,layout='traditional'}},\n]\n"
+            );
+            let saved = save(&text, |s| {
+                set_workspace_layout(s, 0, None);
+                set_workspace_layout(s, 0, Some(LayoutMode::Bsp));
+            });
+            assert!(
+                saved.contains("  # for workspace two only\n  {workspace=1,layout='traditional'},"),
+                "lost the other workspace: {saved}"
+            );
+        }
+
+        /// A new rule for another workspace takes no deleted rule's removed name.
+
+        #[test]
+
+        fn ipc_new_workspace_pick_does_not_inherit_removed_name() {
+            let text = format!(
+                "{PREFIX}workspace_rules=[\n  # workspace one only\n  {{workspace=0,layout='stack'}},\n]\n"
+            );
+            let saved = save(&text, |s| {
+                set_workspace_layout(s, 0, None);
+                set_workspace_layout(s, 1, Some(LayoutMode::Bsp));
+            });
+            let raw = toml::from_str::<toml::Value>(&saved).unwrap();
+            let row = &raw["virtual_workspaces"]["workspace_rules"][0];
+            assert_eq!(row["layout"].as_str(), Some("bsp"), "fresh pick: {saved}");
+        }
+
+        /// As clear_pick_keeps_other_workspace, with positional workspace settings.
+
+        #[test]
+
+        fn positional_clear_pick_keeps_other_workspace() {
+            let text = "virtual_workspaces=['global',true,2,true,true,false,false,false,false,['one','two'],0,false,[],[[0,'bsp'],['one','bsp'],[1,'traditional']]]\n[settings]\n[keys]\n";
+            let saved = save(text, |s| {
+                set_workspace_layout(s, 0, None);
+                set_workspace_layout(s, 0, Some(LayoutMode::Bsp));
+            });
+            let raw = toml::from_str::<toml::Value>(&saved).unwrap();
+            let rows = &raw["virtual_workspaces"]["workspace_rules"];
+            assert_eq!(
+                rows[0]["layout"].as_str(),
+                Some("traditional"),
+                "untouched rule: {rows}"
+            );
+            assert_eq!(rows[1]["layout"].as_str(), Some("bsp"), "fresh pick: {rows}");
+        }
+
+        /// Resetting and setting a display leaves an untouched middle rule in place.
+
+        #[test]
+
+        fn reset_display_keeps_middle() {
+            let text = format!(
+                "{PREFIX}workspace_rules=[\n  {{workspace=0,layout='bsp',display='left'}},\n  {{workspace=0,layout='scrolling',display='right'}},\n  # third, untouched\n  {{workspace=0,layout='traditional'}},\n  {{workspace=0,layout='scrolling'}},\n]\n"
+            );
+            let saved = save(&text, |s| {
+                set_workspace_display(s, 0, vec![]);
+                set_workspace_display(s, 0, vec!["left".into()]);
+            });
+            let rows = toml::from_str::<toml::Value>(&saved).unwrap();
+            assert_eq!(
+                rows["virtual_workspaces"]["workspace_rules"][2]["layout"].as_str(),
+                Some("traditional"),
+                "third row moved: {saved}"
+            );
+        }
+
+        /// A rename, a cleared display and a pick leave an untouched rule in place.
+
+        #[test]
+
+        fn rename_clear_display_pick() {
+            let text = format!(
+                "{PREFIX}workspace_rules=[\n  {{workspace='scratch',layout='bsp',display='left'}},\n  # untouched\n  {{workspace='scratch',layout='traditional'}},\n  {{workspace='one',layout='bsp'}},\n]\n"
+            );
+            let saved = save(&text, |s| {
+                rename(s, 0, "scratch".into());
+                set_workspace_display(s, 0, vec![]);
+                set_workspace_display(s, 0, vec!["left".into()]);
+            });
+            let rows = toml::from_str::<toml::Value>(&saved).unwrap();
+            assert_eq!(
+                rows["virtual_workspaces"]["workspace_rules"][1]["layout"].as_str(),
+                Some("traditional"),
+                "second row moved: {saved}"
+            );
+        }
+
+        /// config set takes a binding respelled in place (positional or named arguments).
+
+        #[test]
+
+        fn binding_same_place() {
+            let mut bad = vec![];
+            for name in ["traditional", "stack", "floating"] {
+                for path in ["keys", "binding_modes.nav"] {
+                    let header = if path == "keys" {
+                        "[settings]\n[keys]"
+                    } else {
+                        "[settings]\n[keys]\n[binding_modes.nav]"
+                    };
+                    for (from, to) in [
+                        (format!("[0,'{name}']"), json!({"workspace":0,"mode":name})),
+                        (format!("{{workspace=0,mode='{name}'}}"), json!([0, name])),
+                    ] {
+                        let orig = format!("{{set_workspace_layout={from}}}");
+                        let cmd = json!({"set_workspace_layout":to});
+                        for (orig, cmd) in [
+                            (orig.clone(), cmd.clone()),
+                            (format!("[[{orig}]]"), json!([[cmd]])),
+                        ] {
+                            let input = format!("{header}\n'Alt + 1'={orig}\n");
+                            let mut doc = ConfigDocument::parse(&input).unwrap();
+                            let before = doc.source().unwrap();
+                            if let Err(e) = doc.set(&format!("{path}.Alt + 1"), &cmd) {
+                                bad.push(format!("{input} => {cmd}: {e}"));
+                            } else {
+                                assert!(doc.source().unwrap() == before);
+                            }
+                        }
+                    }
+                }
+            }
+            assert!(
+                bad.is_empty(),
+                "rejected {} spelling-only changes; first: {}",
+                bad.len(),
+                bad[0]
+            );
+        }
+
+        /// Renaming a keymap rewrites only the steps that name it.
+
+        #[test]
+
+        fn keymap_reference_edit_keeps_other_steps() {
+            let text = "[settings]\n[keys]\n'Alt + 1'=[{set_workspace_layout={mode='stack'}},{set_workspace_layout={mode='bsp'}},{set_workspace_layout={mode='traditional'}},{binding_mode='nav'}]\n[binding_modes.nav]\n";
+            let saved = save(text, |s| s.rename_keymap("nav", "browse".into()).unwrap());
+            let raw = toml::from_str::<toml::Value>(&saved).unwrap();
+            let steps = raw["keys"]["Alt + 1"].as_array().unwrap();
+            let names = steps[..3]
+                .iter()
+                .map(|s| s["set_workspace_layout"]["mode"].as_str().unwrap())
+                .collect::<Vec<_>>();
+            assert_eq!(
+                names,
+                ["stack", "bsp", "traditional"],
+                "changed sibling steps: {saved}"
+            );
+        }
+
+        /// A renamed keymap keeps its commands as written.
+
+        #[test]
+
+        fn renamed_keymap_keeps_commands() {
+            let text = "[settings]\n[keys]\n[binding_modes.nav]\n'Alt + 1'={set_workspace_layout={mode='stack'}}\n";
+            let saved = save(text, |s| s.rename_keymap("nav", "browse".into()).unwrap());
+            let raw = toml::from_str::<toml::Value>(&saved).unwrap();
+            let cmd = &raw["binding_modes"]["browse"]["Alt + 1"];
+            assert_eq!(
+                cmd["set_workspace_layout"]["mode"].as_str(),
+                Some("stack"),
+                "lost old name: {saved}"
+            );
+        }
+    }
+
+    /// What `config set` takes and refuses around removed layout names, and where their warnings
+    /// point: the verifier's round-11 controls with their assertions as written.
+    mod verify_11_config_repros {
+        use serde_json::json;
+
+        use crate::common::config::*;
+
+        /// config set takes a rule list that keeps each removed name for its workspace, and refuses
+
+        /// one that sets a removed name anew.
+
+        #[test]
+
+        fn rule_multisets() {
+            let mut count = 0;
+            let mut bad = vec![];
+            for name in ["traditional", "stack", "floating"] {
+                for layout in [json!(name), json!({(name):{}}), json!({(name):[]})] {
+                    for (raw, selector, other) in [
+                        ("0", json!(0), json!("0")),
+                        ("'0'", json!("0"), json!(0)),
+                        ("'one'", json!("one"), json!(0)),
+                        ("'stack'", json!("stack"), json!("one")),
+                    ] {
+                        let text = format!(
+                            "[settings]\n[keys]\n[virtual_workspaces]\nworkspace_names=['one','stack']\nworkspace_rules=[[{raw},'{name}'],[{raw},'{name}'],[1,'scrolling']]\n"
+                        );
+                        let doc = ConfigDocument::parse(&text).unwrap();
+                        let row = json!({"workspace":selector,"layout":layout,"display":["stack","floating"]});
+                        let same = json!([selector, layout]);
+                        let moved = json!([other, layout]);
+                        for (allowed, rules) in [
+                            (true, json!([row, same, [1, "master_stack"]])),
+                            (true, json!([same, same])),
+                            (true, json!([row])),
+                            (true, json!([[other, "bsp"], same])),
+                            (true, json!([])),
+                            (false, json!([same, same, row])),
+                            (false, json!([row, moved])),
+                            (false, json!([moved])),
+                            (
+                                false,
+                                json!([same, [
+                                    selector,
+                                    if name == "stack" {
+                                        "traditional"
+                                    } else {
+                                        "stack"
+                                    }
+                                ]]),
+                            ),
+                        ] {
+                            for (key, value) in [
+                                ("virtual_workspaces.workspace_rules", rules.clone()),
+                                ("virtual_workspaces", json!({"workspace_rules":rules})),
+                                (
+                                    "virtual_workspaces",
+                                    json!([
+                                        "global",
+                                        true,
+                                        2,
+                                        true,
+                                        true,
+                                        false,
+                                        false,
+                                        false,
+                                        false,
+                                        ["one", "stack"],
+                                        0,
+                                        false,
+                                        [],
+                                        rules
+                                    ]),
+                                ),
+                            ] {
+                                let mut draft = doc.clone();
+                                let res = draft.set(key, &value);
+                                if res.is_ok() != allowed
+                                    || (!allowed
+                                        && !res
+                                            .as_ref()
+                                            .unwrap_err()
+                                            .to_string()
+                                            .contains("removed layout"))
+                                {
+                                    bad.push(format!("{raw} {key} {value} => {:?}", res.err()));
+                                }
+                                count += 1;
+                            }
+                        }
+                    }
+                }
+            }
+            assert_eq!(count, 972);
+            assert!(
+                bad.is_empty(),
+                "{}/{count}: {:?}",
+                bad.len(),
+                &bad[..bad.len().min(4)]
+            );
+        }
+
+        /// config set takes a binding that keeps a removed name in its place, and refuses one that
+
+        /// moves or adds it.
+
+        #[test]
+
+        fn binding_identity_controls() {
+            let mut count = 0;
+            for name in ["traditional", "stack", "floating"] {
+                for layout in [json!(name), json!({(name):{}}), json!({(name):[]})] {
+                    for (header, path) in [
+                        ("[keys]", "keys"),
+                        ("[keys]\n[binding_modes.nav]", "binding_modes.nav"),
+                    ] {
+                        let text = format!(
+                            "[settings]\n{header}\n'Alt + 1'=['next_window',[{{set_workspace_layout=[0,'{name}']}}]]\n"
+                        );
+                        let doc = ConfigDocument::parse(&text).unwrap();
+                        let cmd = json!({"set_workspace_layout":[1,layout]});
+                        let same = json!(["next_window", [cmd]]);
+                        for (allowed, map) in [
+                            (true, json!({"Alt + 1":same})),
+                            (true, json!({"Alt + 1":["prev_window",[cmd]]})),
+                            (true, json!({"Alt + 1":["next_window"]})),
+                            (false, json!({"Alt + 2":same})),
+                            (false, json!({"Alt + 1":[[cmd],"next_window"]})),
+                            (false, json!({"Alt + 1":["next_window",[cmd,cmd]]})),
+                            (false, json!({"Alt + 1":["next_window",cmd]})),
+                        ] {
+                            let result = doc.clone().set(path, &map);
+                            assert_eq!(result.is_ok(), allowed, "{path} {map}: {:?}", result.err());
+                            if let Err(e) = result {
+                                assert!(e.to_string().contains("removed layout"), "{e}");
+                            }
+                            count += 1;
+                        }
+                    }
+                }
+            }
+            assert_eq!(count, 126);
+        }
+
+        /// Each removed name's warning names its line, however the string is spelled, with LF and
+
+        /// CRLF.
+
+        #[test]
+
+        fn warning_matrix() {
+            let mut bad = vec![];
+            let mut count = 0;
+            for (v, offset) in [
+                ("'stack'", 0),
+                ("\"stack\"", 0),
+                ("\"st\\u0061ck\"", 0),
+                ("'''stack'''", 0),
+                ("'''\nstack'''", 1),
+                ("\"\"\"stack\"\"\"", 0),
+                ("\"\"\"\nst\\\n ack\"\"\"", 1),
+                ("\"\"\"\\\n \t \\\n \n \t \\u0073tack\"\"\"", 3),
+                ("\"\"\"\n\\ \t\n \n \t \\U00000073tack\"\"\"", 3),
+                ("{\n\"st\\u0061ck\"=[]}", 1),
+            ] {
+                for (input, line) in [
+                    (format!("settings.layout.mode={v}\n[keys]\n"), 1),
+                    (
+                        format!(
+                            "[settings]\n[keys]\n[virtual_workspaces]\nworkspace_rules=[[0,{v}]]\n"
+                        ),
+                        4,
+                    ),
+                    (
+                        format!(
+                            "[settings]\n[keys]\n[[virtual_workspaces.workspace_rules]]\nworkspace=1\nlayout={v}\n"
+                        ),
+                        5,
+                    ),
+                    (
+                        format!(
+                            "[settings]\n[keys]\n'Alt + 1'=[[{{set_workspace_layout=[0,{v}]}}]]\n"
+                        ),
+                        3,
+                    ),
+                    (
+                        format!(
+                            "[settings]\n[keys]\n[[binding_modes.nav.'Alt + 1']]\nset_workspace_layout.mode={v}\n"
+                        ),
+                        4,
+                    ),
+                ] {
+                    for newline in ["\n", "\r\n"] {
+                        let input = input.replace('\n', newline);
+                        Config::parse_validated(&input).unwrap();
+                        let messages = removed_layout_warnings(&input);
+                        count += 1;
+                        if messages.len() != 1
+                            || !messages[0].starts_with(&format!("line {}:", line + offset))
+                        {
+                            bad.push(format!(
+                                "{input:?} expected {} => {messages:?}",
+                                line + offset
+                            ));
+                        }
+                    }
+                }
+            }
+            assert!(bad.is_empty(), "{}/{count}: {bad:?}", bad.len());
+        }
+
+        /// A removed name a document no longer holds cannot be set again, by key or over IPC.
+
+        #[test]
+
+        fn unsaved_draft_does_not_inherit_removed_names() {
+            let template = |layout: &str| {
+                format!(
+                    "settings.layout.mode='{layout}'\n[keys]\n[virtual_workspaces]\nworkspace_rules=[[0,'{layout}']]\n"
+                )
+            };
+            let mut doc = ConfigDocument::parse(&template("stack")).unwrap();
+            let mut old = doc.clone();
+            doc.set("settings.layout.mode", &json!("bsp")).unwrap();
+            doc.set("virtual_workspaces.workspace_rules", &json!([])).unwrap();
+            assert!(ConfigDocument::parse(&template("unknown")).is_err());
+            let _ = ConfigDocument::load(&template("traditional")).unwrap();
+            old.set("settings.layout.mode", &json!("stack")).unwrap();
+            old.set("virtual_workspaces.workspace_rules", &json!([[0, "stack"]])).unwrap();
+            for candidate in ["traditional", "stack", "floating"] {
+                let before = doc.to_string();
+                assert!(doc.set("settings.layout.mode", &json!(candidate)).is_err());
+                assert!(
+                    doc.set("virtual_workspaces.workspace_rules", &json!([[0, candidate]]))
+                        .is_err()
+                );
+                assert_eq!(doc.to_string(), before);
+                let mut wire = serde_json::to_value(doc.source().unwrap()).unwrap();
+                wire["virtual_workspaces"]["workspace_rules"] = json!([[0, candidate]]);
+                assert!(serde_json::from_value::<ConfigSource>(wire).is_err());
+            }
+        }
+    }
 }

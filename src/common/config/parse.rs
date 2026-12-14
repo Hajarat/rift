@@ -467,7 +467,15 @@ pub(super) fn removed_names_written(text: &str) -> Vec<String> {
     let mode = (written.mode.as_ref().and_then(legacy::removed_name))
         .map(|name| format!("settings.layout.mode names {name}"));
     let bindings = find_removed_layouts(text).into_iter().filter_map(|found| match found.found {
-        Found::Binding { path, name, .. } => Some(format!("{path:?} names {name}")),
+        // A binding's place is its command's; positional or named arguments spell the same one.
+        Found::Binding { path, name, floating } => {
+            let place = if floating {
+                &path[..]
+            } else {
+                &path[..path.len().saturating_sub(1)]
+            };
+            Some(format!("{place:?} names {name}"))
+        }
         Found::Read(_) => None,
     });
     rules.chain(mode).chain(bindings).collect()

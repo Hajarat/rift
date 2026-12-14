@@ -71,6 +71,8 @@ pub(super) struct Written {
     pub(super) rules: Vec<toml::Value>,
     /// `settings.layout.mode`.
     pub(super) mode: Option<toml::Value>,
+    /// `[settings.layout.traditional]`, which the source does not hold.
+    pub(super) traditional: Option<toml::Value>,
 }
 
 thread_local! {
@@ -284,7 +286,8 @@ struct TraditionalLayoutSettings {
 }
 
 fn traditional<'de, D: Deserializer<'de>>(deserializer: D) -> Result<(), D::Error> {
-    TraditionalLayoutSettings::deserialize(deserializer)?;
+    let _: TraditionalLayoutSettings =
+        from_written(deserializer, |log, written| log.traditional = Some(written))?;
     note(Translated::Traditional)
 }
 
@@ -349,8 +352,8 @@ impl TryFrom<ConfigRule> for WorkspaceLayoutRule {
 
 /// A positional container that an edit writes again as a table (`value`, from the edited
 /// `after`) keeps the removed layout names of the parts the edit leaves alone, as `written` (the
-/// config before the edit) has them: each rule the edit pairs with itself unchanged, and
-/// `settings.layout.mode` while the mode is unchanged.
+/// config before the edit) has them: each rule the edit pairs with itself unchanged,
+/// `settings.layout.mode` while the mode is unchanged, and the traditional table.
 pub(super) fn keep_removed_names(
     written: &Written,
     before: Option<&toml::Value>,
@@ -397,6 +400,13 @@ pub(super) fn keep_removed_names(
         && let Some(written_mode) = as_value(written_mode)
     {
         layout.insert("mode", written_mode);
+    }
+    // The ignored traditional table is not in the source: it stays as the file had it.
+    if let Some(traditional) = written.traditional.as_ref().and_then(as_value)
+        && let Some(layout) =
+            value.get_mut("layout").and_then(toml_edit::Value::as_inline_table_mut)
+    {
+        layout.insert("traditional", traditional);
     }
 }
 

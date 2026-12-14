@@ -389,8 +389,10 @@ pub(super) fn node_slot(
 mod bsp;
 pub(crate) mod constraints;
 mod groups;
+mod held;
 mod tiles;
 pub use bsp::BspLayoutSystem;
+pub use held::HeldLayoutSystem;
 mod master_stack;
 pub use master_stack::MasterStackLayoutSystem;
 pub(crate) mod scrolling;
@@ -507,6 +509,8 @@ pub enum LayoutSystemKind {
     Bsp(BspLayoutSystem),
     MasterStack(MasterStackLayoutSystem),
     Scrolling(ScrollingLayoutSystem),
+    /// A floating workspace's windows, held untiled (held.rs).
+    Held(HeldLayoutSystem),
 }
 
 impl LayoutSystemKind {
@@ -664,6 +668,7 @@ impl LayoutSystemKind {
             Self::Bsp(system) => system.draw_tree(layout),
             Self::MasterStack(system) => system.draw_tree(layout),
             Self::Scrolling(system) => system.draw_tree(layout),
+            Self::Held(system) => system.draw_tree(layout),
         }
     }
 
@@ -672,6 +677,7 @@ impl LayoutSystemKind {
             Self::Bsp(system) => system.container_tree(layout),
             Self::MasterStack(system) => system.container_tree(layout),
             Self::Scrolling(system) => system.container_tree(layout),
+            Self::Held(system) => system.container_tree(layout),
         }
     }
 
@@ -680,6 +686,7 @@ impl LayoutSystemKind {
             Self::Bsp(system) => system.window_slot(layout, window),
             Self::MasterStack(system) => system.tiles.window_slot(layout, window),
             Self::Scrolling(system) => system.window_slot(layout, window),
+            Self::Held(system) => system.window_slot(layout, window),
         }
     }
 }

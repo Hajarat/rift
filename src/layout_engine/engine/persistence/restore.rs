@@ -188,6 +188,10 @@ impl LayoutEngine {
             .copied()
             .filter(|&target| self.workspaces[target].floating)
             .collect();
+        let sitting_out: Vec<_> = (targets.iter())
+            .flat_map(|target| self.sitting_out(window_store, *target))
+            .filter(|window| window_store.contains_window(*window))
+            .collect();
         // Candidates still waiting in a replaced workspace lose their slots with its tree.
         self.persistence.pending.retain(|_, saved| !targets.contains(&saved.workspace));
         for &(source, target) in &mappings {
@@ -224,7 +228,7 @@ impl LayoutEngine {
                 self.discard_saved_window(window, previous);
             }
         }
-        self.forget_dropped_floating_focus();
+        self.settle_floating_focus();
 
         let mut report = RestoreReport {
             workspaces_replaced: mappings.len(),
@@ -257,11 +261,6 @@ impl LayoutEngine {
             }
             // A match can move the window: the workspace it ends on decides.
             let owner = window_store.workspace_for_window(live).unwrap_or(target);
-            // A workspace the file makes floating floats all it holds, minimised windows too,
-            // which are not laid out now.
-            if self.workspaces[owner].floating {
-                self.floating.add_floating(live);
-            }
             if !matched && self.floating.is_floating(live) {
                 self.floating_positions.store_if_absent(target, live, frame);
             }
@@ -275,6 +274,10 @@ impl LayoutEngine {
             if self.focused_window == Some(live) {
                 self.workspaces.set_last_focused_window(space, owner, Some(live));
             }
+        }
+        // A window that sat out before the restore (minimised) sits out in the restored layout.
+        for window in sitting_out {
+            self.suspend_window(window_store, window);
         }
         let unmatched: Vec<_> = (self.persistence.pending.iter())
             .filter(|(_, saved)| targets.contains(&saved.workspace))

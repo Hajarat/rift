@@ -243,12 +243,6 @@ pub struct VirtualWorkspace {
     pub floating: bool,
     #[serde(default)]
     pub(crate) layout_state: WorkspaceLayoutState,
-    /// While the workspace floats, its windows in floating order: each arrival after the
-    /// selected window, and the first to arrive selected. The flag
-    /// going off tiles them in this order. Not saved: a restored workspace tiles in its tree's
-    /// order.
-    #[serde(skip)]
-    float_order: (Vec<WindowId>, Option<WindowId>),
 }
 
 fn default_layout_system_kind() -> LayoutSystemKind {
@@ -275,7 +269,6 @@ impl VirtualWorkspace {
             layout_mode: mode,
             floating,
             layout_state: WorkspaceLayoutState::default(),
-            float_order: Default::default(),
         }
     }
 
@@ -283,6 +276,20 @@ impl VirtualWorkspace {
 
     pub(crate) fn ensure_layout_for_size(&mut self, size: CGSize) {
         self.layout_state.ensure_active(size, &mut self.layout_system);
+    }
+
+    /// Put `system` in place of the workspace's layout system, with a layout of the current size.
+    pub(crate) fn replace_layout_system(&mut self, system: LayoutSystemKind) -> LayoutId {
+        self.layout_system = system;
+        self.layout_state.replace(&mut self.layout_system)
+    }
+
+    /// An empty system to hold a floating workspace's windows, untiled. It takes windows in
+    /// the order they are added until `apply_layout_settings` sets its insertion point.
+    pub(crate) fn held_layout_system() -> LayoutSystemKind {
+        let mut system = systems::HeldLayoutSystem::default();
+        system.set_window_insertion_point(crate::common::config::WindowInsertionPoint::EndOfTree);
+        system.into()
     }
 
     pub(crate) fn replace_layout_mode(
@@ -338,6 +345,12 @@ impl VirtualWorkspace {
                 mode_settings.base = settings.resolved_base_for(mode);
                 system.update_settings(&mode_settings);
             }
+            // A floating workspace's arrivals follow the setting every layout shares.
+            LayoutSystemKind::Held(system) => {
+                system.set_window_insertion_point(
+                    settings.base.window_insertion_point.unwrap_or_default(),
+                );
+            }
         }
     }
 
@@ -362,39 +375,6 @@ impl VirtualWorkspace {
     }
 
     pub fn last_focused(&self) -> Option<WindowId> { self.last_focused }
-
-    /// The flag went on: the floating order starts from the tiles' order and selection.
-    pub(crate) fn start_float_order(&mut self, order: Vec<WindowId>, selected: Option<WindowId>) {
-        self.float_order = (order, selected);
-    }
-
-    /// A window arrives on the floating workspace: after the selected one, and selected when it
-    /// is the first.
-    pub(crate) fn hold_float(&mut self, window: WindowId) {
-        let (order, selected) = &mut self.float_order;
-        if order.contains(&window) {
-            return;
-        }
-        match selected.and_then(|selected| order.iter().position(|w| *w == selected)) {
-            Some(at) => order.insert(at + 1, window),
-            None => order.push(window),
-        }
-        if order.len() == 1 {
-            *selected = Some(window);
-        }
-    }
-
-    /// Focus on a window of the floating workspace selects it there.
-    pub(crate) fn select_float(&mut self, window: WindowId) {
-        if self.float_order.0.contains(&window) {
-            self.float_order.1 = Some(window);
-        }
-    }
-
-    /// The flag went off: the floating order and selection, for the tiles.
-    pub(crate) fn take_float_order(&mut self) -> (Vec<WindowId>, Option<WindowId>) {
-        std::mem::take(&mut self.float_order)
-    }
 }
 
 /// Current ownership is never inferred from home intent. A departed display can

@@ -189,17 +189,25 @@ impl LayoutEngine {
 
     pub(super) fn forget_persisted_workspace(&mut self, workspace: VirtualWorkspaceId) {
         self.persistence.pending.retain(|_, saved| saved.workspace != workspace);
-        self.forget_dropped_floating_focus();
+        self.settle_floating_focus();
     }
 
-    /// The floating window focused last can name a saved window until it matches; one dropped
-    /// from the saved windows is no longer there to return to. A live floating window with the
-    /// same id keeps it.
-    fn forget_dropped_floating_focus(&mut self) {
-        if let Some(window) = self.floating.last_focus()
-            && !self.floating.is_floating(window)
-            && !self.persistence.pending.contains_key(&window)
-        {
+    /// The floating window focused last names a window floating over tiles, or a saved one until
+    /// it matches. A floating workspace's own windows float over no tiles, and a window dropped
+    /// from the saved ones is no longer there to return to.
+    pub(super) fn settle_floating_focus(&mut self) {
+        let Some(window) = self.floating.last_focus() else {
+            return;
+        };
+        let held = self.workspaces.catalog().any(|id| {
+            let workspace = &self.workspaces[id];
+            workspace.floating
+                && workspace
+                    .active_layout()
+                    .is_some_and(|layout| workspace.layout_system.contains_window(layout, window))
+        });
+        let over_tiles = self.floating.is_floating(window) && !held;
+        if !over_tiles && !self.persistence.pending.contains_key(&window) {
             self.floating.set_last_focus(None);
         }
     }

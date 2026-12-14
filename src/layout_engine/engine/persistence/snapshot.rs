@@ -225,6 +225,13 @@ impl PersistedLayout {
                     {
                         return false;
                     }
+                    // A floating workspace holds its saved floats, in the order it saved them,
+                    // dormant until each is matched.
+                    Entry::Occupied(saved)
+                        if entry.floating && saved.get().workspace == workspace =>
+                    {
+                        return true;
+                    }
                     Entry::Vacant(slot) => {
                         if let Some(fingerprint) = windows.remove(&window) {
                             slot.insert(SavedWindow {

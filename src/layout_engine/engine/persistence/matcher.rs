@@ -133,9 +133,12 @@ impl LayoutEngine {
         }
         self.transfer_persistent_window_identity(old, live);
         if let Some(frame) = saved.frame {
-            self.workspaces[saved.workspace]
-                .layout_system
-                .update(WindowChange::Remove(live));
+            // A floating workspace holds its floats; a tiled one only its tiles.
+            if !self.workspaces[saved.workspace].floating {
+                self.workspaces[saved.workspace]
+                    .layout_system
+                    .update(WindowChange::Remove(live));
+            }
             // An app rule's reason counts only while the window's rule still floats it. A file
             // written before the reasons were saved records none; off a floating workspace such
             // a window floated for its rule if the rule floats it still. Off a floating
@@ -163,13 +166,13 @@ impl LayoutEngine {
 
     pub(super) fn discard_saved_window(&mut self, window: WindowId, saved: SavedWindow) {
         let workspace = &mut self.workspaces[saved.workspace];
-        if saved.frame.is_none() {
+        if saved.frame.is_none() || workspace.floating {
             workspace.layout_system.update(WindowChange::Remove(window));
         }
         if workspace.last_focused() == Some(window) {
             workspace.set_last_focused(None);
         }
-        self.forget_dropped_floating_focus();
+        self.settle_floating_focus();
     }
 
     pub(super) fn discard_saved_windows(&mut self, windows: Vec<WindowId>) -> usize {
