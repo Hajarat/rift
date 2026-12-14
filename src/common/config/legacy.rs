@@ -112,6 +112,14 @@ enum ConfigLayout {
 }
 
 impl ConfigLayout {
+    /// A name the cut removed: traditional, stack, or floating as a layout.
+    fn removed(self) -> bool {
+        matches!(
+            self,
+            ConfigLayout::Traditional | ConfigLayout::Stack | ConfigLayout::Floating
+        )
+    }
+
     /// The layout it reads as, or None for floating.
     fn layout<E: serde::de::Error>(self, removed: Translated) -> Result<Option<LayoutMode>, E> {
         Ok(Some(match self {
@@ -144,7 +152,7 @@ impl From<LayoutMode> for ConfigLayout {
 /// `[settings.layout]` as a config writes it. An old `mode = "floating"` reads as bsp with
 /// every workspace floating, and writes back as `mode = "floating"` while the layout stays bsp,
 /// so a config that holds it keeps it through any edit and through the runtime config's JSON and
-/// RON. A `floating` key of its own is not a setting. The removed traditional layout's table is
+/// RON. A `floating` key of its own is not a setting. The removed traditional layout's table
 /// keeps its old checks (its own keys and the shared ones), then is ignored.
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -312,12 +320,7 @@ pub(super) fn keep_removed_names(
             }
             toml::Value::Table(table) => {
                 if let Some(mode) = table.get("mode").filter(|mode| {
-                    ConfigLayout::deserialize((*mode).clone()).is_ok_and(|mode| {
-                        !matches!(
-                            mode,
-                            ConfigLayout::Bsp | ConfigLayout::MasterStack | ConfigLayout::Scrolling
-                        )
-                    })
+                    ConfigLayout::deserialize((*mode).clone()).is_ok_and(ConfigLayout::removed)
                 }) {
                     layout_mode = Some(mode.clone());
                 }
@@ -357,10 +360,7 @@ pub(super) fn keep_removed_names(
 fn written_rule(item: &toml::Value) -> Option<(toml::Value, toml::Value)> {
     let (rule, _) = recording(|| ConfigRule::deserialize(item.clone()));
     let rule = rule.ok()?;
-    if !matches!(
-        rule.layout,
-        Some(ConfigLayout::Traditional | ConfigLayout::Stack | ConfigLayout::Floating)
-    ) {
+    if !rule.layout.is_some_and(ConfigLayout::removed) {
         return None;
     }
     let (read, _) = recording(|| WorkspaceLayoutRule::try_from(rule));

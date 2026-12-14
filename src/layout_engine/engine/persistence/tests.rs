@@ -3623,7 +3623,8 @@ mod floating_changes_focus_and_reasons {
 }
 
 #[cfg(test)]
-/// Verifier round 9, floating-state repros (R3), ported with their assertions.
+/// Floating state and change reporting at the engine's entry points, the verifier's checks with
+/// their assertions as written.
 mod verify_9_floating_repros {
     use super::*;
     use crate::common::config::{
@@ -3718,12 +3719,8 @@ mod verify_9_floating_repros {
         )
     }
 
-    // -------------------------------------------------------------------------
-    // Bug 1: Direct LayoutEngine entry points that do not refresh floating_projection
-    // -------------------------------------------------------------------------
-
     #[test]
-    fn redteam_remap_space_leaves_stale_floating_projection() {
+    fn remap_space_leaves_stale_floating_projection() {
         let (s1, s2) = (SpaceId::new(10), SpaceId::new(20));
         let mut eng =
             LayoutEngine::new(&VirtualWorkspaceSettings::default(), &LayoutSettings::default());
@@ -3742,10 +3739,8 @@ mod verify_9_floating_repros {
             101,
             rect(10., 10., 400., 300.),
         );
-
-        // Reactor calls remap_space directly (reactor.rs:3659).
         eng.remap_space(&mut st, s1, s2);
-        // Window is dropped from store before WindowRemoved (reactor.rs:4766 queries space_with_window).
+        // Window is dropped from store before WindowRemoved.
         st.remove_window(w1);
         let reported_space = eng.space_with_window(&st, w1);
         assert_eq!(
@@ -3756,7 +3751,7 @@ mod verify_9_floating_repros {
     }
 
     #[test]
-    fn redteam_transfer_identity_leaves_stale_floating_projection() {
+    fn transfer_identity_leaves_stale_floating_projection() {
         let s1 = SpaceId::new(10);
         let mut eng =
             LayoutEngine::new(&VirtualWorkspaceSettings::default(), &LayoutSettings::default());
@@ -3814,7 +3809,7 @@ mod verify_9_floating_repros {
     }
 
     #[test]
-    fn redteam_move_window_to_space_leaves_stale_floating_projection() {
+    fn move_window_to_space_leaves_stale_floating_projection() {
         let (s1, s2) = (SpaceId::new(10), SpaceId::new(20));
         let mut eng =
             LayoutEngine::new(&VirtualWorkspaceSettings::default(), &LayoutSettings::default());
@@ -3823,7 +3818,7 @@ mod verify_9_floating_repros {
         let ws2 = eng.workspaces.active_workspace(s2).unwrap();
         assert!(eng.set_workspace_floating(&st, ws2, true));
 
-        // Tiled w1 on s1 moved onto floating s2 via move_window_to_space (reactor.rs:6172).
+        // Tiled w1 on s1 moved onto floating s2 via move_window_to_space.
         let w1 = win(1, 1);
         let _ = open_win(
             &mut eng,
@@ -3869,7 +3864,7 @@ mod verify_9_floating_repros {
     }
 
     #[test]
-    fn redteam_move_active_workspace_per_display_leaves_stale_floating_projection() {
+    fn move_active_workspace_per_display_leaves_stale_floating_projection() {
         let mut settings = VirtualWorkspaceSettings::default();
         settings.mode = WorkspaceMode::PerDisplay;
         let (s1, s2) = (SpaceId::new(10), SpaceId::new(20));
@@ -3890,7 +3885,6 @@ mod verify_9_floating_repros {
             101,
             rect(10., 10., 400., 300.),
         );
-        // Reactor calls move_active_workspace_to_space directly (reactor.rs:2673).
         let resp = eng.move_active_workspace_to_space(&mut st, s1, s2, CGSize::new(1440., 900.));
         assert!(resp.changed && eng.is_window_floating(w1));
 
@@ -3904,7 +3898,7 @@ mod verify_9_floating_repros {
     }
 
     #[test]
-    fn redteam_relocate_window_to_active_workspace_leaves_stale_floating_projection() {
+    fn relocate_window_to_active_workspace_leaves_stale_floating_projection() {
         let s1 = SpaceId::new(10);
         let mut eng =
             LayoutEngine::new(&VirtualWorkspaceSettings::default(), &LayoutSettings::default());
@@ -3942,7 +3936,7 @@ mod verify_9_floating_repros {
     }
 
     #[test]
-    fn redteam_resolve_saved_spaces_settle_leaves_stale_floating_projection() {
+    fn resolve_saved_spaces_settle_leaves_stale_floating_projection() {
         let s1 = SpaceId::new(10);
         let mut eng =
             LayoutEngine::new(&VirtualWorkspaceSettings::default(), &LayoutSettings::default());
@@ -3988,8 +3982,6 @@ mod verify_9_floating_repros {
             rect(10., 10., 400., 300.),
         );
         assert!(!eng2.is_window_floating(w1));
-
-        // Reactor calls resolve_saved_spaces directly (reactor.rs:3552) -> settle_awaited_windows floats w1.
         let mut inv = HashMap::default();
         inv.insert("disp-a".to_string(), vec![s1]);
         eng2.resolve_saved_spaces(
@@ -4009,12 +4001,8 @@ mod verify_9_floating_repros {
         );
     }
 
-    // -------------------------------------------------------------------------
-    // Bug 2, 3, 4: Event `changed` and `space_with_window` parity against origin/main
-    // -------------------------------------------------------------------------
-
     #[test]
-    fn redteam_app_closed_on_floating_workspace_reports_changed_false() {
+    fn app_closed_on_floating_workspace_reports_changed_false() {
         let s1 = SpaceId::new(10);
         let mut eng =
             LayoutEngine::new(&VirtualWorkspaceSettings::default(), &LayoutSettings::default());
@@ -4043,7 +4031,7 @@ mod verify_9_floating_repros {
     }
 
     #[test]
-    fn redteam_inactive_and_minimized_floating_workspace_events_diverge_from_main() {
+    fn inactive_and_minimized_floating_workspace_events_diverge_from_main() {
         let s1 = SpaceId::new(10);
         let mut eng =
             LayoutEngine::new(&VirtualWorkspaceSettings::default(), &LayoutSettings::default());
@@ -4101,7 +4089,7 @@ mod verify_9_floating_repros {
     }
 
     #[test]
-    fn redteam_window_removed_preserve_floating_leaves_hand_float_in_projection() {
+    fn window_removed_preserve_floating_leaves_hand_float_in_projection() {
         let s1 = SpaceId::new(10);
         let mut eng =
             LayoutEngine::new(&VirtualWorkspaceSettings::default(), &LayoutSettings::default());
@@ -4147,12 +4135,8 @@ mod verify_9_floating_repros {
         );
     }
 
-    // -------------------------------------------------------------------------
-    // Bug 5, 6, 7, 8, 9: Floating reasons & workspace invariants
-    // -------------------------------------------------------------------------
-
     #[test]
-    fn redteam_restore_layout_checks_target_instead_of_owner_and_floats_matched_tile() {
+    fn restore_layout_checks_target_instead_of_owner_and_floats_matched_tile() {
         let s1 = SpaceId::new(10);
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("layout.ron");
@@ -4219,7 +4203,7 @@ mod verify_9_floating_repros {
     }
 
     #[test]
-    fn redteam_remap_space_per_display_leaves_wrong_floating_state_on_rehomed_windows() {
+    fn remap_space_per_display_leaves_wrong_floating_state_on_rehomed_windows() {
         let mut settings = VirtualWorkspaceSettings::default();
         settings.mode = WorkspaceMode::PerDisplay;
         let (s_old, s_new) = (SpaceId::new(10), SpaceId::new(20));
@@ -4282,7 +4266,7 @@ mod verify_9_floating_repros {
     }
 
     #[test]
-    fn redteam_toggle_window_floating_with_other_command_space_unfloats_floating_workspace() {
+    fn toggle_window_floating_with_other_command_space_unfloats_floating_workspace() {
         let mut settings = VirtualWorkspaceSettings::default();
         settings.mode = WorkspaceMode::PerDisplay;
         let (s1, s2) = (SpaceId::new(10), SpaceId::new(20));
@@ -4325,7 +4309,7 @@ mod verify_9_floating_repros {
     }
 
     #[test]
-    fn redteam_parked_hand_float_never_clears_by_hand_when_floating_ws_becomes_active() {
+    fn parked_hand_float_never_clears_by_hand_when_floating_ws_becomes_active() {
         let (left, right) = (SpaceId::new(10), SpaceId::new(20));
         let screen = rect(0., 0., 1440., 900.);
         let mut eng =
@@ -4388,7 +4372,7 @@ mod verify_9_floating_repros {
     }
 
     #[test]
-    fn redteam_tab_replace_colliding_with_pending_id_unfloats_live_window_on_match() {
+    fn tab_replace_colliding_with_pending_id_unfloats_live_window_on_match() {
         let (s1, s2) = (SpaceId::new(10), SpaceId::new(20));
         let mut eng =
             LayoutEngine::new(&VirtualWorkspaceSettings::default(), &LayoutSettings::default());
@@ -4464,12 +4448,8 @@ mod verify_9_floating_repros {
         );
     }
 
-    // -------------------------------------------------------------------------
-    // Bug 10, 11, 12, 13: Persistence (old files, removed rules, restart parity, focus)
-    // -------------------------------------------------------------------------
-
     #[test]
-    fn redteam_removed_app_rule_restore_leaves_reasonless_float_that_tiles_on_drop() {
+    fn removed_app_rule_restore_leaves_reasonless_float_that_tiles_on_drop() {
         let mut with_rule = VirtualWorkspaceSettings::default();
         with_rule.app_rules.push(AppWorkspaceRule {
             app_id: Some("com.apple.Calculator".into()),
@@ -4512,7 +4492,7 @@ mod verify_9_floating_repros {
         let restored_reasons = reasons(&eng2, w1);
         let ws_flag = eng2.workspaces[st2.workspace_for_window(w1).unwrap()].floating;
 
-        // Dropping onto another tiled workspace tiles it (unlike origin/main, which keeps it floating).
+        // Dropping it onto another tiled workspace keeps it floating.
         let ws1 = eng2.workspaces.workspace_ids(s1)[1];
         assert!(eng2.relocate_window_with_drop(&mut st2, &WorkspaceDropRequest {
             window: w1,
@@ -4531,7 +4511,7 @@ mod verify_9_floating_repros {
     }
 
     #[test]
-    fn redteam_startup_restore_of_older_file_sets_by_hand_on_app_rule_float() {
+    fn startup_restore_of_older_file_sets_by_hand_on_app_rule_float() {
         let mut with_rule = VirtualWorkspaceSettings::default();
         with_rule.app_rules.push(AppWorkspaceRule {
             app_id: Some("com.apple.Calculator".into()),
@@ -4541,10 +4521,8 @@ mod verify_9_floating_repros {
         let s1 = SpaceId::new(10);
         let w1 = win(9, 1);
 
-        // Use a real origin/main RON file when provided via env, otherwise strip by_rule from a saved file.
-        let legacy = if let Ok(path) = std::env::var("REDTEAM_MAIN_RON") {
-            std::fs::read_to_string(path).unwrap()
-        } else {
+        // A file written before the reasons were saved: a saved file with by_rule stripped.
+        let legacy = {
             let mut eng = LayoutEngine::new(&with_rule, &LayoutSettings::default());
             let mut st = WindowStore::default();
             expose(&mut eng, &mut st, &[s1]);
@@ -4590,7 +4568,7 @@ mod verify_9_floating_repros {
     }
 
     #[test]
-    fn redteam_startup_restore_readds_by_rule_on_flag_only_float() {
+    fn startup_restore_readds_by_rule_on_flag_only_float() {
         let mut with_rule = VirtualWorkspaceSettings::default();
         with_rule.app_rules.push(AppWorkspaceRule {
             app_id: Some("com.apple.Calculator".into()),
@@ -4652,7 +4630,7 @@ mod verify_9_floating_repros {
     }
 
     #[test]
-    fn redteam_last_floating_focus_survives_load_and_forget_persisted_workspace() {
+    fn last_floating_focus_survives_load_and_forget_persisted_workspace() {
         let mut settings = VirtualWorkspaceSettings::default();
         settings.mode = WorkspaceMode::PerDisplay;
         let (s1, s2) = (SpaceId::new(10), SpaceId::new(20));

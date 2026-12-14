@@ -249,8 +249,7 @@ impl LayoutEngine {
                 && flagged.contains(&target)
                 && !self.workspaces[target].floating
                 && self.floating.is_floating(live)
-                && !self.floating.floated_by_hand(live)
-                && !self.floating.floated_by_rule(live)
+                && !self.floating.has_own_reason(live)
             {
                 // It floated for the flag the file turned off, so it tiles with the rest.
                 self.floating.remove_floating(live);

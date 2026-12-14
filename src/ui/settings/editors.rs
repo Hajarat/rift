@@ -2860,7 +2860,8 @@ workspace_rules = [{ workspace = 0, layout = "floating",
         );
     }
 
-    /// Verifier round 9, config repros (R2), ported with their assertions.
+    /// Removed layout names through config set and Settings edits, the verifier's checks with
+    /// their assertions as written.
     mod verify_9_config_repros {
         use serde_json::json;
 
@@ -2898,7 +2899,7 @@ workspace_rules = [{ workspace = 0, layout = "floating",
         }
 
         #[test]
-        fn redteam_display_reset_and_layout_pick_in_one_sheet() {
+        fn display_reset_and_layout_pick_in_one_sheet() {
             let text = format!(
                 "{PREFIX}workspace_rules=[\n  {{workspace=0,display='left'}},\n  # keep first surviving rule\n  {{workspace=0,layout='traditional'}},\n  {{workspace=0,layout='scrolling',display='right'}},\n]\n"
             );
@@ -2910,7 +2911,7 @@ workspace_rules = [{ workspace = 0, layout = "floating",
         }
 
         #[test]
-        fn redteam_rename_reset_moves_untouched_last_row() {
+        fn rename_reset_moves_untouched_last_row() {
             let text = format!(
                 "{PREFIX}workspace_rules=[\n  {{workspace='one',display='left'}},\n  {{workspace='one',layout='floating',display='right'}},\n  # keep last survivor\n  {{workspace=0,layout='floating'}},\n  {{workspace=0,display='right'}},\n]\n"
             );
@@ -2925,7 +2926,7 @@ workspace_rules = [{ workspace = 0, layout = "floating",
         }
 
         #[test]
-        fn redteam_set_changes_existing_positional_default() {
+        fn set_changes_existing_positional_default() {
             let text = "settings=[true,0.3,60.0,'linear',false,false,false,false,'top-to-bottom','Fn',true,[],{mode='traditional'}]\n[keys]\n";
             let mut doc =
                 ConfigDocument::parse(text).expect("must load legacy positional settings");
@@ -2941,7 +2942,7 @@ workspace_rules = [{ workspace = 0, layout = "floating",
         }
 
         #[test]
-        fn redteam_set_replacing_removed_name_with_another() {
+        fn set_replacing_removed_name_with_another() {
             let mut accepted = Vec::new();
             for (key, text, value) in [
                 (
@@ -2987,7 +2988,7 @@ workspace_rules = [{ workspace = 0, layout = "floating",
         }
 
         #[test]
-        fn redteam_multiline_warning_line() {
+        fn multiline_warning_line() {
             // The layout names are on lines 2, 5 and 8, not on the opening delimiters.
             let input = "settings.layout.mode=\"\"\"\nstack\"\"\"\n[keys]\n'Alt + 1'={set_workspace_layout={mode='''\nfloating'''}}\n[virtual_workspaces]\nworkspace_rules=[[0,\"\"\"\ntraditional\"\"\"]]\n";
             Config::parse_validated(input).unwrap();
@@ -3009,7 +3010,7 @@ workspace_rules = [{ workspace = 0, layout = "floating",
         use crate::common::config::*;
 
         #[test]
-        fn redteam_positional_container_keeps_untouched_names() {
+        fn positional_container_keeps_untouched_names() {
             let text = "virtual_workspaces = ['global',true,3,true,true,false,false,false,false,['one','two','three'],0,false,[],[[0,'bsp'],[1,'stack'],['three','floating','builtin']]]\n[settings]\n[keys]\n";
             let mut doc =
                 ConfigDocument::parse(text).expect("must load legacy positional workspaces");

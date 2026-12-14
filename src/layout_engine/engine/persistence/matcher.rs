@@ -125,10 +125,9 @@ impl LayoutEngine {
         saved: SavedWindow,
         rule_floats: bool,
     ) {
-        let laid_out = window_store.workspace_for_window(live).is_some();
-        if let Some(previous) =
-            window_store.workspace_for_window(live).filter(|id| *id != saved.workspace)
-        {
+        let assigned = window_store.workspace_for_window(live);
+        let laid_out = assigned.is_some();
+        if let Some(previous) = assigned.filter(|id| *id != saved.workspace) {
             self.workspaces[previous].layout_system.update(WindowChange::Remove(live));
             self.floating_positions.remove_workspace_window(previous, live);
         }

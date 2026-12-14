@@ -137,6 +137,12 @@ impl FloatingManager {
         self.by_rule.contains(&window_id)
     }
 
+    /// The window floats for a reason of its own (by hand or for an app rule), not only for its
+    /// workspace's flag.
+    pub(crate) fn has_own_reason(&self, window_id: WindowId) -> bool {
+        self.floated_by_hand(window_id) || self.floated_by_rule(window_id)
+    }
+
     pub(crate) fn detach(&mut self, window_id: WindowId) {
         if self.is_floating(window_id) {
             self.detached.insert(window_id);

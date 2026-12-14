@@ -446,26 +446,13 @@ pub(super) fn removed_layout_set_at(before: &str, after: &str, key: &str) -> Opt
             !matches!(found.found, Found::Read(translated) if !translated.names_layout());
         names_layout && found.name_at.iter().zip(&parts).all(matches)
     });
-    // A name inside a positional container has no place in the text, so a layout name read
-    // after the edit that the config did not hold before is the one it set.
-    let names = |text: &str| -> Vec<Translated> {
-        parse_source(text)
-            .map(|(_, read)| read.into_iter().filter(|name| name.names_layout()).collect())
-            .unwrap_or_default()
-    };
-    let read_after = names(after);
-    let mut held = names(before);
-    let added = read_after.iter().any(|name| match held.iter().position(|h| h == name) {
-        Some(index) => {
-            held.swap_remove(index);
-            false
-        }
-        None => true,
-    });
-    // The same kinds can be read after an edit that names another removed layout, or moves one
-    // to another rule, so each name is also compared by where it is written.
+    // A name inside a positional container has no place in the text, so each removed name the
+    // config writes after the edit is compared with where it was written before: one in a new
+    // place, or in place of another, is one the edit set.
+    let reads_layout =
+        parse_source(after).is_ok_and(|(_, read)| read.iter().any(|name| name.names_layout()));
     let mut written = removed_names_written(before);
-    let moved = !read_after.is_empty()
+    let moved = reads_layout
         && removed_names_written(after).into_iter().any(|name| {
             match written.iter().position(|w| *w == name) {
                 Some(index) => {
@@ -475,7 +462,7 @@ pub(super) fn removed_layout_set_at(before: &str, after: &str, key: &str) -> Opt
                 None => true,
             }
         });
-    (placed || added || moved).then_some(refusal)
+    (placed || moved).then_some(refusal)
 }
 
 /// Each removed layout name a config writes, with where it is written: its path in tables, or
