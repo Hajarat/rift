@@ -828,110 +828,24 @@ fn after_a_restart_a_window_floating_for_the_flag_still_tiles_on_a_native_move()
 
 #[cfg(test)]
 mod floating_records_and_shown_windows {
-    use objc2_core_foundation::{CGPoint, CGRect, CGSize};
+    use objc2_core_foundation::{CGRect, CGSize};
 
     use super::super::*;
     use crate::common::config::*;
-    use crate::layout_engine::{
-        Direction, LayoutCommand, LayoutEvent, LayoutEventOutcome, ResolvedWindow,
+    use crate::layout_engine::engine::hidden_floating_workspace_tests::{
+        live_state, live_state_titled, open_with_app_rule, rect,
     };
-    use crate::model::reactor::WindowState;
-    use crate::sys::app::WindowInfo;
-    use crate::sys::window_server::WindowServerId;
-
-    fn rect(x: f64, y: f64, w: f64, h: f64) -> CGRect {
-        CGRect::new(CGPoint::new(x, y), CGSize::new(w, h))
-    }
-
-    fn live_state(wid: WindowId, app_id: Option<&str>) -> WindowState {
-        live_state_titled(
-            wid,
-            app_id,
-            &format!("win-{}", wid.idx.get()),
-            10_000 + wid.idx.get(),
-        )
-    }
-
-    fn live_state_titled(
-        _wid: WindowId,
-        app_id: Option<&str>,
-        title: &str,
-        wsid: u32,
-    ) -> WindowState {
-        let frame = rect(100., 100., 400., 300.);
-        WindowState {
-            native_transient: false,
-            info: WindowInfo {
-                has_native_tabs: false,
-                is_standard: true,
-                is_root: true,
-                is_minimized: false,
-                is_resizable: true,
-                min_size: None,
-                max_size: None,
-                title: title.to_owned(),
-                frame,
-                sys_id: Some(WindowServerId::new(wsid)),
-                bundle_id: app_id.map(str::to_owned),
-                path: None,
-                ax_role: None,
-                ax_subrole: None,
-                ignores_mouse_events: false,
-            },
-            frame_monotonic: frame,
-            is_manageable: true,
-            manage_override: None,
-        }
-    }
-
-    fn open_with_app_rule(
-        eng: &mut LayoutEngine,
-        st: &mut WindowStore,
-        space: SpaceId,
-        wid: WindowId,
-        app_id: &str,
-    ) -> LayoutEventOutcome {
-        st.insert_window(wid, live_state(wid, Some(app_id)));
-        let effects = match eng
-            .assign_window_with_app_info(
-                st,
-                wid,
-                space,
-                crate::model::WindowRuleContext {
-                    app_bundle_id: Some(app_id),
-                    ..Default::default()
-                },
-                false,
-            )
-            .unwrap()
-            .unwrap()
-        {
-            crate::model::AppRuleResult::Managed(e) => e,
-            other => panic!("expected managed, got {other:?}"),
-        };
-        let info = st.window(wid).unwrap().layout_info(wid);
-        eng.handle_event(
-            st,
-            LayoutEvent::WindowObserved(space, ResolvedWindow { info, effects }),
-        )
-    }
-
-    // -------------------------------------------------------------------------
-    // Bug 1: restore_layout discards snapshot.floating.by_hand
-    // -------------------------------------------------------------------------
+    use crate::layout_engine::{Direction, LayoutCommand, LayoutEvent, ResolvedWindow};
 
     #[test]
-    fn restore_layout_drops_by_hand_for_same_window_id() {
+    fn restore_layout_keeps_the_hand_record_for_the_same_window_id() {
         let settings = VirtualWorkspaceSettings::default();
         let (left, right) = (SpaceId::new(900), SpaceId::new(901));
         let w_hand = WindowId::new(8, 3);
         let dir = tempfile::tempdir().unwrap();
         let saved_file = dir.path().join("hand_float.ron");
 
-        let mut eng = LayoutEngine::new(&settings, &LayoutSettings {
-            mode: LayoutMode::Bsp,
-            ..Default::default()
-        });
+        let mut eng = LayoutEngine::new(&settings, &LayoutSettings::default());
         let mut st = WindowStore::default();
         eng.workspaces.ensure_visible_spaces(&[left, right], 2, |_| None);
         let _ = eng.handle_event(
@@ -980,10 +894,7 @@ mod floating_records_and_shown_windows {
             },
             &[left, right],
             &mut st,
-            &LayoutSettings {
-                mode: LayoutMode::Bsp,
-                ..Default::default()
-            },
+            &LayoutSettings::default(),
         )
         .unwrap();
         assert!(eng.is_window_floating(w_hand));
@@ -1002,7 +913,7 @@ mod floating_records_and_shown_windows {
     }
 
     #[test]
-    fn restore_layout_wipes_by_hand_for_restarted_app() {
+    fn restore_layout_keeps_the_hand_record_for_a_restarted_app() {
         let settings = VirtualWorkspaceSettings::default();
         let (left, right) = (SpaceId::new(900), SpaceId::new(901));
         let w_old = WindowId::new(8, 3);
@@ -1011,10 +922,7 @@ mod floating_records_and_shown_windows {
         let saved_file = dir.path().join("hand_float_restarted.ron");
 
         {
-            let mut eng = LayoutEngine::new(&settings, &LayoutSettings {
-                mode: LayoutMode::Bsp,
-                ..Default::default()
-            });
+            let mut eng = LayoutEngine::new(&settings, &LayoutSettings::default());
             let mut st = WindowStore::default();
             eng.workspaces.ensure_visible_spaces(&[left, right], 2, |_| None);
             let _ = eng.handle_event(
@@ -1024,7 +932,7 @@ mod floating_records_and_shown_windows {
             let ws_l = eng.workspaces.active_workspace(left).unwrap();
             st.insert_window(
                 w_old,
-                live_state_titled(w_old, Some("com.example.Notes"), "MyNotes", 5001),
+                live_state_titled(Some("com.example.Notes"), "MyNotes", 5001),
             );
             eng.workspaces.assign_window_to_workspace(&mut st, left, w_old, ws_l);
             let _ = eng.handle_event(&mut st, LayoutEvent::WindowAdded(left, w_old));
@@ -1039,10 +947,7 @@ mod floating_records_and_shown_windows {
             eng.save_current_layout(saved_file.clone(), &st, Some(left)).unwrap();
         }
 
-        let mut eng = LayoutEngine::new(&settings, &LayoutSettings {
-            mode: LayoutMode::Bsp,
-            ..Default::default()
-        });
+        let mut eng = LayoutEngine::new(&settings, &LayoutSettings::default());
         let mut st = WindowStore::default();
         eng.workspaces.ensure_visible_spaces(&[left, right], 2, |_| None);
         let _ = eng.handle_event(
@@ -1060,7 +965,7 @@ mod floating_records_and_shown_windows {
         // Restarted Notes has a new WindowId and is already floated by hand.
         st.insert_window(
             w_new,
-            live_state_titled(w_new, Some("com.example.Notes"), "MyNotes", 6002),
+            live_state_titled(Some("com.example.Notes"), "MyNotes", 6002),
         );
         eng.workspaces.assign_window_to_workspace(&mut st, left, w_new, ws_l);
         let _ = eng.handle_event(&mut st, LayoutEvent::WindowAdded(left, w_new));
@@ -1084,10 +989,7 @@ mod floating_records_and_shown_windows {
                 },
                 &[left, right],
                 &mut st,
-                &LayoutSettings {
-                    mode: LayoutMode::Bsp,
-                    ..Default::default()
-                },
+                &LayoutSettings::default(),
             )
             .unwrap();
         assert_eq!(rep.matched, 1);
@@ -1104,12 +1006,8 @@ mod floating_records_and_shown_windows {
         );
     }
 
-    // -------------------------------------------------------------------------
-    // Bug 2: Saved by_hand leaks onto reused WindowIds and across dropped spaces/workspaces
-    // -------------------------------------------------------------------------
-
     #[test]
-    fn reused_id_app_rule_float_inherits_saved_by_hand() {
+    fn a_reused_window_id_does_not_inherit_a_saved_hand_record() {
         let mut settings = VirtualWorkspaceSettings::default();
         settings.app_rules.push(AppWorkspaceRule {
             app_id: Some("com.apple.Calculator".into()),
@@ -1121,10 +1019,7 @@ mod floating_records_and_shown_windows {
 
         // Session 1: Notes (pid 100, idx 1) floated by hand on tiled left.
         let checkpoint_1 = {
-            let mut eng = LayoutEngine::new(&settings, &LayoutSettings {
-                mode: LayoutMode::Bsp,
-                ..Default::default()
-            });
+            let mut eng = LayoutEngine::new(&settings, &LayoutSettings::default());
             let mut st = WindowStore::default();
             eng.workspaces.ensure_visible_spaces(&[left, right], 2, |_| None);
             let _ = eng.handle_event(
@@ -1140,7 +1035,7 @@ mod floating_records_and_shown_windows {
             assert!(eng.set_workspace_floating(&st, ws_r, true));
             st.insert_window(
                 reused_id,
-                live_state_titled(reused_id, Some("com.example.Notes"), "Notes", 5001),
+                live_state_titled(Some("com.example.Notes"), "Notes", 5001),
             );
             eng.workspaces.assign_window_to_workspace(&mut st, left, reused_id, ws_l);
             let _ = eng.handle_event(&mut st, LayoutEvent::WindowAdded(left, reused_id));
@@ -1158,18 +1053,14 @@ mod floating_records_and_shown_windows {
 
         // Session 2: startup restore (awaiting_topology = true).
         let mut eng = LayoutEngine::deserialize_from_str(&checkpoint_1).unwrap();
-        eng.finish_loading(&settings, &LayoutSettings {
-            mode: LayoutMode::Bsp,
-            ..Default::default()
-        })
-        .unwrap();
+        eng.finish_loading(&settings, &LayoutSettings::default()).unwrap();
         eng.await_topology();
         let mut st = WindowStore::default();
 
         // While awaiting_topology, Calculator (app rule floating=true) opens with reused WindowId(100, 1).
         st.insert_window(
             reused_id,
-            live_state_titled(reused_id, Some("com.apple.Calculator"), "Calculator", 9999),
+            live_state_titled(Some("com.apple.Calculator"), "Calculator", 9999),
         );
         let effects = match eng
             .assign_window_with_app_info(
@@ -1195,7 +1086,7 @@ mod floating_records_and_shown_windows {
         );
         assert!(st.rule_floating(reused_id) && eng.is_window_floating(reused_id));
 
-        // Topology resolves -> saved Notes is discarded, but forget_saved_window skips clearing by_hand.
+        // Topology resolves: the saved Notes window is dropped, and its hand record with it.
         let mut inv = crate::common::collections::HashMap::default();
         inv.insert("disp-1".to_owned(), vec![left]);
         inv.insert("disp-2".to_owned(), vec![right]);
@@ -1209,20 +1100,15 @@ mod floating_records_and_shown_windows {
             &inv,
         );
 
-        // Save Session 2 -> leaked by_hand is written into layout.ron for Calculator!
+        // Save session 2: no hand record may reach layout.ron for Calculator.
         let checkpoint_2 = eng.serialize_to_string(&st);
 
         // Session 3: user removes Calculator's app rule and restarts.
         let no_rules = VirtualWorkspaceSettings::default();
         let mut eng3 = LayoutEngine::deserialize_from_str(&checkpoint_2).unwrap();
-        eng3.finish_loading(&no_rules, &LayoutSettings {
-            mode: LayoutMode::Bsp,
-            ..Default::default()
-        })
-        .unwrap();
+        eng3.finish_loading(&no_rules, &LayoutSettings::default()).unwrap();
         let mut st3 = WindowStore::default();
-        let calc_live =
-            live_state_titled(reused_id, Some("com.apple.Calculator"), "Calculator", 9999);
+        let calc_live = live_state_titled(Some("com.apple.Calculator"), "Calculator", 9999);
         st3.insert_window(reused_id, calc_live);
         assert!(eng3.observe_window_for_persistence(
             &mut st3,
@@ -1252,7 +1138,7 @@ mod floating_records_and_shown_windows {
     }
 
     #[test]
-    fn gone_space_at_startup_leaks_zombie_by_hand() {
+    fn a_window_dropped_with_its_space_at_startup_leaves_no_hand_record() {
         let mut settings = VirtualWorkspaceSettings::default();
         settings.app_rules.push(AppWorkspaceRule {
             app_id: Some("com.apple.Calculator".into()),
@@ -1263,10 +1149,7 @@ mod floating_records_and_shown_windows {
         let w_gone = WindowId::new(100, 1);
 
         let checkpoint = {
-            let mut eng = LayoutEngine::new(&settings, &LayoutSettings {
-                mode: LayoutMode::Bsp,
-                ..Default::default()
-            });
+            let mut eng = LayoutEngine::new(&settings, &LayoutSettings::default());
             let mut st = WindowStore::default();
             eng.workspaces.ensure_visible_spaces(&[s1, s2], 2, |_| None);
             let _ =
@@ -1276,7 +1159,7 @@ mod floating_records_and_shown_windows {
             let ws2 = eng.workspaces.active_workspace(s2).unwrap();
             st.insert_window(
                 w_gone,
-                live_state_titled(w_gone, Some("com.example.Notes"), "Notes", 5001),
+                live_state_titled(Some("com.example.Notes"), "Notes", 5001),
             );
             eng.workspaces.assign_window_to_workspace(&mut st, s2, w_gone, ws2);
             let _ = eng.handle_event(&mut st, LayoutEvent::WindowAdded(s2, w_gone));
@@ -1292,11 +1175,7 @@ mod floating_records_and_shown_windows {
         };
 
         let mut eng = LayoutEngine::deserialize_from_str(&checkpoint).unwrap();
-        eng.finish_loading(&settings, &LayoutSettings {
-            mode: LayoutMode::Bsp,
-            ..Default::default()
-        })
-        .unwrap();
+        eng.finish_loading(&settings, &LayoutSettings::default()).unwrap();
         eng.await_topology();
         let mut st = WindowStore::default();
 
@@ -1321,7 +1200,7 @@ mod floating_records_and_shown_windows {
     }
 
     #[test]
-    fn restore_layout_pending_retain_leaks_zombie_by_hand() {
+    fn a_window_restore_layout_drops_leaves_no_hand_record() {
         let mut settings = VirtualWorkspaceSettings::default();
         settings.app_rules.push(AppWorkspaceRule {
             app_id: Some("com.apple.Calculator".into()),
@@ -1334,10 +1213,7 @@ mod floating_records_and_shown_windows {
         let empty_file = dir.path().join("empty.ron");
 
         let checkpoint = {
-            let mut eng = LayoutEngine::new(&settings, &LayoutSettings {
-                mode: LayoutMode::Bsp,
-                ..Default::default()
-            });
+            let mut eng = LayoutEngine::new(&settings, &LayoutSettings::default());
             let mut st = WindowStore::default();
             eng.workspaces.ensure_visible_spaces(&[space], 1, |_| None);
             let _ = eng.handle_event(
@@ -1349,7 +1225,7 @@ mod floating_records_and_shown_windows {
             let ws0 = eng.workspaces.active_workspace(space).unwrap();
             st.insert_window(
                 w_pending,
-                live_state_titled(w_pending, Some("com.example.Notes"), "Notes", 5001),
+                live_state_titled(Some("com.example.Notes"), "Notes", 5001),
             );
             eng.workspaces.assign_window_to_workspace(&mut st, space, w_pending, ws0);
             let _ = eng.handle_event(&mut st, LayoutEvent::WindowAdded(space, w_pending));
@@ -1365,11 +1241,7 @@ mod floating_records_and_shown_windows {
         };
 
         let mut eng = LayoutEngine::deserialize_from_str(&checkpoint).unwrap();
-        eng.finish_loading(&settings, &LayoutSettings {
-            mode: LayoutMode::Bsp,
-            ..Default::default()
-        })
-        .unwrap();
+        eng.finish_loading(&settings, &LayoutSettings::default()).unwrap();
         let mut st = WindowStore::default();
 
         // Replace ws0 while w_pending is still pending there.
@@ -1382,10 +1254,7 @@ mod floating_records_and_shown_windows {
             },
             &[space],
             &mut st,
-            &LayoutSettings {
-                mode: LayoutMode::Bsp,
-                ..Default::default()
-            },
+            &LayoutSettings::default(),
         )
         .unwrap();
 
@@ -1397,19 +1266,12 @@ mod floating_records_and_shown_windows {
         );
     }
 
-    // -------------------------------------------------------------------------
-    // Bug 3: transfer_workspace corrupts active_floating_windows on both spaces
-    // -------------------------------------------------------------------------
-
     #[test]
-    fn transfer_workspace_leaves_hidden_floating_active_on_target() {
+    fn transfer_workspace_does_not_show_a_hidden_workspaces_floats() {
         let mut settings = VirtualWorkspaceSettings::default();
         settings.mode = WorkspaceMode::Global;
         let (left, right) = (SpaceId::new(1), SpaceId::new(2));
-        let mut eng = LayoutEngine::new(&settings, &LayoutSettings {
-            mode: LayoutMode::Bsp,
-            ..Default::default()
-        });
+        let mut eng = LayoutEngine::new(&settings, &LayoutSettings::default());
         let mut st = WindowStore::default();
         eng.workspaces.ensure_visible_spaces(&[left, right], 2, |_| None);
         let _ = eng.handle_event(
@@ -1437,21 +1299,18 @@ mod floating_records_and_shown_windows {
         assert!(
             !eng.floating_shown(&st, right, w_right)
                 && eng.projected_space_in(&st, ws_right_active, w_right).is_none(),
-            "transfer_workspace left now-hidden floating workspace's window active on target space: is_active={}, projected={:?}",
+            "transfer_workspace left now-hidden floating workspace's window active on target space: floating_shown={}, projected={:?}",
             eng.floating_shown(&st, right, w_right),
             eng.projected_space_in(&st, ws_right_active, w_right)
         );
     }
 
     #[test]
-    fn transfer_workspace_leaves_shown_floating_inactive_and_breaks_focus() {
+    fn transfer_workspace_shows_the_floats_it_brings_into_view() {
         let mut settings = VirtualWorkspaceSettings::default();
         settings.mode = WorkspaceMode::Global;
         let (left, right) = (SpaceId::new(1), SpaceId::new(2));
-        let mut eng = LayoutEngine::new(&settings, &LayoutSettings {
-            mode: LayoutMode::Bsp,
-            ..Default::default()
-        });
+        let mut eng = LayoutEngine::new(&settings, &LayoutSettings::default());
         let mut st = WindowStore::default();
         eng.workspaces.ensure_visible_spaces(&[left, right], 2, |_| None);
         let _ = eng.handle_event(
@@ -1515,14 +1374,11 @@ mod floating_records_and_shown_windows {
     }
 
     #[test]
-    fn transfer_workspace_marks_minimized_floating_window_active() {
+    fn transfer_workspace_does_not_show_a_minimized_float() {
         let mut settings = VirtualWorkspaceSettings::default();
         settings.mode = WorkspaceMode::Global;
         let (left, right) = (SpaceId::new(1), SpaceId::new(2));
-        let mut eng = LayoutEngine::new(&settings, &LayoutSettings {
-            mode: LayoutMode::Bsp,
-            ..Default::default()
-        });
+        let mut eng = LayoutEngine::new(&settings, &LayoutSettings::default());
         let mut st = WindowStore::default();
         eng.workspaces.ensure_visible_spaces(&[left, right], 2, |_| None);
         let _ = eng.handle_event(
@@ -1551,12 +1407,8 @@ mod floating_records_and_shown_windows {
         );
     }
 
-    // -------------------------------------------------------------------------
-    // Bug 4: restore_layout & startup settle leave hidden floating windows active
-    // -------------------------------------------------------------------------
-
     #[test]
-    fn restore_layout_active_switch_leaves_hidden_floating_active() {
+    fn restore_layout_hides_the_floats_of_the_workspace_it_switches_away_from() {
         let settings = VirtualWorkspaceSettings::default();
         let space = SpaceId::new(900);
         let (w0, w1) = (WindowId::new(7, 1), WindowId::new(7, 2));
@@ -1564,10 +1416,7 @@ mod floating_records_and_shown_windows {
         let file = dir.path().join("switch_active.ron");
 
         {
-            let mut eng = LayoutEngine::new(&settings, &LayoutSettings {
-                mode: LayoutMode::Bsp,
-                ..Default::default()
-            });
+            let mut eng = LayoutEngine::new(&settings, &LayoutSettings::default());
             let mut st = WindowStore::default();
             eng.workspaces.ensure_visible_spaces(&[space], 1, |_| None);
             let _ = eng.handle_event(
@@ -1585,10 +1434,7 @@ mod floating_records_and_shown_windows {
             eng.save_current_layout(file.clone(), &st, Some(space)).unwrap();
         }
 
-        let mut eng = LayoutEngine::new(&settings, &LayoutSettings {
-            mode: LayoutMode::Bsp,
-            ..Default::default()
-        });
+        let mut eng = LayoutEngine::new(&settings, &LayoutSettings::default());
         let mut st = WindowStore::default();
         eng.workspaces.ensure_visible_spaces(&[space], 1, |_| None);
         let _ = eng.handle_event(
@@ -1613,24 +1459,21 @@ mod floating_records_and_shown_windows {
             },
             &[space],
             &mut st,
-            &LayoutSettings {
-                mode: LayoutMode::Bsp,
-                ..Default::default()
-            },
+            &LayoutSettings::default(),
         )
         .unwrap();
 
         assert_eq!(eng.workspaces.active_workspace(space), Some(ws[1]));
         assert!(
             !eng.floating_shown(&st, space, w0) && eng.projected_space_in(&st, ws[0], w0).is_none(),
-            "restore_layout switched active workspace to ws1 but left w0 (on hidden ws0) active: is_active={}, projected={:?}",
+            "restore_layout switched active workspace to ws1 but left w0 (on hidden ws0) active: floating_shown={}, projected={:?}",
             eng.floating_shown(&st, space, w0),
             eng.projected_space_in(&st, ws[0], w0)
         );
     }
 
     #[test]
-    fn restore_layout_same_id_to_hidden_workspace_leaves_active() {
+    fn restore_layout_hides_a_float_it_moves_to_a_hidden_workspace() {
         let settings = VirtualWorkspaceSettings::default();
         let space = SpaceId::new(900);
         let w0 = WindowId::new(7, 1);
@@ -1638,10 +1481,7 @@ mod floating_records_and_shown_windows {
         let file = dir.path().join("move_to_hidden.ron");
 
         {
-            let mut eng = LayoutEngine::new(&settings, &LayoutSettings {
-                mode: LayoutMode::Bsp,
-                ..Default::default()
-            });
+            let mut eng = LayoutEngine::new(&settings, &LayoutSettings::default());
             let mut st = WindowStore::default();
             eng.workspaces.ensure_visible_spaces(&[space], 1, |_| None);
             let _ = eng.handle_event(
@@ -1657,10 +1497,7 @@ mod floating_records_and_shown_windows {
             eng.save_current_layout(file.clone(), &st, Some(space)).unwrap();
         }
 
-        let mut eng = LayoutEngine::new(&settings, &LayoutSettings {
-            mode: LayoutMode::Bsp,
-            ..Default::default()
-        });
+        let mut eng = LayoutEngine::new(&settings, &LayoutSettings::default());
         let mut st = WindowStore::default();
         eng.workspaces.ensure_visible_spaces(&[space], 1, |_| None);
         let _ = eng.handle_event(
@@ -1684,10 +1521,7 @@ mod floating_records_and_shown_windows {
             },
             &[space],
             &mut st,
-            &LayoutSettings {
-                mode: LayoutMode::Bsp,
-                ..Default::default()
-            },
+            &LayoutSettings::default(),
         )
         .unwrap();
 
@@ -1695,14 +1529,14 @@ mod floating_records_and_shown_windows {
         assert_eq!(eng.workspaces.active_workspace(space), Some(ws[0]));
         assert!(
             !eng.floating_shown(&st, space, w0) && eng.projected_space_in(&st, ws[1], w0).is_none(),
-            "restore_layout moved same-id w0 from active ws0 to hidden ws1 but left it active: is_active={}, projected={:?}",
+            "restore_layout moved same-id w0 from active ws0 to hidden ws1 but left it active: floating_shown={}, projected={:?}",
             eng.floating_shown(&st, space, w0),
             eng.projected_space_in(&st, ws[1], w0)
         );
     }
 
     #[test]
-    fn startup_settle_same_id_to_hidden_workspace_leaves_active() {
+    fn startup_settle_hides_a_float_it_moves_to_a_hidden_workspace() {
         let mut settings = VirtualWorkspaceSettings::default();
         settings.app_rules.push(AppWorkspaceRule {
             app_id: Some("com.apple.Calculator".into()),
@@ -1713,10 +1547,7 @@ mod floating_records_and_shown_windows {
         let w0 = WindowId::new(7, 1);
 
         let checkpoint = {
-            let mut eng = LayoutEngine::new(&settings, &LayoutSettings {
-                mode: LayoutMode::Bsp,
-                ..Default::default()
-            });
+            let mut eng = LayoutEngine::new(&settings, &LayoutSettings::default());
             let mut st = WindowStore::default();
             eng.workspaces.ensure_visible_spaces(&[space], 1, |_| None);
             let _ = eng.handle_event(
@@ -1732,11 +1563,7 @@ mod floating_records_and_shown_windows {
         };
 
         let mut eng = LayoutEngine::deserialize_from_str(&checkpoint).unwrap();
-        eng.finish_loading(&settings, &LayoutSettings {
-            mode: LayoutMode::Bsp,
-            ..Default::default()
-        })
-        .unwrap();
+        eng.finish_loading(&settings, &LayoutSettings::default()).unwrap();
         eng.await_topology();
         let mut st = WindowStore::default();
         let ws = eng.workspaces.workspace_ids(space);
@@ -1757,24 +1584,17 @@ mod floating_records_and_shown_windows {
         assert_eq!(eng.workspaces.active_workspace(space), Some(ws[0]));
         assert!(
             !eng.floating_shown(&st, space, w0) && eng.projected_space_in(&st, ws[1], w0).is_none(),
-            "settle_awaited_windows moved same-id w0 to hidden ws1 but left it active: is_active={}, projected={:?}",
+            "settle_awaited_windows moved same-id w0 to hidden ws1 but left it active: floating_shown={}, projected={:?}",
             eng.floating_shown(&st, space, w0),
             eng.projected_space_in(&st, ws[1], w0)
         );
     }
 
-    // -------------------------------------------------------------------------
-    // Bug 5: remap_space merges active_floating_windows without rebuilding
-    // -------------------------------------------------------------------------
-
     #[test]
-    fn remap_space_corrupts_active_floating_windows() {
+    fn remap_space_shows_only_the_shown_workspaces_floats() {
         let settings = VirtualWorkspaceSettings::default();
         let (old_space, new_space) = (SpaceId::new(10), SpaceId::new(20));
-        let mut eng = LayoutEngine::new(&settings, &LayoutSettings {
-            mode: LayoutMode::Bsp,
-            ..Default::default()
-        });
+        let mut eng = LayoutEngine::new(&settings, &LayoutSettings::default());
         let mut st = WindowStore::default();
         eng.workspaces.ensure_visible_spaces(&[old_space, new_space], 2, |_| None);
         let _ = eng.handle_event(
@@ -1822,12 +1642,8 @@ mod floating_records_and_shown_windows {
         );
     }
 
-    // -------------------------------------------------------------------------
-    // Bug 6: Clearing rule_floating on hand-tile causes focus=true rules to steal focus
-    // -------------------------------------------------------------------------
-
     #[test]
-    fn hand_tiled_app_rule_steals_focus_and_switches_workspace_on_reload_or_rediscovery() {
+    fn a_hand_tiled_app_rule_window_takes_no_focus_on_reload_or_rediscovery() {
         let mut settings = VirtualWorkspaceSettings::default();
         settings.app_rules.push(AppWorkspaceRule {
             app_id: Some("com.apple.Calculator".into()),
@@ -1836,10 +1652,7 @@ mod floating_records_and_shown_windows {
             ..Default::default()
         });
         let space = SpaceId::new(1);
-        let mut eng = LayoutEngine::new(&settings, &LayoutSettings {
-            mode: LayoutMode::Bsp,
-            ..Default::default()
-        });
+        let mut eng = LayoutEngine::new(&settings, &LayoutSettings::default());
         let mut st = WindowStore::default();
         eng.workspaces.ensure_visible_spaces(&[space], 1, |_| None);
         let _ = eng.handle_event(
@@ -1902,7 +1715,7 @@ mod floating_records_and_shown_windows {
     }
 
     #[test]
-    fn hand_tiled_app_rule_steals_focus_on_title_change() {
+    fn a_hand_tiled_app_rule_window_takes_no_focus_on_a_title_change() {
         let mut settings = VirtualWorkspaceSettings::default();
         settings.reapply_app_rules_on_title_change = true;
         settings.app_rules.push(AppWorkspaceRule {
@@ -1913,10 +1726,7 @@ mod floating_records_and_shown_windows {
             ..Default::default()
         });
         let space = SpaceId::new(1);
-        let mut eng = LayoutEngine::new(&settings, &LayoutSettings {
-            mode: LayoutMode::Bsp,
-            ..Default::default()
-        });
+        let mut eng = LayoutEngine::new(&settings, &LayoutSettings::default());
         let mut st = WindowStore::default();
         eng.workspaces.ensure_visible_spaces(&[space], 1, |_| None);
         let _ = eng.handle_event(
@@ -1929,7 +1739,7 @@ mod floating_records_and_shown_windows {
         let w_other = WindowId::new(2, 1);
         st.insert_window(
             w_chat,
-            live_state_titled(w_chat, Some("com.example.Chat"), "Chat (1)", 10_001),
+            live_state_titled(Some("com.example.Chat"), "Chat (1)", 10_001),
         );
         let effects = match eng
             .assign_window_with_app_info(
@@ -2001,12 +1811,8 @@ mod floating_records_and_shown_windows {
         );
     }
 
-    // -------------------------------------------------------------------------
-    // Bug 7: flag-off & move off floating workspace leave stale rule_floating
-    // -------------------------------------------------------------------------
-
     #[test]
-    fn flag_off_leaves_stale_rule_floating_on_native_move() {
+    fn an_app_rule_float_tiled_by_the_flag_going_off_tiles_on_a_native_move() {
         let mut settings = VirtualWorkspaceSettings::default();
         settings.app_rules.push(AppWorkspaceRule {
             app_id: Some("com.apple.Calculator".into()),
@@ -2014,10 +1820,7 @@ mod floating_records_and_shown_windows {
             ..Default::default()
         });
         let (left, right) = (SpaceId::new(1), SpaceId::new(2));
-        let mut eng = LayoutEngine::new(&settings, &LayoutSettings {
-            mode: LayoutMode::Bsp,
-            ..Default::default()
-        });
+        let mut eng = LayoutEngine::new(&settings, &LayoutSettings::default());
         let mut st = WindowStore::default();
         eng.workspaces.ensure_visible_spaces(&[left, right], 2, |_| None);
         let _ = eng.handle_event(
@@ -2045,13 +1848,13 @@ mod floating_records_and_shown_windows {
         let _ = eng.handle_event(&mut st, LayoutEvent::WindowAdded(right, w_calc));
         assert!(
             !eng.is_window_floating(w_calc),
-            "app-rule float tiled by set_workspace_floating(false) kept stale rule_floating={} and floated on native move to tiled space",
-            st.rule_floating(w_calc)
+            "app-rule float tiled by set_workspace_floating(false) still floated on a native move to a tiled space (floated_by_rule={})",
+            eng.floating.floated_by_rule(w_calc)
         );
     }
 
     #[test]
-    fn move_off_floating_workspace_leaves_stale_rule_floating_on_native_move() {
+    fn an_app_rule_float_moved_off_a_floating_workspace_tiles_on_a_native_move() {
         let mut settings = VirtualWorkspaceSettings::default();
         settings.app_rules.push(AppWorkspaceRule {
             app_id: Some("com.apple.Calculator".into()),
@@ -2059,10 +1862,7 @@ mod floating_records_and_shown_windows {
             ..Default::default()
         });
         let (left, right) = (SpaceId::new(1), SpaceId::new(2));
-        let mut eng = LayoutEngine::new(&settings, &LayoutSettings {
-            mode: LayoutMode::Bsp,
-            ..Default::default()
-        });
+        let mut eng = LayoutEngine::new(&settings, &LayoutSettings::default());
         let mut st = WindowStore::default();
         eng.workspaces.ensure_visible_spaces(&[left, right], 2, |_| None);
         let _ = eng.handle_event(
@@ -2098,8 +1898,612 @@ mod floating_records_and_shown_windows {
         let _ = eng.handle_event(&mut st, LayoutEvent::WindowAdded(right, w_calc));
         assert!(
             !eng.is_window_floating(w_calc),
-            "app-rule float tiled by MoveWindowToWorkspace off floating workspace kept stale rule_floating={}",
-            st.rule_floating(w_calc)
+            "app-rule float tiled by MoveWindowToWorkspace off floating workspace still floats (floated_by_rule={})",
+            eng.floating.floated_by_rule(w_calc)
         );
+    }
+
+    /// A rule float tiled by hand loses its rule reason; restoring a layout saved while it
+    /// floated brings the reason back, from a file that records it and from one written before
+    /// the reason was saved alike. After a restart without the rule the window floats for no rule.
+    #[test]
+    fn a_restored_rule_float_floats_for_its_rule_while_the_rule_lasts() {
+        let mut with_rule = VirtualWorkspaceSettings::default();
+        with_rule.app_rules.push(AppWorkspaceRule {
+            app_id: Some("com.apple.Calculator".into()),
+            floating: true,
+            ..Default::default()
+        });
+        let (left, right) = (SpaceId::new(900), SpaceId::new(901));
+        let calculator = WindowId::new(9, 1);
+        let dir = tempfile::tempdir().unwrap();
+        let mut eng = LayoutEngine::new(&with_rule, &LayoutSettings::default());
+        let mut st = WindowStore::default();
+        eng.workspaces.ensure_visible_spaces(&[left, right], 2, |_| None);
+        for space in [left, right] {
+            let _ = eng.handle_event(
+                &mut st,
+                LayoutEvent::SpaceExposed(space, CGSize::new(1440., 900.)),
+            );
+        }
+        let _ = open_with_app_rule(&mut eng, &mut st, left, calculator, "com.apple.Calculator");
+        assert!(eng.floating.floated_by_rule(calculator));
+        let saved = eng.serialize_to_string(&st);
+        let legacy = saved.replace(
+            &format!("by_rule:[{}]", ron::to_string(&calculator).unwrap()),
+            "",
+        );
+        assert_ne!(legacy, saved, "the saved file records the rule reason: {saved}");
+
+        for (name, text) in [("this round's file", &saved), ("an older file", &legacy)] {
+            let path = dir.path().join("layout.ron");
+            std::fs::write(&path, text).unwrap();
+            let _ = eng.handle_event(&mut st, LayoutEvent::WindowFocused(left, calculator));
+            let _ = eng.handle_command(
+                &mut st,
+                Some(left),
+                &[left, right],
+                &Default::default(),
+                LayoutCommand::ToggleWindowFloating,
+            );
+            assert!(
+                !eng.is_window_floating(calculator) && !eng.floating.floated_by_rule(calculator)
+            );
+            let _ = eng.restore_layout(
+                path,
+                RestoreRequest {
+                    scope: RestoreScope::Space,
+                    active_space: left,
+                    source: RestoreSource::CurrentSpace,
+                },
+                &[left, right],
+                &mut st,
+                &LayoutSettings::default(),
+            );
+            assert!(
+                eng.is_window_floating(calculator) && eng.floating.floated_by_rule(calculator),
+                "restoring {name}: floating={} floated_by_rule={}",
+                eng.is_window_floating(calculator),
+                eng.floating.floated_by_rule(calculator)
+            );
+        }
+
+        let mut eng = LayoutEngine::deserialize_from_str(&saved).unwrap();
+        eng.finish_loading(&VirtualWorkspaceSettings::default(), &LayoutSettings::default())
+            .unwrap();
+        let mut st = WindowStore::default();
+        let _ = open_with_app_rule(&mut eng, &mut st, left, calculator, "com.apple.Calculator");
+        assert!(eng.is_window_floating(calculator) && !eng.floating.floated_by_rule(calculator));
+    }
+
+    /// Random journeys through everything that changes why or where a window floats: opening
+    /// (reusing closed window ids), closing, floating by hand, the workspace flag, switching and
+    /// moving workspaces, macOS moving windows, minimising, re-applying app rules, saving and
+    /// restoring the layout, and directional focus across two displays. After every step the
+    /// floating state must mean what it says, and focus must never land on a hidden window,
+    /// cross onto a display that shows only hand floats, or leave no way back.
+    mod journeys {
+        use super::*;
+        use crate::common::collections::HashMap;
+
+        const RULE_APP: &str = "com.apple.Calculator";
+        const OTHER_APP: &str = "com.example.App";
+
+        struct Rng(u64);
+
+        impl Rng {
+            fn below(&mut self, n: usize) -> usize {
+                self.0 ^= self.0 << 13;
+                self.0 ^= self.0 >> 7;
+                self.0 ^= self.0 << 17;
+                (self.0 % n as u64) as usize
+            }
+        }
+
+        struct Journey {
+            eng: LayoutEngine,
+            st: WindowStore,
+            spaces: Vec<SpaceId>,
+            frames: HashMap<SpaceId, CGRect>,
+            global: bool,
+            alive: Vec<WindowId>,
+            closed: Vec<WindowId>,
+            minimized: Vec<WindowId>,
+            next: u32,
+            dir: tempfile::TempDir,
+            steps: Vec<String>,
+        }
+
+        impl Journey {
+            fn new(global: bool) -> Self {
+                let mut settings = VirtualWorkspaceSettings::default();
+                if global {
+                    settings.mode = WorkspaceMode::Global;
+                }
+                settings.app_rules.push(AppWorkspaceRule {
+                    app_id: Some(RULE_APP.into()),
+                    floating: true,
+                    ..Default::default()
+                });
+                let mut eng = LayoutEngine::new(&settings, &LayoutSettings::default());
+                let mut st = WindowStore::default();
+                let spaces = vec![SpaceId::new(1), SpaceId::new(2)];
+                eng.workspaces.ensure_visible_spaces(&spaces, 2, |_| None);
+                let mut frames = HashMap::default();
+                for (index, &space) in spaces.iter().enumerate() {
+                    let _ = eng.handle_event(
+                        &mut st,
+                        LayoutEvent::SpaceExposed(space, CGSize::new(1440., 900.)),
+                    );
+                    frames.insert(space, rect(1440. * index as f64, 0., 1440., 900.));
+                }
+                Self {
+                    eng,
+                    st,
+                    spaces,
+                    frames,
+                    global,
+                    alive: vec![],
+                    closed: vec![],
+                    minimized: vec![],
+                    next: 0,
+                    dir: tempfile::tempdir().unwrap(),
+                    steps: vec![],
+                }
+            }
+
+            fn space_of(&self, window: WindowId) -> Option<SpaceId> {
+                let workspace = self.st.workspace_for_window(window)?;
+                Some(self.eng.workspaces.workspaces.get(workspace)?.space)
+            }
+
+            /// The window's workspace is the one its display shows, and it is not minimised.
+            fn shown(&self, window: WindowId) -> bool {
+                let Some(workspace) = self.st.workspace_for_window(window) else {
+                    return false;
+                };
+                self.space_of(window).is_some_and(|space| {
+                    self.eng.workspaces.active_workspace(space) == Some(workspace)
+                }) && !self.minimized.contains(&window)
+            }
+
+            fn pick(&self, rng: &mut Rng, shown_only: bool) -> Option<WindowId> {
+                let candidates: Vec<_> = self
+                    .alive
+                    .iter()
+                    .copied()
+                    .filter(|&window| {
+                        !self.minimized.contains(&window) && (!shown_only || self.shown(window))
+                    })
+                    .collect();
+                (!candidates.is_empty()).then(|| candidates[rng.below(candidates.len())])
+            }
+
+            fn workspaces(&self) -> Vec<VirtualWorkspaceId> {
+                let mut all = vec![];
+                for &space in &self.spaces {
+                    for workspace in self.eng.workspaces.workspace_ids(space) {
+                        if !all.contains(&workspace) {
+                            all.push(workspace);
+                        }
+                    }
+                }
+                all
+            }
+
+            fn command(
+                &mut self,
+                space: SpaceId,
+                command: LayoutCommand,
+            ) -> crate::layout_engine::EventResponse {
+                let (spaces, frames) = (self.spaces.clone(), self.frames.clone());
+                self.eng.handle_command(&mut self.st, Some(space), &spaces, &frames, command)
+            }
+
+            fn focus(&mut self, window: WindowId) -> SpaceId {
+                let space = self.space_of(window).unwrap();
+                let _ =
+                    self.eng.handle_event(&mut self.st, LayoutEvent::WindowFocused(space, window));
+                space
+            }
+
+            /// What the reactor does when it discovers `window` on `space`, or rediscovers it
+            /// where it is: evaluate the app rules, then report the window.
+            fn reapply_rules(&mut self, window: WindowId, space: Option<SpaceId>) -> bool {
+                let Some(space) = space.or_else(|| self.space_of(window)) else {
+                    return false;
+                };
+                let app = if window.pid == 9 { RULE_APP } else { OTHER_APP };
+                self.st.window_mut(window).unwrap().info.bundle_id = Some(app.into());
+                let context = crate::model::WindowRuleContext {
+                    app_bundle_id: Some(app),
+                    ..Default::default()
+                };
+                if let Ok(Some(crate::model::AppRuleResult::Managed(effects))) = self
+                    .eng
+                    .assign_window_with_app_info(&mut self.st, window, space, context, false)
+                {
+                    let info = self.st.window(window).unwrap().layout_info(window);
+                    let _ = self.eng.handle_event(
+                        &mut self.st,
+                        LayoutEvent::WindowObserved(space, ResolvedWindow { info, effects }),
+                    );
+                    return true;
+                }
+                false
+            }
+
+            fn fail(&self, seed: u64, message: String) -> ! {
+                panic!(
+                    "seed {seed} ({} mode), after: {}\n{message}",
+                    if self.global { "global" } else { "per-display" },
+                    self.steps.join("; ")
+                )
+            }
+
+            /// One random step. Returns whether it may legitimately change a window store
+            /// rule mark (only evaluating app rules does).
+            fn step(&mut self, rng: &mut Rng, seed: u64) -> bool {
+                match rng.below(16) {
+                    0 | 1 => {
+                        let space = self.spaces[rng.below(2)];
+                        let window = if !self.closed.is_empty() && rng.below(3) == 0 {
+                            self.closed.remove(rng.below(self.closed.len()))
+                        } else {
+                            self.next += 1;
+                            WindowId::new(if self.next % 3 == 0 { 9 } else { 1 }, self.next)
+                        };
+                        self.steps.push(format!("open {} on {}", window.idx, space.get()));
+                        self.st.insert_window(window, live_state(window, None));
+                        self.alive.push(window);
+                        if !self.reapply_rules(window, Some(space)) {
+                            // No workspace takes it: the window is not managed.
+                            self.steps.push("(refused)".into());
+                            self.st.remove_window(window);
+                            self.alive.retain(|&w| w != window);
+                            self.closed.push(window);
+                        }
+                        return true;
+                    }
+                    2 => {
+                        if let Some(window) = self.pick(rng, false) {
+                            self.steps.push(format!("close {}", window.idx));
+                            self.st.remove_window(window);
+                            let _ = self
+                                .eng
+                                .handle_event(&mut self.st, LayoutEvent::WindowRemoved(window));
+                            self.alive.retain(|&w| w != window);
+                            self.closed.push(window);
+                        }
+                    }
+                    3 | 4 => {
+                        if let Some(window) = self.pick(rng, true) {
+                            self.steps.push(format!("toggle floating {}", window.idx));
+                            let space = self.focus(window);
+                            let _ = self.command(space, LayoutCommand::ToggleWindowFloating);
+                        }
+                    }
+                    5 => {
+                        let workspaces = self.workspaces();
+                        let workspace = workspaces[rng.below(workspaces.len())];
+                        let on = rng.below(2) == 0;
+                        self.steps.push(format!("flag {on} on {workspace:?}"));
+                        let _ = self.eng.set_workspace_floating(&self.st, workspace, on);
+                    }
+                    6 => {
+                        let space = self.spaces[rng.below(2)];
+                        let index = rng.below(3);
+                        self.steps.push(format!("show workspace {index} on {}", space.get()));
+                        let _ = self.eng.handle_virtual_workspace_command(
+                            &mut self.st,
+                            space,
+                            &LayoutCommand::SwitchToWorkspace(index),
+                        );
+                    }
+                    7 => {
+                        if let Some(window) = self.pick(rng, true) {
+                            let (index, follow) = (rng.below(3), rng.below(2) == 0);
+                            self.steps.push(format!("send {} to workspace {index}", window.idx));
+                            let space = self.focus(window);
+                            let _ = self.eng.handle_virtual_workspace_command(
+                                &mut self.st,
+                                space,
+                                &LayoutCommand::MoveWindowToWorkspace {
+                                    workspace: WorkspaceSelector::Index(index),
+                                    follow,
+                                    window_id: Some(window.idx.get()),
+                                },
+                            );
+                        }
+                    }
+                    8 => {
+                        if let Some(window) = self.pick(rng, false) {
+                            let target = self.spaces[rng.below(2)];
+                            let Some(destination) = self.eng.workspaces.active_workspace(target)
+                            else {
+                                return false;
+                            };
+                            self.steps.push(format!(
+                                "macOS moves {} to {}",
+                                window.idx,
+                                target.get()
+                            ));
+                            let _ = self.eng.handle_event(
+                                &mut self.st,
+                                LayoutEvent::WindowRemovedPreserveFloating(window),
+                            );
+                            self.eng.workspaces.assign_window_to_workspace(
+                                &mut self.st,
+                                target,
+                                window,
+                                destination,
+                            );
+                            let _ = self.eng.handle_event(
+                                &mut self.st,
+                                LayoutEvent::WindowAdded(target, window),
+                            );
+                        }
+                    }
+                    9 => {
+                        if let Some(&window) = self.minimized.first() {
+                            self.steps.push(format!("unminimise {}", window.idx));
+                            self.minimized.retain(|&w| w != window);
+                            self.st.window_mut(window).unwrap().info.is_minimized = false;
+                            let space = self.space_of(window).unwrap();
+                            let _ = self.eng.handle_event(
+                                &mut self.st,
+                                LayoutEvent::WindowAdded(space, window),
+                            );
+                        } else if let Some(window) = self.pick(rng, true) {
+                            self.steps.push(format!("minimise {}", window.idx));
+                            self.minimized.push(window);
+                            self.st.window_mut(window).unwrap().info.is_minimized = true;
+                            let _ = self
+                                .eng
+                                .handle_event(&mut self.st, LayoutEvent::WindowSuspended(window));
+                        }
+                    }
+                    10 => {
+                        if self.global {
+                            let from = rng.below(2);
+                            let (from, to) = (self.spaces[from], self.spaces[1 - from]);
+                            self.steps.push(format!(
+                                "move the workspace on {} to {}",
+                                from.get(),
+                                to.get()
+                            ));
+                            let _ = self.eng.move_active_workspace_to_space(
+                                &mut self.st,
+                                from,
+                                to,
+                                CGSize::new(1440., 900.),
+                            );
+                        }
+                    }
+                    11 => {
+                        if let Some(window) = self.pick(rng, false) {
+                            self.steps.push(format!("re-apply rules to {}", window.idx));
+                            self.reapply_rules(window, None);
+                            return true;
+                        }
+                    }
+                    12 => {
+                        let space = self.spaces[rng.below(2)];
+                        self.steps.push(format!("save and restore {}", space.get()));
+                        let before: Vec<_> = self
+                            .alive
+                            .iter()
+                            .map(|&w| {
+                                (
+                                    w,
+                                    self.eng.is_window_floating(w),
+                                    self.eng.floating.floated_by_hand(w),
+                                    self.eng.floating.floated_by_rule(w),
+                                )
+                            })
+                            .collect();
+                        let path = self.dir.path().join("layout.ron");
+                        self.eng.save_current_layout(path.clone(), &self.st, Some(space)).unwrap();
+                        // Change one window's floating by hand before restoring, so the file has
+                        // something to put back.
+                        if let Some(window) = self.pick(rng, true)
+                            && self.space_of(window) == Some(space)
+                        {
+                            self.steps.push(format!("(toggle floating {} first)", window.idx));
+                            let space = self.focus(window);
+                            let _ = self.command(space, LayoutCommand::ToggleWindowFloating);
+                        }
+                        let spaces = self.spaces.clone();
+                        let _ = self.eng.restore_layout(
+                            path,
+                            RestoreRequest {
+                                scope: RestoreScope::Space,
+                                active_space: space,
+                                source: RestoreSource::CurrentSpace,
+                            },
+                            &spaces,
+                            &mut self.st,
+                            &LayoutSettings::default(),
+                        );
+                        for (w, floating, by_hand, by_rule) in before {
+                            let now = (
+                                self.eng.is_window_floating(w),
+                                self.eng.floating.floated_by_hand(w),
+                                self.eng.floating.floated_by_rule(w),
+                            );
+                            if now != (floating, by_hand, by_rule) {
+                                self.fail(
+                                    seed,
+                                    format!(
+                                        "restoring the layout just saved changed window {} from \
+                                         (floating, by hand, by rule) {:?} to {now:?}",
+                                        w.idx,
+                                        (floating, by_hand, by_rule)
+                                    ),
+                                );
+                            }
+                        }
+                    }
+                    13 => {
+                        if let Some(window) = self.pick(rng, true) {
+                            let direction = [
+                                Direction::Left,
+                                Direction::Right,
+                                Direction::Up,
+                                Direction::Down,
+                            ][rng.below(4)];
+                            self.steps.push(format!("move {} {direction:?}", window.idx));
+                            let space = self.focus(window);
+                            let _ = self.command(space, LayoutCommand::MoveNode(direction));
+                        }
+                    }
+                    _ => {
+                        if let Some(window) = self.pick(rng, true) {
+                            let direction = [
+                                Direction::Left,
+                                Direction::Right,
+                                Direction::Up,
+                                Direction::Down,
+                            ][rng.below(4)];
+                            self.steps.push(format!("press {direction:?} from {}", window.idx));
+                            self.press(seed, window, direction);
+                        }
+                    }
+                }
+                false
+            }
+
+            fn press(&mut self, seed: u64, from: WindowId, direction: Direction) {
+                let from_space = self.focus(from);
+                let Some(target) =
+                    self.command(from_space, LayoutCommand::MoveFocus(direction)).focus_window
+                else {
+                    return;
+                };
+                if !self.alive.contains(&target) || !self.shown(target) {
+                    self.fail(seed, format!("focus went to {}, which is not shown", target.idx));
+                }
+                let to_space = self.space_of(target).unwrap();
+                if to_space == from_space {
+                    return;
+                }
+                let workspace = self.eng.workspaces.active_workspace(to_space).unwrap();
+                if !self.eng.workspaces[workspace].floating && self.eng.is_window_floating(target) {
+                    self.fail(
+                        seed,
+                        format!("focus crossed onto window {}, floating over tiles", target.idx),
+                    );
+                }
+                // Holding the opposite direction comes back.
+                let back = match direction {
+                    Direction::Left => Direction::Right,
+                    Direction::Right => Direction::Left,
+                    Direction::Up => Direction::Down,
+                    Direction::Down => Direction::Up,
+                };
+                let mut at = target;
+                for _ in 0..self.alive.len() + 2 {
+                    let space = self.focus(at);
+                    match self.command(space, LayoutCommand::MoveFocus(back)).focus_window {
+                        Some(next) if self.space_of(next) == Some(from_space) => return,
+                        Some(next) if next != at => at = next,
+                        _ => break,
+                    }
+                }
+                self.fail(
+                    seed,
+                    format!(
+                        "focus crossed from {} to {} with {direction:?} and holding {back:?} \
+                         never came back (stopped at {})",
+                        from.idx, target.idx, at.idx
+                    ),
+                );
+            }
+
+            fn check(&self, seed: u64, rule_marks: &[(WindowId, bool)], rules_ran: bool) {
+                for &window in &self.alive {
+                    let floating = self.eng.is_window_floating(window);
+                    let by_hand = self.eng.floating.floated_by_hand(window);
+                    let by_rule = self.eng.floating.floated_by_rule(window);
+                    let workspace = self.st.workspace_for_window(window);
+                    let flag =
+                        workspace.is_some_and(|workspace| self.eng.workspaces[workspace].floating);
+                    let state = format!(
+                        "window {}: floating={floating} by_hand={by_hand} by_rule={by_rule} flag={flag}",
+                        window.idx
+                    );
+                    if (by_hand || by_rule) && !floating {
+                        self.fail(seed, format!("a floating reason outlived floating: {state}"));
+                    }
+                    if floating && !(by_hand || by_rule || flag) {
+                        self.fail(seed, format!("it floats for no reason: {state}"));
+                    }
+                    if flag && !floating {
+                        self.fail(seed, format!("a floating workspace tiles it: {state}"));
+                    }
+                    if floating
+                        && self.workspaces().into_iter().any(|id| {
+                            let entry = &self.eng.workspaces[id];
+                            entry.layout_state.all_layouts().any(|layout| {
+                                entry
+                                    .layout_system
+                                    .windows(
+                                        layout,
+                                        crate::layout_engine::systems::WindowQuery::All,
+                                    )
+                                    .contains(&window)
+                            })
+                        })
+                    {
+                        self.fail(seed, format!("it floats and is also tiled: {state}"));
+                    }
+                    if let Some(space) = self.space_of(window)
+                        && self.eng.floating_shown(&self.st, space, window)
+                            != (floating && self.shown(window))
+                    {
+                        self.fail(
+                            seed,
+                            format!(
+                                "shown among floating windows: {}, but shown={}: {state}",
+                                self.eng.floating_shown(&self.st, space, window),
+                                self.shown(window)
+                            ),
+                        );
+                    }
+                }
+                for window in self.eng.floating.windows() {
+                    if !self.alive.contains(&window) {
+                        self.fail(seed, format!("window {} floats but is gone", window.idx));
+                    }
+                }
+                if !rules_ran {
+                    for &(window, mark) in rule_marks {
+                        if self.alive.contains(&window) && self.st.rule_floating(window) != mark {
+                            self.fail(
+                                seed,
+                                format!(
+                                    "window {}'s last app rule result changed without a rule running",
+                                    window.idx
+                                ),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn floating_state_and_focus_hold_on_every_journey() {
+            for seed in 1..=48u64 {
+                let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+                let mut journey = Journey::new(seed % 2 == 0);
+                for _ in 0..80 {
+                    let marks: Vec<_> =
+                        journey.alive.iter().map(|&w| (w, journey.st.rule_floating(w))).collect();
+                    let rules_ran = journey.step(&mut rng, seed);
+                    journey.check(seed, &marks, rules_ran);
+                }
+            }
+        }
     }
 }

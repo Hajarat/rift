@@ -4209,10 +4209,7 @@ mod tests {
     }
 
     fn assert_bsp_admission_frames(size: CGSize, first_tile: CGSize) {
-        let settings = LayoutSettings {
-            mode: LayoutMode::Bsp,
-            ..Default::default()
-        };
+        let settings = LayoutSettings::default();
         let mut engine = LayoutEngine::new(&VirtualWorkspaceSettings::default(), &settings);
         let mut store = WindowStore::default();
         let space = SpaceId::new(91);
@@ -5127,7 +5124,7 @@ mod floating_workspace_tests {
     }
 
     /// A display whose workspace tiles but shows only a hand float is not entered from the
-    /// display beside it, as on main; from the float itself, sideways focus stays put.
+    /// display beside it; from the float itself, sideways focus stays put.
     #[test]
     fn focus_passes_by_a_display_that_shows_only_a_hand_float() {
         let (mut engine, mut store, spaces, frames) = fixture(2);
@@ -5389,7 +5386,7 @@ mod floating_workspace_tests {
     }
 
     /// Sideways focus does not enter a display whose workspace tiles but holds only floating
-    /// windows, as on main. From one of those windows, Left and Right cycle through them.
+    /// windows. From one of those windows, Left and Right cycle through them.
     #[test]
     fn two_floating_windows_without_tiles_cycle_sideways() {
         let mut rig = Rig::new(3);
@@ -7001,11 +6998,15 @@ mod hidden_floating_workspace_tests {
     use crate::sys::app::WindowInfo;
     use crate::sys::window_server::WindowServerId;
 
-    fn rect(x: f64, y: f64, w: f64, h: f64) -> CGRect {
+    pub(super) fn rect(x: f64, y: f64, w: f64, h: f64) -> CGRect {
         CGRect::new(CGPoint::new(x, y), CGSize::new(w, h))
     }
 
-    fn live_state(wid: WindowId, app_id: Option<&str>) -> WindowState {
+    pub(super) fn live_state(wid: WindowId, app_id: Option<&str>) -> WindowState {
+        live_state_titled(app_id, &format!("win-{}", wid.idx.get()), 10_000 + wid.idx.get())
+    }
+
+    pub(super) fn live_state_titled(app_id: Option<&str>, title: &str, wsid: u32) -> WindowState {
         let frame = rect(100., 100., 400., 300.);
         WindowState {
             native_transient: false,
@@ -7017,9 +7018,9 @@ mod hidden_floating_workspace_tests {
                 is_resizable: true,
                 min_size: None,
                 max_size: None,
-                title: format!("win-{}", wid.idx.get()),
+                title: title.to_owned(),
                 frame,
-                sys_id: Some(WindowServerId::new(10_000 + wid.idx.get())),
+                sys_id: Some(WindowServerId::new(wsid)),
                 bundle_id: app_id.map(str::to_owned),
                 path: None,
                 ax_role: None,
@@ -7032,13 +7033,13 @@ mod hidden_floating_workspace_tests {
         }
     }
 
-    fn open_with_app_rule(
+    pub(super) fn open_with_app_rule(
         eng: &mut LayoutEngine,
         st: &mut WindowStore,
         space: SpaceId,
         wid: WindowId,
         app_id: &str,
-    ) {
+    ) -> LayoutEventOutcome {
         st.insert_window(wid, live_state(wid, Some(app_id)));
         let effects = match eng
             .assign_window_with_app_info(
@@ -7058,10 +7059,10 @@ mod hidden_floating_workspace_tests {
             other => panic!("expected managed, got {other:?}"),
         };
         let info = st.window(wid).unwrap().layout_info(wid);
-        let _ = eng.handle_event(
+        eng.handle_event(
             st,
             LayoutEvent::WindowObserved(space, ResolvedWindow { info, effects }),
-        );
+        )
     }
 
     /// A hand float parked on a floating workspace, and absent from a tiled file restored onto
@@ -7074,10 +7075,7 @@ mod hidden_floating_workspace_tests {
         let dir = tempfile::tempdir().unwrap();
         let tiled_file = dir.path().join("tiled_left.ron");
         {
-            let mut eng = LayoutEngine::new(&settings, &LayoutSettings {
-                mode: LayoutMode::Bsp,
-                ..Default::default()
-            });
+            let mut eng = LayoutEngine::new(&settings, &LayoutSettings::default());
             let mut st = WindowStore::default();
             eng.workspaces.ensure_visible_spaces(&[left, right], 2, |_| None);
             let _ = eng.handle_event(
@@ -7097,10 +7095,7 @@ mod hidden_floating_workspace_tests {
             eng.save_current_layout(tiled_file.clone(), &st, Some(left)).unwrap();
         }
 
-        let mut eng = LayoutEngine::new(&settings, &LayoutSettings {
-            mode: LayoutMode::Bsp,
-            ..Default::default()
-        });
+        let mut eng = LayoutEngine::new(&settings, &LayoutSettings::default());
         let mut st = WindowStore::default();
         eng.workspaces.ensure_visible_spaces(&[left, right], 2, |_| None);
         let _ = eng.handle_event(
@@ -7145,10 +7140,7 @@ mod hidden_floating_workspace_tests {
             },
             &[left, right],
             &mut st,
-            &LayoutSettings {
-                mode: LayoutMode::Bsp,
-                ..Default::default()
-            },
+            &LayoutSettings::default(),
         )
         .unwrap();
         assert!(!eng.workspaces[ws_l].floating);
@@ -7173,10 +7165,7 @@ mod hidden_floating_workspace_tests {
         let dir = tempfile::tempdir().unwrap();
         let tiled_file = dir.path().join("tiled_app_rule.ron");
         {
-            let mut eng = LayoutEngine::new(&settings, &LayoutSettings {
-                mode: LayoutMode::Bsp,
-                ..Default::default()
-            });
+            let mut eng = LayoutEngine::new(&settings, &LayoutSettings::default());
             let mut st = WindowStore::default();
             eng.workspaces.ensure_visible_spaces(&[space], 1, |_| None);
             let _ = eng.handle_event(
@@ -7192,10 +7181,7 @@ mod hidden_floating_workspace_tests {
             eng.save_current_layout(tiled_file.clone(), &st, Some(space)).unwrap();
         }
 
-        let mut eng = LayoutEngine::new(&settings, &LayoutSettings {
-            mode: LayoutMode::Bsp,
-            ..Default::default()
-        });
+        let mut eng = LayoutEngine::new(&settings, &LayoutSettings::default());
         let mut st = WindowStore::default();
         eng.workspaces.ensure_visible_spaces(&[space], 1, |_| None);
         let _ = eng.handle_event(
@@ -7209,7 +7195,7 @@ mod hidden_floating_workspace_tests {
             eng.workspaces.assign_window_to_workspace(&mut st, space, w, ws0);
             let _ = eng.handle_event(&mut st, LayoutEvent::WindowAdded(space, w));
         }
-        open_with_app_rule(&mut eng, &mut st, space, w_calc, "com.apple.Calculator");
+        let _ = open_with_app_rule(&mut eng, &mut st, space, w_calc, "com.apple.Calculator");
         assert!(st.rule_floating(w_calc) && eng.is_window_floating(w_calc));
 
         eng.restore_layout(
@@ -7221,10 +7207,7 @@ mod hidden_floating_workspace_tests {
             },
             &[space],
             &mut st,
-            &LayoutSettings {
-                mode: LayoutMode::Bsp,
-                ..Default::default()
-            },
+            &LayoutSettings::default(),
         )
         .unwrap();
         assert!(!eng.workspaces[ws0].floating);
@@ -7244,10 +7227,7 @@ mod hidden_floating_workspace_tests {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("space_hidden_float.ron");
         {
-            let mut eng = LayoutEngine::new(&settings, &LayoutSettings {
-                mode: LayoutMode::Bsp,
-                ..Default::default()
-            });
+            let mut eng = LayoutEngine::new(&settings, &LayoutSettings::default());
             let mut st = WindowStore::default();
             eng.workspaces.ensure_visible_spaces(&[space], 1, |_| None);
             let _ = eng.handle_event(
@@ -7264,10 +7244,7 @@ mod hidden_floating_workspace_tests {
             eng.save_current_layout(file.clone(), &st, Some(space)).unwrap();
         }
 
-        let mut eng = LayoutEngine::new(&settings, &LayoutSettings {
-            mode: LayoutMode::Bsp,
-            ..Default::default()
-        });
+        let mut eng = LayoutEngine::new(&settings, &LayoutSettings::default());
         let mut st = WindowStore::default();
         eng.workspaces.ensure_visible_spaces(&[space], 1, |_| None);
         let _ = eng.handle_event(
@@ -7290,10 +7267,7 @@ mod hidden_floating_workspace_tests {
             },
             &[space],
             &mut st,
-            &LayoutSettings {
-                mode: LayoutMode::Bsp,
-                ..Default::default()
-            },
+            &LayoutSettings::default(),
         )
         .unwrap();
         assert_eq!(eng.workspaces.active_workspace(space), Some(ws_ids[0]));
@@ -7301,7 +7275,7 @@ mod hidden_floating_workspace_tests {
             !eng.floating_shown(&st, space, w_hidden)
                 && eng.projected_space_in(&st, ws_ids[1], w_hidden).is_none(),
             "hidden floating workspace window was marked active on visible space after restore_layout: \
-             is_active={}, projected={:?}",
+             floating_shown={}, projected={:?}",
             eng.floating_shown(&st, space, w_hidden),
             eng.projected_space_in(&st, ws_ids[1], w_hidden)
         );
@@ -7319,10 +7293,7 @@ mod hidden_floating_workspace_tests {
             ..Default::default()
         });
         let space = SpaceId::new(1);
-        let mut eng = LayoutEngine::new(&settings, &LayoutSettings {
-            mode: LayoutMode::Bsp,
-            ..Default::default()
-        });
+        let mut eng = LayoutEngine::new(&settings, &LayoutSettings::default());
         let mut st = WindowStore::default();
         eng.workspaces.ensure_visible_spaces(&[space], 1, |_| None);
         let _ = eng.handle_event(
@@ -7332,7 +7303,7 @@ mod hidden_floating_workspace_tests {
         let ws_ids = eng.workspaces.workspace_ids(space);
         assert!(eng.set_workspace_floating(&st, ws_ids[1], true));
         let w_calc = WindowId::new(1, 1);
-        open_with_app_rule(&mut eng, &mut st, space, w_calc, "com.apple.Calculator");
+        let _ = open_with_app_rule(&mut eng, &mut st, space, w_calc, "com.apple.Calculator");
         assert!(!eng.floating_shown(&st, space, w_calc));
 
         // Config reload removes the app rule (mirrors Reactor::apply_config -> process_windows_for_app_rules).
@@ -7368,7 +7339,7 @@ mod hidden_floating_workspace_tests {
         assert!(
             !eng.floating_shown(&st, space, w_calc)
                 && eng.projected_space_in(&st, ws_ids[1], w_calc).is_none(),
-            "removing app rule activated window on hidden floating workspace: is_active={}, projected={:?}",
+            "removing app rule showed a window on a hidden floating workspace: floating_shown={}, projected={:?}",
             eng.floating_shown(&st, space, w_calc),
             eng.projected_space_in(&st, ws_ids[1], w_calc)
         );
@@ -7379,10 +7350,7 @@ mod hidden_floating_workspace_tests {
     fn move_window_to_hidden_floating_workspace_leaves_window_inactive() {
         let settings = VirtualWorkspaceSettings::default();
         let space = SpaceId::new(1);
-        let mut eng = LayoutEngine::new(&settings, &LayoutSettings {
-            mode: LayoutMode::Bsp,
-            ..Default::default()
-        });
+        let mut eng = LayoutEngine::new(&settings, &LayoutSettings::default());
         let mut st = WindowStore::default();
         eng.workspaces.ensure_visible_spaces(&[space], 1, |_| None);
         let _ = eng.handle_event(
@@ -7412,7 +7380,7 @@ mod hidden_floating_workspace_tests {
                 && eng.projected_space_in(&st, ws_ids[1], w1).is_none()
                 && eng.space_with_window(&st, w1).is_none(),
             "MoveWindowToWorkspace(follow=false) to hidden floating workspace marked window active: \
-             is_active={}, projected={:?}, space_with_window={:?}",
+             floating_shown={}, projected={:?}, space_with_window={:?}",
             eng.floating_shown(&st, space, w1),
             eng.projected_space_in(&st, ws_ids[1], w1),
             eng.space_with_window(&st, w1)
@@ -7427,10 +7395,7 @@ mod hidden_floating_workspace_tests {
         let (left, right) = (SpaceId::new(900), SpaceId::new(901));
         let w_hand = WindowId::new(8, 3);
         let session = || {
-            let mut eng = LayoutEngine::new(&settings, &LayoutSettings {
-                mode: LayoutMode::Bsp,
-                ..Default::default()
-            });
+            let mut eng = LayoutEngine::new(&settings, &LayoutSettings::default());
             let mut st = WindowStore::default();
             eng.workspaces.ensure_visible_spaces(&[left, right], 2, |_| None);
             let _ = eng.handle_event(
@@ -7479,11 +7444,7 @@ mod hidden_floating_workspace_tests {
         let (saved_eng, saved_st) = session();
         let checkpoint = saved_eng.serialize_to_string(&saved_st);
         let mut eng = LayoutEngine::deserialize_from_str(&checkpoint).unwrap();
-        eng.finish_loading(&settings, &LayoutSettings {
-            mode: LayoutMode::Bsp,
-            ..Default::default()
-        })
-        .unwrap();
+        eng.finish_loading(&settings, &LayoutSettings::default()).unwrap();
         let mut st = WindowStore::default();
         let live = live_state(w_hand, Some("com.example.App"));
         let (title, size, app_id) = (
@@ -7521,10 +7482,7 @@ mod hidden_floating_workspace_tests {
             ..Default::default()
         });
         let (left, right) = (SpaceId::new(1), SpaceId::new(2));
-        let mut eng = LayoutEngine::new(&settings, &LayoutSettings {
-            mode: LayoutMode::Bsp,
-            ..Default::default()
-        });
+        let mut eng = LayoutEngine::new(&settings, &LayoutSettings::default());
         let mut st = WindowStore::default();
         eng.workspaces.ensure_visible_spaces(&[left, right], 2, |_| None);
         let _ = eng.handle_event(
@@ -7539,7 +7497,7 @@ mod hidden_floating_workspace_tests {
         let ws_r = eng.workspaces.active_workspace(right).unwrap();
         let w_calc = WindowId::new(9, 1);
 
-        open_with_app_rule(&mut eng, &mut st, left, w_calc, "com.apple.Calculator");
+        let _ = open_with_app_rule(&mut eng, &mut st, left, w_calc, "com.apple.Calculator");
         assert!(eng.is_window_floating(w_calc) && st.rule_floating(w_calc));
 
         // User explicitly tiles Calculator via ToggleWindowFloating.
@@ -7565,15 +7523,14 @@ mod hidden_floating_workspace_tests {
         assert!(
             !eng.is_window_floating(w_calc),
             "app-rule float that was tiled by hand before its workspace floated stayed floating \
-             after native move to a tiled workspace (stale rule_floating={})",
-            st.rule_floating(w_calc)
+             after native move to a tiled workspace (floated_by_rule={})",
+            eng.floating.floated_by_rule(w_calc)
         );
     }
 }
 
-// Red team, round 7 (seat B): repros for the round-7 focus findings. Each test fails at d7e244f
-// and passes on origin/main (b8a8cfe), where redteam/r7/repro.sh runs the same text with the
-// floating layout in place of the flag.
+// Directional focus between displays that show floating windows. Upstream's floating layout
+// behaved the same way; these hold the flag to it.
 #[cfg(test)]
 mod focus_crossing_tests {
     use objc2_core_foundation::{CGPoint, CGRect, CGSize};
@@ -7744,11 +7701,10 @@ mod focus_crossing_tests {
 
     /// A display that shows only hand-floated windows (no tile) must not swallow focus.
     ///
-    /// On origin/main `move_focus` towards such a display does not enter it: focus stays on the
-    /// display it is on. At d7e244f focus crosses onto the first hand float there, and from that
-    /// window nothing leads back: Left and Right only cycle through the display's floating
-    /// windows, and Up and Down look for a tile it does not have. The user who held Right for a
-    /// moment cannot get back to the window they came from with `move_focus`.
+    /// `move_focus` towards such a display does not enter it: focus stays on the display it is
+    /// on. Entering it would strand focus there, since from a hand float Left and Right only
+    /// cycle through the display's floating windows, and Up and Down look for a tile it does not
+    /// have.
     #[test]
     fn focus_does_not_get_stuck_on_a_display_that_shows_only_hand_floats() {
         let mut failures = Vec::new();
@@ -7807,9 +7763,6 @@ mod focus_crossing_tests {
     /// there in the direction of travel, and with nothing that way it takes the display's first
     /// window. So Right from the left display lands on the right-hand window when the left-hand
     /// one was focused last, and on the left-hand window (opened first) otherwise.
-    /// At d7e244f the landing window is whichever the hash set of the display's floating windows
-    /// lists first: it ignores which window was focused last, and the same picture gives a
-    /// different answer for different window ids.
     #[test]
     fn crossing_onto_a_floating_display_lands_where_origin_main_landed() {
         let mut failures = Vec::new();

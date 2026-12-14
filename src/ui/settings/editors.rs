@@ -2642,7 +2642,7 @@ workspace_rules = [
         use crate::model::virtual_workspace::WorkspaceStore;
         use crate::sys::screen::SpaceId;
 
-        let doc = ConfigDocument::parse(&format!("[settings]\n[keys]\n[virtual_workspaces]\nmode='global'\ndefault_workspace_count=3\nworkspace_names=['one','two','three']\n{rules}\n")).unwrap();
+        let doc = ConfigDocument::parse(&format!("{WORKSPACES}mode='global'\n{rules}\n")).unwrap();
         let mut draft = doc.source().unwrap();
         edit(&mut draft);
         let wire: ConfigSource =

@@ -4,7 +4,7 @@ use rift_protocol::DirectionalDistance;
 use serde::{Deserialize, Serialize};
 
 use crate::actor::app::{WindowId, pid_t};
-use crate::common::collections::{BTreeExt, BTreeSet, HashMap, HashSet};
+use crate::common::collections::{BTreeExt, BTreeSet, HashMap};
 use crate::layout_engine::Direction;
 use crate::layout_engine::systems::WindowLayoutConstraints;
 
@@ -26,9 +26,9 @@ pub(crate) struct FloatingManager {
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     by_hand: BTreeSet<WindowId>,
     /// Floating windows an app rule floats now. Tiling a window by any path clears it; the app
-    /// rules set it again when they apply.
-    #[serde(skip)]
-    by_rule: HashSet<WindowId>,
+    /// rules set it again when they apply. Saved and loaded like `by_hand`.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    by_rule: BTreeSet<WindowId>,
     /// When each floating window started floating: the order floating windows are listed in.
     #[serde(skip)]
     opened: HashMap<WindowId, u64>,
@@ -51,20 +51,23 @@ impl FloatingManager {
     }
 
     /// Saved floating windows leave the live marker set: they exist as restoration candidates
-    /// until they match a window. Returns them and the ones floated by hand.
-    pub(crate) fn take_persisted_windows(&mut self) -> (BTreeSet<WindowId>, BTreeSet<WindowId>) {
-        let marked = std::mem::take(&mut self.floating_windows);
-        let by_hand = std::mem::take(&mut self.by_hand);
-        self.opened.clear();
-        (marked, by_hand)
+    /// until they match a window. Returns them, the ones floated by hand and the ones an app rule
+    /// floated.
+    pub(crate) fn take_persisted_windows(&mut self) -> [BTreeSet<WindowId>; 3] {
+        [
+            std::mem::take(&mut self.floating_windows),
+            std::mem::take(&mut self.by_hand),
+            std::mem::take(&mut self.by_rule),
+        ]
     }
 
     /// The serialized view of `windows`, which are live and pending floating windows alike, of
-    /// which `by_hand` were floated by hand.
+    /// which `by_hand` were floated by hand and `by_rule` by an app rule.
     pub(crate) fn persisted_view(
         &self,
         windows: impl Iterator<Item = WindowId>,
         by_hand: BTreeSet<WindowId>,
+        by_rule: BTreeSet<WindowId>,
     ) -> Self {
         let floating_windows: BTreeSet<_> = windows.collect();
         Self {
@@ -72,6 +75,7 @@ impl FloatingManager {
                 .last_floating_focus
                 .filter(|focus| floating_windows.contains(focus)),
             by_hand: by_hand.intersection(&floating_windows).copied().collect(),
+            by_rule: by_rule.intersection(&floating_windows).copied().collect(),
             floating_windows,
             ..Self::default()
         }
@@ -108,12 +112,20 @@ impl FloatingManager {
         self.by_hand.contains(&window_id)
     }
 
-    /// A restored window takes its saved hand-float record.
-    pub(crate) fn set_floated_by_hand(&mut self, window_id: WindowId, by_hand: bool) {
-        if by_hand {
-            self.by_hand.insert(window_id);
-        } else {
-            self.by_hand.remove(&window_id);
+    /// A restored window floats for the reasons its saved entry records.
+    pub(crate) fn add_restored_floating(
+        &mut self,
+        window_id: WindowId,
+        by_hand: bool,
+        by_rule: bool,
+    ) {
+        self.add_floating(window_id);
+        for (reasons, holds) in [(&mut self.by_hand, by_hand), (&mut self.by_rule, by_rule)] {
+            if holds {
+                reasons.insert(window_id);
+            } else {
+                reasons.remove(&window_id);
+            }
         }
     }
 
@@ -159,36 +171,33 @@ impl FloatingManager {
         // Identity transfer is replacement, not union. `to` may already have provisional live
         // state while `from` carries restored state. Keeping both lets stale floating/fullscreen
         // flags survive reconciliation and disagree with the restored workspace tree.
-        fn carry<T: Copy>(from: Option<T>, to: WindowId, insert: impl FnOnce(WindowId, T)) {
-            if let Some(value) = from {
-                insert(to, value);
+        for set in [
+            &mut self.floating_windows,
+            &mut self.by_hand,
+            &mut self.by_rule,
+        ] {
+            if set.remove(&from) {
+                set.insert(to);
+            } else {
+                set.remove(&to);
             }
         }
-        let was_floating = self.floating_windows.remove(&from).then_some(());
-        self.floating_windows.remove(&to);
-        carry(was_floating, to, |to, ()| {
-            self.floating_windows.insert(to);
-        });
-        let by_hand = self.by_hand.remove(&from).then_some(());
-        self.by_hand.remove(&to);
-        carry(by_hand, to, |to, ()| {
-            self.by_hand.insert(to);
-        });
-        let by_rule = self.by_rule.remove(&from).then_some(());
-        self.by_rule.remove(&to);
-        carry(by_rule, to, |to, ()| {
-            self.by_rule.insert(to);
-        });
-        let opened = self.opened.remove(&from);
-        self.opened.remove(&to);
-        carry(opened, to, |to, opened| {
-            self.opened.insert(to, opened);
-        });
-        let fullscreen = self.fullscreen_windows.remove(&from);
-        self.fullscreen_windows.remove(&to);
-        carry(fullscreen, to, |to, kind| {
-            self.fullscreen_windows.insert(to, kind);
-        });
+        match self.opened.remove(&from) {
+            Some(opened) => {
+                self.opened.insert(to, opened);
+            }
+            None => {
+                self.opened.remove(&to);
+            }
+        }
+        match self.fullscreen_windows.remove(&from) {
+            Some(kind) => {
+                self.fullscreen_windows.insert(to, kind);
+            }
+            None => {
+                self.fullscreen_windows.remove(&to);
+            }
+        }
 
         if self.last_floating_focus == Some(from) {
             self.last_floating_focus = Some(to);

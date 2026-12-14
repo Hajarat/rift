@@ -195,7 +195,7 @@ impl PersistedLayout {
     /// identity without a fingerprint has no evidence with which to match a live window, and a
     /// fingerprint without a location has nowhere to restore it to: both are dropped here.
     fn resolve_locations(&mut self, positions: FloatingPositionStore) {
-        let (marked, by_hand) = self.floating.take_persisted_windows();
+        let [marked, by_hand, by_rule] = self.floating.take_persisted_windows();
         let windows = &mut self.identities.windows;
         let pending = &mut self.pending;
         for (workspace, window, frame) in positions.into_sorted() {
@@ -207,6 +207,7 @@ impl PersistedLayout {
                     workspace,
                     frame: Some(frame),
                     by_hand: by_hand.contains(&window),
+                    by_rule: by_rule.contains(&window),
                 });
             }
         }
@@ -231,6 +232,7 @@ impl PersistedLayout {
                                 workspace,
                                 frame: None,
                                 by_hand: false,
+                                by_rule: false,
                             });
                             return true;
                         }
@@ -302,14 +304,21 @@ impl LayoutEngine {
             ..PersistedIdentities::default()
         };
         let mut by_hand = crate::common::collections::BTreeSet::new();
+        let mut by_rule = crate::common::collections::BTreeSet::new();
+        let mut reasons = |window, hand: bool, rule: bool| {
+            if hand {
+                by_hand.insert(window);
+            }
+            if rule {
+                by_rule.insert(window);
+            }
+        };
         for (&window, saved) in &self.persistence.pending {
             identities.windows.insert(window, saved.fingerprint.clone());
             if let Some(frame) = saved.frame {
                 floating.store(saved.workspace, window, frame);
             }
-            if saved.by_hand {
-                by_hand.insert(window);
-            }
+            reasons(window, saved.by_hand, saved.by_rule);
         }
         for (window, state) in window_store.iter_windows() {
             // An unassigned window has no restorable location, and tiled windows carry no frame.
@@ -317,9 +326,11 @@ impl LayoutEngine {
                 continue;
             };
             identities.windows.insert(window, WindowFingerprint::of(window, state));
-            if self.floating.floated_by_hand(window) {
-                by_hand.insert(window);
-            }
+            reasons(
+                window,
+                self.floating.floated_by_hand(window),
+                self.floating.floated_by_rule(window),
+            );
             if self.floating.is_floating(window) {
                 // A hidden window's live frame is its parked position, not its placement.
                 let stored = self.floating_positions.get(workspace, window).filter(|_| {
@@ -331,7 +342,11 @@ impl LayoutEngine {
         }
         ron::ser::to_string(&PersistedLayoutRef {
             schema_version: CURRENT_SCHEMA_VERSION,
-            floating: &self.floating.persisted_view(floating.positioned_windows(), by_hand),
+            floating: &self.floating.persisted_view(
+                floating.positioned_windows(),
+                by_hand,
+                by_rule,
+            ),
             floating_positions: &floating,
             workspaces: &self.workspaces,
             space_display_map: &self.space_display_map,

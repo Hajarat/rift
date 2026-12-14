@@ -122,6 +122,8 @@ struct SavedWindow {
     frame: Option<CGRect>,
     /// The user floated it by hand.
     by_hand: bool,
+    /// An app rule floated it.
+    by_rule: bool,
 }
 
 /// Restoration in progress. Live windows are described by `WindowStore` and have no entry here, so

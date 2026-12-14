@@ -143,8 +143,7 @@ pub struct WorkspaceLayoutRule {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[serde_as(as = "Option<serde_with::OneOrMany<_>>")]
     pub display: Option<Vec<String>>,
-    /// Every window of the workspace floats; the layout applies when this is turned off. Last,
-    /// so a rule written positionally keeps `display` third.
+    /// Every window of the workspace floats; the layout applies when this is turned off.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub floating: Option<bool>,
 }

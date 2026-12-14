@@ -1688,7 +1688,7 @@ mod positional_layouts {
 
     #[test]
     fn positional_key_commands_load() {
-        let mut bad = vec![];
+        let mut inputs = vec![];
         for mode in ["bsp", "traditional", "stack", "floating"] {
             for path in ["[keys]", "[keys]\n[binding_modes.resize]"] {
                 for sequence in [false, true] {
@@ -1698,32 +1698,26 @@ mod positional_layouts {
                     } else {
                         cmd
                     };
-                    let text = format!("[settings]\n{path}\n'Alt + 1' = {cmd}\n");
-                    if let Err(e) = Config::parse_validated(&text) {
-                        bad.push(format!("{text}{e}"));
-                    }
+                    inputs.push(format!("[settings]\n{path}\n'Alt + 1' = {cmd}\n"));
                 }
             }
         }
-        assert!(bad.is_empty(), "{}/16 rejected; first: {}", bad.len(), bad[0]);
+        must_load(inputs);
     }
 
     #[test]
     fn positional_workspace_modes_load() {
-        let mut bad = vec![];
+        let mut inputs = vec![];
         for mode in ["bsp", "traditional", "stack", "floating"] {
             for value in [
                 format!("'{mode}'"),
                 format!("{{{mode}=[]}}"),
                 format!("{{{mode}={{}}}}"),
             ] {
-                let text = format!("{PREFIX}workspace_rules = [[0, {value}]]\n");
-                if let Err(e) = Config::parse_validated(&text) {
-                    bad.push(format!("{value}: {e}"));
-                }
+                inputs.push(format!("{PREFIX}workspace_rules = [[0, {value}]]\n"));
             }
         }
-        assert!(bad.is_empty(), "{}/12 rejected; {}", bad.len(), bad.join(""));
+        must_load(inputs);
     }
 
     #[test]
@@ -1842,5 +1836,191 @@ mod positional_layouts {
         )
         .unwrap();
         assert!(!doc.to_string().contains("equalize_nodes"));
+    }
+
+    /// Every layout name, in each spelling, in each way a rule can be written, through each
+    /// kind of edit and a reload. Rules the edit leaves alone keep their text, their order, what
+    /// they read as and their warnings; the edited rule is the only one that changes.
+    #[test]
+    fn untouched_rules_survive_every_edit_and_reload_in_every_representation() {
+        let names = ["traditional", "stack", "floating", "bsp", "master_stack"];
+        let spellings = |name: &str| {
+            [
+                format!("'{name}'"),
+                format!("{{{name}={{}}}}"),
+                format!("{{{name}=[]}}"),
+            ]
+        };
+        // Each rule is (workspace index, workspace name, layout spelling).
+        let inline = |rules: &[(usize, &str, String)]| {
+            let rules: Vec<_> = rules
+                .iter()
+                .map(|(_, name, layout)| format!("  {{workspace='{name}',layout={layout}}},\n"))
+                .collect();
+            format!("workspace_rules = [\n{}]\n", rules.concat())
+        };
+        let positional = |rules: &[(usize, &str, String)]| {
+            let rules: Vec<_> = rules
+                .iter()
+                .map(|(index, _, layout)| format!("  [{index},{layout}],\n"))
+                .collect();
+            format!("workspace_rules = [\n{}]\n", rules.concat())
+        };
+        let tables = |rules: &[(usize, &str, String)]| {
+            rules
+                .iter()
+                .map(|(_, name, layout)| {
+                    format!(
+                        "[[virtual_workspaces.workspace_rules]]\nworkspace='{name}'\nlayout={layout}\n"
+                    )
+                })
+                .collect::<String>()
+        };
+        // Each edit, and where the two untouched rules sit after it.
+        type Edit = fn(&mut ConfigSource);
+        let edits: [(&str, Edit, usize); 5] = [
+            (
+                "change the first rule",
+                |s| s.virtual_workspaces.workspace_rules[0].layout = Some(LayoutMode::MasterStack),
+                1,
+            ),
+            (
+                "delete the first rule",
+                |s| {
+                    s.virtual_workspaces.workspace_rules.remove(0);
+                },
+                0,
+            ),
+            (
+                "add a rule in front",
+                |s| {
+                    s.virtual_workspaces.workspace_rules.insert(0, WorkspaceLayoutRule {
+                        workspace: WorkspaceSelector::Name("two".into()),
+                        layout: Some(LayoutMode::Bsp),
+                        display: None,
+                        floating: None,
+                    })
+                },
+                2,
+            ),
+            (
+                "add a rule at the end",
+                |s| {
+                    s.virtual_workspaces.workspace_rules.push(WorkspaceLayoutRule {
+                        workspace: WorkspaceSelector::Name("two".into()),
+                        layout: Some(LayoutMode::Bsp),
+                        display: None,
+                        floating: None,
+                    })
+                },
+                1,
+            ),
+            (
+                "change an unrelated setting",
+                |s| s.settings.animate = !s.settings.animate,
+                1,
+            ),
+        ];
+        let mut failures = vec![];
+        let mut cases = 0;
+        for first in names {
+            for second in names {
+                for (a, b) in spellings(first).into_iter().zip(spellings(second)) {
+                    // The rule the edits touch, then two rules for one workspace: the
+                    // duplicate-pairing case, which shifts when the first rule goes or one
+                    // comes in front.
+                    let rules = [
+                        (2, "three", "'scrolling'".to_string()),
+                        (0, "one", a.clone()),
+                        (0, "one", b.clone()),
+                    ];
+                    for (form, written, keeps_text) in [
+                        ("inline", inline(&rules), true),
+                        ("positional", positional(&rules), true),
+                        // An array of tables is flattened by any rules edit, as on main.
+                        ("array of tables", tables(&rules), false),
+                    ] {
+                        let text = format!(
+                            "[settings]\nanimate=false\n[keys]\n[virtual_workspaces]\nworkspace_names=['one','two','three']\n{written}"
+                        );
+                        let before = ConfigDocument::parse(&text)
+                            .unwrap_or_else(|e| panic!("{form} does not load: {e}\n{text}"))
+                            .source()
+                            .unwrap()
+                            .virtual_workspaces
+                            .workspace_rules;
+                        let warnings = removed_layout_warnings(&text).len();
+                        for (edit_name, edit, at) in edits {
+                            cases += 1;
+                            let case = format!("{form}, {edit_name}, rules {a} then {b}");
+                            let mut document = ConfigDocument::parse(&text).unwrap();
+                            if let Err(e) = document.update(edit) {
+                                failures.push(format!("{case}: edit refused: {e}"));
+                                continue;
+                            }
+                            let written = document.to_string();
+                            let after = match ConfigDocument::parse(&written) {
+                                Ok(reloaded) => {
+                                    reloaded.source().unwrap().virtual_workspaces.workspace_rules
+                                }
+                                Err(e) => {
+                                    failures
+                                        .push(format!("{case}: does not reload: {e}\n{written}"));
+                                    continue;
+                                }
+                            };
+                            if after.get(at..at + 2) != before.get(1..3) {
+                                failures.push(format!(
+                                    "{case}: the untouched rules read back as {:?}, were {:?}\n{written}",
+                                    after.get(at..at + 2),
+                                    before.get(1..3)
+                                ));
+                            }
+                            if edit_name == "change the first rule"
+                                && after[0].layout != Some(LayoutMode::MasterStack)
+                            {
+                                failures.push(format!("{case}: the edit was lost\n{written}"));
+                            }
+                            if removed_layout_warnings(&written).len() != warnings {
+                                failures.push(format!(
+                                    "{case}: {} warnings after the edit, {warnings} before\n{written}",
+                                    removed_layout_warnings(&written).len()
+                                ));
+                            }
+                            if keeps_text {
+                                let rule_text =
+                                    |(index, name, layout): &(usize, &str, String)| match form {
+                                        "inline" => {
+                                            format!("{{workspace='{name}',layout={layout}}}")
+                                        }
+                                        _ => format!("[{index},{layout}]"),
+                                    };
+                                let (first_at, second_at) = (
+                                    written.find(&rule_text(&rules[1])),
+                                    written.rfind(&rule_text(&rules[2])),
+                                );
+                                let untouched_in_order = match (first_at, second_at) {
+                                    (Some(first_at), Some(second_at)) => {
+                                        a == b || first_at < second_at
+                                    }
+                                    _ => false,
+                                };
+                                if !untouched_in_order {
+                                    failures.push(format!(
+                                        "{case}: an untouched rule lost its text or its place\n{written}"
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "{} of {cases} cases failed; first:\n{}",
+            failures.len(),
+            failures[..failures.len().min(3)].join("\n---\n")
+        );
     }
 }

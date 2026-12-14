@@ -27,15 +27,6 @@ pub(super) enum Translated {
 }
 
 impl Translated {
-    pub(super) const ALL: [Translated; 6] = [
-        Translated::Mode,
-        Translated::FloatingDefault,
-        Translated::Rule,
-        Translated::FloatingRule,
-        Translated::Traditional,
-        Translated::InsertionPoint,
-    ];
-
     /// The warning for a translation the config text cannot place on a line.
     pub(super) fn warning(self) -> &'static str {
         match self {
