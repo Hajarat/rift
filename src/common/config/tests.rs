@@ -1756,4 +1756,91 @@ mod positional_layouts {
         assert!(source.binding_modes.contains_key("nav.edit"));
         assert!(source.binding_modes.contains_key("nav"));
     }
+    fn must_load(examples: Vec<String>) {
+        let rejected: Vec<_> = examples
+            .iter()
+            .filter_map(|input| Config::parse_validated(input).err().map(|e| format!("{input}{e}")))
+            .collect();
+        assert!(rejected.is_empty(), "{}", rejected.join("\n"));
+    }
+
+    #[test]
+    fn rules_in_a_positional_virtual_workspaces_table_load() {
+        let mut inputs = vec![];
+        for mode in ["bsp", "stack", "traditional", "floating"] {
+            for rule in [
+                format!("[0,'{mode}']"),
+                format!("{{workspace='one',layout='{mode}'}}"),
+            ] {
+                inputs.push(format!(
+                    "virtual_workspaces = ['global',true,2,true,true,false,false,false,false,['one','two'],0,false,[],[{rule}]]\n[settings]\n[keys]\n"
+                ));
+            }
+        }
+        must_load(inputs);
+    }
+
+    #[test]
+    fn layout_settings_in_a_positional_settings_table_load() {
+        let mut inputs = vec![];
+        for layout in [
+            "mode='bsp'",
+            "mode='stack'",
+            "mode='traditional'",
+            "mode='floating'",
+            "traditional={equalize_nodes=true}",
+            "stack={window_insertion_point='end_of_tree'}",
+        ] {
+            inputs.push(format!(
+                "settings=[true,0.3,60.0,'linear',false,false,false,false,'top-to-bottom','Fn',true,[],{{{layout}}}]\n[keys]\n"
+            ));
+        }
+        must_load(inputs);
+    }
+
+    #[test]
+    fn a_positional_floating_mode_warns_and_floats_workspaces() {
+        let text = "settings=[true,0.3,60.0,'linear',false,false,false,false,'top-to-bottom','Fn',true,[],{mode='floating'}]\n[keys]\n";
+        assert!(Config::parse(text).unwrap().settings.layout.floating);
+        let warnings = removed_layout_warnings(text);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].starts_with("config: settings.layout.mode = \"floating\""));
+    }
+
+    #[test]
+    fn an_extra_positional_rule_argument_is_rejected() {
+        for name in ["bsp", "stack", "floating"] {
+            let input = format!("{PREFIX}workspace_rules = [[0,'{name}','left',true,false]]\n");
+            assert!(
+                Config::parse_validated(&input).is_err(),
+                "accepted extra position: {input}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_extra_positional_command_argument_is_rejected() {
+        for name in ["bsp", "stack", "floating"] {
+            let input = format!(
+                "[settings]\n[keys]\n'Alt + 1'={{set_workspace_layout=[1,'{name}',false]}}\n"
+            );
+            assert!(
+                Config::parse_validated(&input).is_err(),
+                "accepted extra position: {input}"
+            );
+        }
+    }
+
+    #[test]
+    fn setting_null_removes_an_obsolete_setting() {
+        let mut doc =
+            ConfigDocument::parse("[settings.layout.traditional]\nequalize_nodes=true\n[keys]\n")
+                .unwrap();
+        doc.set(
+            "settings.layout.traditional.equalize_nodes",
+            &serde_json::Value::Null,
+        )
+        .unwrap();
+        assert!(!doc.to_string().contains("equalize_nodes"));
+    }
 }

@@ -132,6 +132,7 @@ impl LayoutEngine {
                 .layout_system
                 .update(WindowChange::Remove(live));
             self.floating.add_floating(live);
+            self.floating.set_floated_by_hand(live, saved.by_hand);
             self.floating_positions.store(saved.workspace, live, frame);
         } else {
             self.floating.remove_floating(live);
@@ -144,7 +145,6 @@ impl LayoutEngine {
     }
 
     pub(super) fn discard_saved_window(&mut self, window: WindowId, saved: SavedWindow) {
-        self.floating.forget_saved_window(window);
         let workspace = &mut self.workspaces[saved.workspace];
         if saved.frame.is_none() {
             workspace.layout_system.update(WindowChange::Remove(window));

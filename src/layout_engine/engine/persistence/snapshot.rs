@@ -195,7 +195,7 @@ impl PersistedLayout {
     /// identity without a fingerprint has no evidence with which to match a live window, and a
     /// fingerprint without a location has nowhere to restore it to: both are dropped here.
     fn resolve_locations(&mut self, positions: FloatingPositionStore) {
-        let marked = self.floating.take_persisted_windows();
+        let (marked, by_hand) = self.floating.take_persisted_windows();
         let windows = &mut self.identities.windows;
         let pending = &mut self.pending;
         for (workspace, window, frame) in positions.into_sorted() {
@@ -206,6 +206,7 @@ impl PersistedLayout {
                     fingerprint: entry.remove(),
                     workspace,
                     frame: Some(frame),
+                    by_hand: by_hand.contains(&window),
                 });
             }
         }
@@ -229,6 +230,7 @@ impl PersistedLayout {
                                 fingerprint,
                                 workspace,
                                 frame: None,
+                                by_hand: false,
                             });
                             return true;
                         }
@@ -299,10 +301,14 @@ impl LayoutEngine {
                 .map(|space| space.get()),
             ..PersistedIdentities::default()
         };
+        let mut by_hand = crate::common::collections::BTreeSet::new();
         for (&window, saved) in &self.persistence.pending {
             identities.windows.insert(window, saved.fingerprint.clone());
             if let Some(frame) = saved.frame {
                 floating.store(saved.workspace, window, frame);
+            }
+            if saved.by_hand {
+                by_hand.insert(window);
             }
         }
         for (window, state) in window_store.iter_windows() {
@@ -311,6 +317,9 @@ impl LayoutEngine {
                 continue;
             };
             identities.windows.insert(window, WindowFingerprint::of(window, state));
+            if self.floating.floated_by_hand(window) {
+                by_hand.insert(window);
+            }
             if self.floating.is_floating(window) {
                 // A hidden window's live frame is its parked position, not its placement.
                 let stored = self.floating_positions.get(workspace, window).filter(|_| {
@@ -322,7 +331,7 @@ impl LayoutEngine {
         }
         ron::ser::to_string(&PersistedLayoutRef {
             schema_version: CURRENT_SCHEMA_VERSION,
-            floating: &self.floating.persisted_view(floating.positioned_windows()),
+            floating: &self.floating.persisted_view(floating.positioned_windows(), by_hand),
             floating_positions: &floating,
             workspaces: &self.workspaces,
             space_display_map: &self.space_display_map,

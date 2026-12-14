@@ -129,9 +129,10 @@ pub struct VirtualWorkspaceSettings {
     pub workspace_rules: Vec<WorkspaceLayoutRule>,
 }
 
+/// Read through `legacy::ConfigRule`, which translates the removed layout names.
 #[serde_with::serde_as]
 #[derive(Serialize, Deserialize, Debug, PartialEq, Clone)]
-#[serde(deny_unknown_fields)]
+#[serde(from = "super::legacy::ConfigRule")]
 pub struct WorkspaceLayoutRule {
     pub workspace: WorkspaceSelector,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1384,7 +1385,7 @@ pub struct LayoutSettings {
     #[setting(ignore)]
     pub base: BaseLayoutSettings,
     /// Layout used by workspaces without their own layout override.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "super::legacy::mode")]
     #[setting(label = "Default layout", choices)]
     pub mode: LayoutMode,
     /// Exit fullscreen on the selected window when moving focus directionally.
@@ -1396,6 +1397,14 @@ pub struct LayoutSettings {
     #[serde(skip)]
     #[setting(ignore)]
     pub floating: bool,
+    /// The removed traditional layout's table: read and ignored.
+    #[serde(
+        default,
+        skip_serializing,
+        deserialize_with = "super::legacy::traditional"
+    )]
+    #[setting(ignore)]
+    pub traditional: (),
     /// BSP layout configuration
     #[serde(default)]
     #[setting(ignore)]
@@ -1658,6 +1667,14 @@ pub enum StackDefaultOrientation {
 #[derive(Serialize, Deserialize, Debug, PartialEq, Clone, ConfigSchema)]
 #[serde(deny_unknown_fields)]
 pub struct StackSettings {
+    /// The removed stack layout's insertion point: read and ignored.
+    #[serde(
+        default,
+        skip_serializing,
+        deserialize_with = "super::legacy::insertion_point"
+    )]
+    #[setting(ignore)]
+    pub window_insertion_point: (),
     /// Stack offset - how much each stacked window is offset (in pixels)
     /// With the enhanced stacking system, this creates meaningful visible edges
     /// for each window in the stack while the focused window remains fully visible.
@@ -1727,6 +1744,7 @@ pub struct GapOverride {
 impl Default for StackSettings {
     fn default() -> Self {
         Self {
+            window_insertion_point: (),
             stack_offset: default_stack_offset(),
             default_orientation: default_stack_orientation(),
         }

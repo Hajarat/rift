@@ -2,6 +2,7 @@
 // Also three layouts (bsp, master_stack, scrolling) and a workspace floating flag.
 //! Source documents are editable; runtime configs contain expanded hotkeys.
 mod document;
+mod legacy;
 mod parse;
 mod schema;
 mod types;

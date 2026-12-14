@@ -2788,4 +2788,41 @@ workspace_rules = [{ workspace = 0, layout = "floating",
             "lost the explicit floating comment:\n{doc}"
         );
     }
+    const WORKSPACES: &str = "[settings]\n[keys]\n[virtual_workspaces]\ndefault_workspace_count=3\nworkspace_names=['one','two','three']\n";
+
+    #[test]
+    fn a_reset_keeps_equal_rules_after_it_in_their_order() {
+        let same = "  # old form\n  { workspace = 1, layout = 'floating' },\n  # positional\n  [1, 'floating'],";
+        let text = format!(
+            "{WORKSPACES}workspace_rules = [\n  {{workspace=0,layout='scrolling'}},\n{same}\n]\n"
+        );
+        let mut doc = ConfigDocument::parse(&text).unwrap();
+        doc.update(|s| set_workspace_layout(s, 0, None)).unwrap();
+        assert!(doc.to_string().contains(same), "{doc}");
+    }
+
+    #[test]
+    fn deleting_the_last_workspace_keeps_the_other_rules_in_order() {
+        let rules = "  {workspace=0,layout='stack'},\n  {workspace=0,layout='traditional'},";
+        let text = format!(
+            "{WORKSPACES}workspace_rules = [\n  {{workspace=2,layout='bsp'}},\n{rules}\n]\n"
+        );
+        let mut doc = ConfigDocument::parse(&text).unwrap();
+        doc.update(|s| s.virtual_workspaces.resize(2)).unwrap();
+        assert!(doc.to_string().contains(rules), "{doc}");
+    }
+
+    #[test]
+    fn a_display_reset_pairs_edited_and_untouched_rules_in_order() {
+        let text = format!(
+            "{WORKSPACES}workspace_rules = [\n  {{workspace=0,display='left'}},\n  {{workspace=0,layout='floating',display='right'}},\n  # keep third\n  {{workspace=0,layout='floating'}},\n]\n"
+        );
+        let mut doc = ConfigDocument::parse(&text).unwrap();
+        doc.update(|s| set_workspace_display(s, 0, vec![])).unwrap();
+        let saved = doc.to_string();
+        assert!(
+            saved.find("floating = true").unwrap() < saved.find("# keep third").unwrap(),
+            "{doc}"
+        );
+    }
 }

@@ -1,3 +1,5 @@
+// Modified in the Hajarat/rift fork, December 2026: three layouts (bsp, master_stack, scrolling) and a workspace floating flag.
+
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
@@ -118,6 +120,8 @@ struct SavedWindow {
     fingerprint: WindowFingerprint,
     workspace: VirtualWorkspaceId,
     frame: Option<CGRect>,
+    /// The user floated it by hand.
+    by_hand: bool,
 }
 
 /// Restoration in progress. Live windows are described by `WindowStore` and have no entry here, so

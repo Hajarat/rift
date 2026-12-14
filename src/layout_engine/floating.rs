@@ -7,7 +7,6 @@ use crate::actor::app::{WindowId, pid_t};
 use crate::common::collections::{BTreeExt, BTreeSet, HashMap, HashSet};
 use crate::layout_engine::Direction;
 use crate::layout_engine::systems::WindowLayoutConstraints;
-use crate::sys::screen::SpaceId;
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum FloatingFullscreenKind {
@@ -18,17 +17,23 @@ pub(crate) enum FloatingFullscreenKind {
 #[derive(Serialize, Deserialize, Default)]
 pub(crate) struct FloatingManager {
     floating_windows: BTreeSet<WindowId>,
-    #[serde(skip)]
-    active_floating_windows: HashMap<SpaceId, HashMap<pid_t, HashSet<WindowId>>>,
     last_floating_focus: Option<WindowId>,
     #[serde(skip)]
     fullscreen_windows: HashMap<WindowId, FloatingFullscreenKind>,
     /// Floating windows the user floated by hand that no floating workspace has laid out since.
-    /// Every other floating window floats for an app rule (the window store says which) or for
-    /// its workspace's flag, so only this one reason is recorded. It is saved with the rest, so
-    /// a restart keeps it.
+    /// Saved with the rest; on loading, each saved window's entry carries it (see
+    /// `take_persisted_windows`), so no saved identity keeps a record here.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     by_hand: BTreeSet<WindowId>,
+    /// Floating windows an app rule floats now. Tiling a window by any path clears it; the app
+    /// rules set it again when they apply.
+    #[serde(skip)]
+    by_rule: HashSet<WindowId>,
+    /// When each floating window started floating: the order floating windows are listed in.
+    #[serde(skip)]
+    opened: HashMap<WindowId, u64>,
+    #[serde(skip)]
+    next_opened: u64,
 }
 
 impl FloatingManager {
@@ -38,37 +43,35 @@ impl FloatingManager {
         self.floating_windows.contains(&window_id)
     }
 
+    /// Every floating window, in the order they started floating.
+    pub(crate) fn windows(&self) -> Vec<WindowId> {
+        let mut windows: Vec<_> = self.floating_windows.iter().copied().collect();
+        windows.sort_by_key(|window| self.opened.get(window).copied().unwrap_or_default());
+        windows
+    }
+
     /// Saved floating windows leave the live marker set: they exist as restoration candidates
-    /// until they match a window.
-    /// The hand-float record stays, keyed by the saved identities, until each is matched to a
-    /// live window or discarded.
-    pub(crate) fn take_persisted_windows(&mut self) -> BTreeSet<WindowId> {
+    /// until they match a window. Returns them and the ones floated by hand.
+    pub(crate) fn take_persisted_windows(&mut self) -> (BTreeSet<WindowId>, BTreeSet<WindowId>) {
         let marked = std::mem::take(&mut self.floating_windows);
-        self.by_hand.retain(|window| marked.contains(window));
-        marked
+        let by_hand = std::mem::take(&mut self.by_hand);
+        self.opened.clear();
+        (marked, by_hand)
     }
 
-    /// A saved window that matched no live window leaves no hand-float record behind, unless a
-    /// live window that floats shares its identity.
-    pub(crate) fn forget_saved_window(&mut self, window_id: WindowId) {
-        if !self.floating_windows.contains(&window_id) {
-            self.by_hand.remove(&window_id);
-        }
-    }
-
-    /// The serialized view of `windows`, which are live and pending floating windows alike.
-    pub(crate) fn persisted_view(&self, windows: impl Iterator<Item = WindowId>) -> Self {
+    /// The serialized view of `windows`, which are live and pending floating windows alike, of
+    /// which `by_hand` were floated by hand.
+    pub(crate) fn persisted_view(
+        &self,
+        windows: impl Iterator<Item = WindowId>,
+        by_hand: BTreeSet<WindowId>,
+    ) -> Self {
         let floating_windows: BTreeSet<_> = windows.collect();
         Self {
             last_floating_focus: self
                 .last_floating_focus
                 .filter(|focus| floating_windows.contains(focus)),
-            by_hand: self
-                .by_hand
-                .iter()
-                .copied()
-                .filter(|window| floating_windows.contains(window))
-                .collect(),
+            by_hand: by_hand.intersection(&floating_windows).copied().collect(),
             floating_windows,
             ..Self::default()
         }
@@ -76,17 +79,28 @@ impl FloatingManager {
 
     pub(crate) fn add_floating(&mut self, window_id: WindowId) {
         self.floating_windows.insert(window_id);
+        if !self.opened.contains_key(&window_id) {
+            self.next_opened += 1;
+            self.opened.insert(window_id, self.next_opened);
+        }
     }
 
     /// The user floats a window with toggle_window_floating.
     pub(crate) fn add_floating_by_hand(&mut self, window_id: WindowId) {
-        self.floating_windows.insert(window_id);
+        self.add_floating(window_id);
         self.by_hand.insert(window_id);
     }
 
-    /// A floating workspace lays the window out, so from now on it floats for the flag.
+    /// An app rule floats the window.
+    pub(crate) fn add_floating_by_rule(&mut self, window_id: WindowId) {
+        self.add_floating(window_id);
+        self.by_rule.insert(window_id);
+    }
+
+    /// A floating workspace lays the window out, so from now on it floats for the flag, unless
+    /// an app rule floats it as well.
     pub(crate) fn add_floating_for_flag(&mut self, window_id: WindowId) {
-        self.floating_windows.insert(window_id);
+        self.add_floating(window_id);
         self.by_hand.remove(&window_id);
     }
 
@@ -94,11 +108,25 @@ impl FloatingManager {
         self.by_hand.contains(&window_id)
     }
 
+    /// A restored window takes its saved hand-float record.
+    pub(crate) fn set_floated_by_hand(&mut self, window_id: WindowId, by_hand: bool) {
+        if by_hand {
+            self.by_hand.insert(window_id);
+        } else {
+            self.by_hand.remove(&window_id);
+        }
+    }
+
+    pub(crate) fn floated_by_rule(&self, window_id: WindowId) -> bool {
+        self.by_rule.contains(&window_id)
+    }
+
     pub(crate) fn remove_floating(&mut self, window_id: WindowId) {
         self.floating_windows.remove(&window_id);
         self.by_hand.remove(&window_id);
+        self.by_rule.remove(&window_id);
+        self.opened.remove(&window_id);
         self.fullscreen_windows.remove(&window_id);
-        self.remove_active_entries(window_id);
         if self.last_floating_focus == Some(window_id) {
             self.last_floating_focus = None;
         }
@@ -123,30 +151,6 @@ impl FloatingManager {
         self.fullscreen_windows.get(&window_id).copied()
     }
 
-    pub(crate) fn add_active(&mut self, space: SpaceId, pid: pid_t, wid: WindowId) {
-        self.active_floating_windows
-            .entry(space)
-            .or_default()
-            .entry(pid)
-            .or_default()
-            .insert(wid);
-    }
-
-    pub(crate) fn remove_active(&mut self, space: SpaceId, pid: pid_t, wid: WindowId) {
-        if let Some(space_map) = self.active_floating_windows.get_mut(&space) {
-            if let Some(app_set) = space_map.get_mut(&pid) {
-                app_set.remove(&wid);
-                if app_set.is_empty() {
-                    space_map.remove(&pid);
-                }
-            }
-        }
-    }
-
-    pub(crate) fn remove_active_for_window(&mut self, window_id: WindowId) {
-        self.remove_active_entries(window_id);
-    }
-
     pub(crate) fn transfer_window_identity(&mut self, from: WindowId, to: WindowId) {
         if from == to {
             return;
@@ -155,55 +159,40 @@ impl FloatingManager {
         // Identity transfer is replacement, not union. `to` may already have provisional live
         // state while `from` carries restored state. Keeping both lets stale floating/fullscreen
         // flags survive reconciliation and disagree with the restored workspace tree.
-        let was_floating = self.floating_windows.remove(&from);
+        fn carry<T: Copy>(from: Option<T>, to: WindowId, insert: impl FnOnce(WindowId, T)) {
+            if let Some(value) = from {
+                insert(to, value);
+            }
+        }
+        let was_floating = self.floating_windows.remove(&from).then_some(());
         self.floating_windows.remove(&to);
-        if was_floating {
+        carry(was_floating, to, |to, ()| {
             self.floating_windows.insert(to);
-        }
-        let by_hand = self.by_hand.remove(&from);
+        });
+        let by_hand = self.by_hand.remove(&from).then_some(());
         self.by_hand.remove(&to);
-        if by_hand {
+        carry(by_hand, to, |to, ()| {
             self.by_hand.insert(to);
-        }
-
+        });
+        let by_rule = self.by_rule.remove(&from).then_some(());
+        self.by_rule.remove(&to);
+        carry(by_rule, to, |to, ()| {
+            self.by_rule.insert(to);
+        });
+        let opened = self.opened.remove(&from);
+        self.opened.remove(&to);
+        carry(opened, to, |to, opened| {
+            self.opened.insert(to, opened);
+        });
         let fullscreen = self.fullscreen_windows.remove(&from);
         self.fullscreen_windows.remove(&to);
-        if let Some(k) = fullscreen {
-            self.fullscreen_windows.insert(to, k);
-        }
-
-        let active_spaces: Vec<_> = self
-            .active_floating_windows
-            .iter()
-            .filter_map(|(space, apps)| {
-                apps.get(&from.pid)
-                    .is_some_and(|windows| windows.contains(&from))
-                    .then_some(*space)
-            })
-            .collect();
-        self.remove_active_entries(from);
-        self.remove_active_entries(to);
-        for space in active_spaces {
-            self.add_active(space, to.pid, to);
-        }
+        carry(fullscreen, to, |to, kind| {
+            self.fullscreen_windows.insert(to, kind);
+        });
 
         if self.last_floating_focus == Some(from) {
             self.last_floating_focus = Some(to);
         }
-    }
-
-    pub(crate) fn active_windows(&self, space: SpaceId) -> impl Iterator<Item = WindowId> + '_ {
-        self.active_floating_windows
-            .get(&space)
-            .into_iter()
-            .flat_map(|apps| apps.values().flatten().copied())
-    }
-
-    pub(crate) fn is_active(&self, space: SpaceId, window: WindowId) -> bool {
-        self.active_floating_windows
-            .get(&space)
-            .and_then(|apps| apps.get(&window.pid))
-            .is_some_and(|windows| windows.contains(&window))
     }
 
     pub(crate) fn set_last_focus(&mut self, wid: Option<WindowId>) {
@@ -215,58 +204,13 @@ impl FloatingManager {
     pub(crate) fn remove_all_for_pid(&mut self, pid: pid_t) {
         let _ = self.floating_windows.remove_all_for_pid(pid);
         self.by_hand.retain(|w| w.pid != pid);
-
+        self.by_rule.retain(|w| w.pid != pid);
+        self.opened.retain(|w, _| w.pid != pid);
         self.fullscreen_windows.retain(|w, _| w.pid != pid);
-
-        for space_map in self.active_floating_windows.values_mut() {
-            space_map.remove(&pid);
-        }
 
         if let Some(focus) = self.last_floating_focus {
             if focus.pid == pid {
                 self.last_floating_focus = None;
-            }
-        }
-    }
-
-    pub(crate) fn rebuild_active_for_workspace(
-        &mut self,
-        space: SpaceId,
-        windows_in_workspace: Vec<WindowId>,
-    ) {
-        let space_map = self.active_floating_windows.entry(space).or_default();
-        space_map.clear();
-        for wid in windows_in_workspace.into_iter().filter(|&w| self.floating_windows.contains(&w))
-        {
-            space_map.entry(wid.pid).or_default().insert(wid);
-        }
-    }
-
-    pub(crate) fn remap_space(&mut self, old_space: SpaceId, new_space: SpaceId) {
-        if old_space == new_space {
-            return;
-        }
-
-        let mut merged = self.active_floating_windows.remove(&new_space).unwrap_or_default();
-
-        if let Some(old) = self.active_floating_windows.remove(&old_space) {
-            for (pid, windows) in old {
-                merged.entry(pid).or_default().extend(windows);
-            }
-        }
-
-        if !merged.is_empty() {
-            self.active_floating_windows.insert(new_space, merged);
-        }
-    }
-
-    fn remove_active_entries(&mut self, window_id: WindowId) {
-        for space_map in self.active_floating_windows.values_mut() {
-            if let Some(app_set) = space_map.get_mut(&window_id.pid) {
-                app_set.remove(&window_id);
-                if app_set.is_empty() {
-                    space_map.remove(&window_id.pid);
-                }
             }
         }
     }
@@ -309,14 +253,9 @@ pub(crate) fn directional_window(
             continue;
         }
         let distance = along * along + across * across;
-        // Equal candidates (windows sharing a frame) go to the lowest window id, not to
-        // whichever the caller listed first.
-        if best.is_none_or(|(best_window, outside, previous)| {
-            (!overlaps)
-                .cmp(&outside)
-                .then(distance.total_cmp(&previous))
-                .then(window.cmp(&best_window))
-                .is_lt()
+        // Equal candidates go to the one listed first.
+        if best.is_none_or(|(_, outside, previous)| {
+            (!overlaps).cmp(&outside).then(distance.total_cmp(&previous)).is_lt()
         }) {
             best = Some((window, !overlaps, distance));
         }
@@ -508,17 +447,14 @@ mod tests {
         let mut floating = FloatingManager::new();
         let restored_tiled = WindowId::new(1, 1);
         let provisional_live = WindowId::new(2, 2);
-        let space = SpaceId::new(3);
 
         floating.add_floating(provisional_live);
         floating.set_fullscreen(provisional_live, Some(FloatingFullscreenKind::Full));
-        floating.add_active(space, provisional_live.pid, provisional_live);
 
         floating.transfer_window_identity(restored_tiled, provisional_live);
 
         assert!(!floating.is_floating(provisional_live));
         assert_eq!(floating.fullscreen_kind(provisional_live), None);
-        assert!(!floating.is_active(space, provisional_live));
     }
 
     #[test]

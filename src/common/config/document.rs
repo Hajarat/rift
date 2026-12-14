@@ -242,12 +242,29 @@ fn patch(
             {
                 matched.resize(new_values.len(), None);
                 let mut used = vec![false; values.len()];
-                // Rules the edit leaves alone keep their own text: pair each with an equal old
-                // rule, at the same place first.
-                for (index, new) in new_values.iter().enumerate() {
-                    if values.get(index) == Some(new) {
-                        matched[index] = Some(index);
-                        used[index] = true;
+                // Rules the edit leaves alone keep their own text. Pair equal rules in order (a
+                // longest common run, its pairs taken from the end, so that removing one of two
+                // equal rules keeps the other's text where it was), then any other equal rule.
+                let mut common = vec![vec![0usize; new_values.len() + 1]; values.len() + 1];
+                for (i, old) in values.iter().enumerate() {
+                    for (j, new) in new_values.iter().enumerate() {
+                        common[i + 1][j + 1] = if old == new {
+                            common[i][j] + 1
+                        } else {
+                            common[i][j + 1].max(common[i + 1][j])
+                        };
+                    }
+                }
+                let (mut i, mut j) = (values.len(), new_values.len());
+                while i > 0 && j > 0 {
+                    if values[i - 1] == new_values[j - 1] {
+                        matched[j - 1] = Some(i - 1);
+                        used[i - 1] = true;
+                        (i, j) = (i - 1, j - 1);
+                    } else if common[i - 1][j] >= common[i][j - 1] {
+                        i -= 1;
+                    } else {
+                        j -= 1;
                     }
                 }
                 for (index, new) in new_values.iter().enumerate() {
