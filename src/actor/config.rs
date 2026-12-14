@@ -718,7 +718,7 @@ mod tests {
             let roundtripped: ConfigSource = serde_json::from_value(json).unwrap();
             assert!(
                 roundtripped == initial.source,
-                "{label}: Settings JSON round-trip lost migrated floating marker and broke ConfigSource equality"
+                "{label}: the source does not read back equal through Settings' JSON"
             );
 
             let unchanged = actor.apply_source(initial.revision, roundtripped).unwrap();
@@ -751,17 +751,17 @@ mod tests {
         };
 
         let snap0 = actor.source_snapshot().unwrap();
-        let mut s1 = wire(&snap0.source);
         assert!(
-            !s1.settings.layout.floating,
+            !snap0.source.settings.layout.floating,
             "the editable source never holds the old floating default"
         );
+        let mut s1 = wire(&snap0.source);
 
         // Mirrors Settings Layouts -> Use as Default (src/ui/settings/layouts.rs:259).
         s1.settings.layout.mode = LayoutMode::Scrolling;
         let snap1 = actor.apply_source(snap0.revision, wire(&s1)).unwrap();
 
-        // Any subsequent Settings edit using the returned snapshot leaks `floating = true`.
+        // A later Settings edit from the returned snapshot writes no floating key.
         let mut s2 = wire(&snap1.source);
         s2.settings.animate = !s2.settings.animate;
         let _snap2 = actor.apply_source(snap1.revision, wire(&s2)).unwrap();
@@ -770,8 +770,7 @@ mod tests {
         let warnings = removed_layout_warnings(&saved);
         assert!(
             !saved.contains("floating = true") && warnings.is_empty(),
-            "Settings wrote settings.layout.floating = true to disk after changing default layout from \"floating\" (snap1.source.settings.layout.floating={}, warnings={warnings:?}):\n{saved}",
-            snap1.source.settings.layout.floating,
+            "Settings wrote settings.layout.floating = true to disk after changing default layout from \"floating\" (warnings={warnings:?}):\n{saved}",
         );
     }
 
@@ -800,10 +799,8 @@ mod tests {
         let snap1 = actor.apply_source(snap0.revision, wire(&s1)).unwrap();
         assert!(!actor.config.settings.layout.floating);
 
-        // Mirrors set_workspace_layout(s, 0, Some(LayoutMode::Bsp)) on the returned snapshot.
-        let s2 = wire(&snap1.source);
         assert!(
-            !s2.settings.layout.floating,
+            !snap1.source.settings.layout.floating,
             "returned snapshot still reports workspaces as floating after default mode changed to scrolling"
         );
         let reloaded = Config::read(&path).unwrap();

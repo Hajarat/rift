@@ -292,7 +292,6 @@ fn patch(
                     {
                         updated.remove("layout");
                         updated.remove("floating");
-                        before.remove("layout");
                         before.remove("floating");
                     }
                     patch(

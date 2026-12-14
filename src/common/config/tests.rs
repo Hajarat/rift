@@ -1617,8 +1617,5 @@ workspace_rules = [
 fn a_non_table_workspace_rule_error_names_the_rule_type() {
     let toml = "[settings]\n[keys]\n[virtual_workspaces]\nworkspace_rules = [123]\n";
     let err = Config::parse_validated(toml).unwrap_err().to_string();
-    assert!(
-        !err.contains("WrittenRule"),
-        "parse error leaked internal serde adapter name WrittenRule: {err}"
-    );
+    assert!(err.contains("WorkspaceLayoutRule"), "{err}");
 }

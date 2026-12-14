@@ -2461,9 +2461,8 @@ workspace_rules = [
 
     #[test]
     fn clearing_a_layout_to_default_in_a_migrated_floating_config_removes_the_rule() {
-        // Case A: default mode = "floating" with a tiled override for workspace "one".
-        // Selecting Default for workspace "one"'s layout in Settings must remove the override
-        // so workspace "one" follows the default, not leave `{ workspace = "one", floating = false }`.
+        // Case A: default mode = "floating" with a layout rule for workspace "one". Selecting
+        // Default for its layout in Settings removes the rule, so "one" follows the defaults.
         let mut default_floating = ConfigDocument::parse(
             r#"[settings.layout]
 mode = "floating"
@@ -2480,10 +2479,10 @@ workspace_rules = [
         default_floating.update(|s| set_workspace_layout(s, 0, None)).unwrap();
         assert!(
             default_floating.source().unwrap().virtual_workspaces.workspace_rules.is_empty(),
-            "clearing layout to Default left a synthetic floating = false rule:\n{default_floating}"
+            "clearing layout to Default left a rule behind:\n{default_floating}"
         );
 
-        // Case B: mode = "bsp" with a legacy floating rule for "three" and a tiled rule for "one".
+        // Case B: mode = "bsp" with an old floating rule for "three" and a layout rule for "one".
         // Clearing "one"'s layout to Default must delete "one"'s rule, leaving only "three".
         let mut rule_floating = ConfigDocument::parse(
             r#"[settings.layout]
@@ -2504,7 +2503,7 @@ workspace_rules = [
         assert_eq!(
             rules.len(),
             1,
-            "clearing workspace \"one\"'s layout to Default left a bogus floating = false rule:\n{rule_floating}"
+            "clearing workspace \"one\"'s layout to Default left more than \"three\"'s rule:\n{rule_floating}"
         );
         assert_eq!(rules[0].workspace, WorkspaceSelector::Name("three".into()));
     }
@@ -2595,7 +2594,7 @@ workspace_rules = [
         let roundtripped: ConfigSource = serde_json::from_value(json).unwrap();
         assert!(
             roundtripped == source,
-            "set_workspace_layout left stale from_floating_layout = true on a rule with layout = Some(Scrolling), breaking ConfigSource JSON round-trip equality (orig={:?}, rt={:?})",
+            "after picking a layout the source does not read back equal through JSON (orig={:?}, rt={:?})",
             source.virtual_workspaces.workspace_rules,
             roundtripped.virtual_workspaces.workspace_rules,
         );
