@@ -9479,7 +9479,7 @@ mod verify_11_focus_repros {
     /// Windows that arrive on a floating workspace without taking focus tile, once the flag
     /// goes off, where origin/main's floating layout had them: each after the one before it.
     #[test]
-    #[ignore = "verify-11 blocker 7, scrolling send scene: a decision for Hassan (decisions log, Round 12)"]
+    #[ignore = "a decision for Hassan: where windows sent to a hidden floating workspace tile in scrolling"]
     fn windows_arriving_without_focus_tile_in_the_order_origin_main_did() {
         let failures = arrival_order_failures();
         assert!(

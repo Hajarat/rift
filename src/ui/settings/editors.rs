@@ -3503,7 +3503,7 @@ workspace_rules = [{ workspace = 0, layout = "floating",
 
         /// Resetting and setting a display leaves an untouched middle rule in place.
         #[test]
-        #[ignore = "a decision for Hassan: compound Settings edits that make an edited rule equal to an untouched one (decisions log, Round 12)"]
+        #[ignore = "a decision for Hassan: whether a Settings save carries each rule's identity"]
         fn reset_display_keeps_middle() {
             let text = format!(
                 "{PREFIX}workspace_rules=[\n  {{workspace=0,layout='bsp',display='left'}},\n  {{workspace=0,layout='scrolling',display='right'}},\n  # third, untouched\n  {{workspace=0,layout='traditional'}},\n  {{workspace=0,layout='scrolling'}},\n]\n"
@@ -3934,7 +3934,7 @@ workspace_rules = [{ workspace = 0, layout = "floating",
 
         /// Two keymaps renamed in one save keep their own removed layout names.
         #[test]
-        #[ignore = "verify-12 blockers 1-2, two renamed keymaps whose bindings read the same: a decision for Hassan (decision 2)"]
+        #[ignore = "a decision for Hassan: whether a Settings save carries each keymap's identity"]
         fn two_renamed_keymaps_keep_their_own_removed_names() {
             let text = "[settings]\n[keys]\n[binding_modes.nav]\n'Alt + 1'={set_workspace_layout={mode='stack'}} # nav\n[binding_modes.edit]\n'Alt + 1'={set_workspace_layout={mode='traditional'}} # edit\n";
             let saved = save(text, |s| {
