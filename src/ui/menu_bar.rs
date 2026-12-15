@@ -1,5 +1,6 @@
 // Modified in the Hajarat/rift fork, December 2026: an About item in place of the upstream
 // links and sponsor item; reasons on its allow attributes, for the lint gates.
+// Also three layouts (bsp, master_stack, scrolling) and a workspace floating flag.
 // many ideas for how this works were taken from https://github.com/xiamaz/YabaiIndicator
 use std::borrow::Cow;
 use std::cell::RefCell;
@@ -64,6 +65,7 @@ const FONT_SIZE: f64 = 11.0;
 #[derive(Debug, Clone)]
 pub enum MenuAction {
     SetLayout(LayoutMode),
+    ToggleWorkspaceFloating,
     ToggleSpaceActivated,
     NextWorkspace,
     PrevWorkspace,
@@ -90,6 +92,7 @@ pub struct MenuIcon {
     _menu: Rc<Menu>,
     menu_handler: Rc<MenuActionHandler>,
     layout_items: Vec<(LayoutMode, Retained<NSMenuItem>)>,
+    floating_item: Retained<NSMenuItem>,
     workspace_item: Retained<NSMenuItem>,
     workspace_submenu: Rc<Menu>,
     workspace_items: Vec<WorkspaceMenuItem>,
@@ -147,6 +150,7 @@ impl MenuIcon {
             _menu: built.menu,
             menu_handler,
             layout_items: built.layout_items,
+            floating_item: built.floating_item,
             workspace_item: built.workspace_item,
             workspace_submenu: built.workspace_submenu,
             workspace_items: Vec::new(),
@@ -249,6 +253,10 @@ impl MenuIcon {
         for (mode, item) in &self.layout_items {
             set_menu_item_checked(item, active_layout == Some(*mode));
         }
+        set_menu_item_checked(
+            &self.floating_item,
+            active.is_some_and(|workspace| workspace.floating),
+        );
         for workspace in &self.workspace_items {
             set_menu_item_checked(&workspace.item, active_id == Some(workspace.identity.as_str()));
         }
@@ -647,10 +655,7 @@ fn as_any_object<T: Message>(obj: &T) -> &AnyObject {
 
 fn layout_title(mode: &LayoutMode) -> &'static str {
     match mode {
-        LayoutMode::Traditional => "Traditional",
         LayoutMode::Bsp => "BSP",
-        LayoutMode::Floating => "Floating",
-        LayoutMode::Stack => "Stack",
         LayoutMode::MasterStack => "Master Stack",
         LayoutMode::Scrolling => "Scrolling",
     }
@@ -789,6 +794,7 @@ fn layout_library_files_in(directory: &Path) -> Vec<(String, PathBuf)> {
 struct BuiltStatusMenu {
     menu: Rc<Menu>,
     layout_items: Vec<(LayoutMode, Retained<NSMenuItem>)>,
+    floating_item: Retained<NSMenuItem>,
     workspace_item: Retained<NSMenuItem>,
     workspace_submenu: Rc<Menu>,
     next_workspace_item: Retained<NSMenuItem>,
@@ -842,20 +848,14 @@ fn build_static_menu(mtm: MainThreadMarker, handler: &Rc<MenuActionHandler>) -> 
     workspace_item.setEnabled(false);
 
     let (_, layout_submenu) = add_submenu(&menu, mtm, "Layout");
-    let mut layout_items = Vec::with_capacity(5);
+    let mut layout_items = Vec::with_capacity(3);
     for mode in [
-        LayoutMode::Traditional,
         LayoutMode::Bsp,
-        LayoutMode::Floating,
-        LayoutMode::Stack,
         LayoutMode::MasterStack,
         LayoutMode::Scrolling,
     ] {
         let action = match mode {
-            LayoutMode::Traditional => MenuActionHandler::on_set_layout_traditional,
             LayoutMode::Bsp => MenuActionHandler::on_set_layout_bsp,
-            LayoutMode::Floating => MenuActionHandler::on_set_layout_floating,
-            LayoutMode::Stack => MenuActionHandler::on_set_layout_stack,
             LayoutMode::MasterStack => MenuActionHandler::on_set_layout_master_stack,
             LayoutMode::Scrolling => MenuActionHandler::on_set_layout_scrolling,
         };
@@ -863,6 +863,15 @@ fn build_static_menu(mtm: MainThreadMarker, handler: &Rc<MenuActionHandler>) -> 
         set_menu_item_checked(&item, false);
         layout_items.push((mode, item));
     }
+    add_separator(&layout_submenu);
+    let floating_item = add_action_item(
+        &layout_submenu,
+        mtm,
+        handler,
+        "Floating",
+        MenuActionHandler::on_toggle_workspace_floating,
+    );
+    set_menu_item_checked(&floating_item, false);
 
     let (_, saved_layouts_menu) = add_submenu(&menu, mtm, "Saved Layouts");
     add_action_item(
@@ -924,6 +933,7 @@ fn build_static_menu(mtm: MainThreadMarker, handler: &Rc<MenuActionHandler>) -> 
     BuiltStatusMenu {
         menu,
         layout_items,
+        floating_item,
         workspace_item,
         workspace_submenu,
         next_workspace_item,
@@ -1161,20 +1171,12 @@ impl MenuActionHandler {
 }
 
 impl MenuActionHandler {
-    fn on_set_layout_traditional(&self, _sender: Option<&NSMenuItem>) {
-        self.emit(MenuAction::SetLayout(LayoutMode::Traditional));
-    }
-
     fn on_set_layout_bsp(&self, _sender: Option<&NSMenuItem>) {
         self.emit(MenuAction::SetLayout(LayoutMode::Bsp));
     }
 
-    fn on_set_layout_floating(&self, _sender: Option<&NSMenuItem>) {
-        self.emit(MenuAction::SetLayout(LayoutMode::Floating));
-    }
-
-    fn on_set_layout_stack(&self, _sender: Option<&NSMenuItem>) {
-        self.emit(MenuAction::SetLayout(LayoutMode::Stack));
+    fn on_toggle_workspace_floating(&self, _sender: Option<&NSMenuItem>) {
+        self.emit(MenuAction::ToggleWorkspaceFloating);
     }
 
     fn on_set_layout_master_stack(&self, _sender: Option<&NSMenuItem>) {
@@ -1297,6 +1299,7 @@ mod layout_library_tests {
             index,
             name: name.to_owned(),
             layout_mode: layout.to_owned(),
+            floating: false,
             is_active: active,
             window_count: 0,
             windows: Vec::new(),
@@ -1737,6 +1740,7 @@ impl MenuBarPreview {
             index: i,
             name: name.into(),
             layout_mode: "bsp".into(),
+            floating: false,
             is_active: i == 1,
             window_count: windows.len(),
             windows,
@@ -1764,6 +1768,7 @@ impl MenuBarPreview {
                         index: 0,
                         name: "Mail".into(),
                         layout_mode: "bsp".into(),
+                        floating: false,
                         is_active: true,
                         window_count: 1,
                         windows: vec![frame(0.0, 0.0, 1200.0, 800.0)],

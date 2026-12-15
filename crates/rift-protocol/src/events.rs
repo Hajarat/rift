@@ -1,3 +1,4 @@
+// Modified in the Hajarat/rift fork, December 2026: three layouts (bsp, master_stack, scrolling) and a workspace floating flag.
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
@@ -250,7 +251,8 @@ mod tests {
                 space_id: 42,
                 workspace_id: 2,
                 is_active_workspace: true,
-                mode: "traditional".into(),
+                mode: "bsp".into(),
+                floating: false,
                 floating_windows: Vec::new(),
                 tiled_windows: Vec::new(),
                 focused_window: None,
@@ -289,7 +291,8 @@ mod tests {
                     "space_id": 42,
                     "workspace_id": 2,
                     "is_active_workspace": true,
-                    "mode": "traditional",
+                    "mode": "bsp",
+                    "floating": false,
                     "floating_windows": [],
                     "tiled_windows": [],
                     "focused_window": null,

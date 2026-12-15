@@ -1,10 +1,13 @@
 // Modified in the Hajarat/rift fork, December 2026: load_any, the entry point of the config fuzz target.
+// Also three layouts (bsp, master_stack, scrolling) and a workspace floating flag.
 //! Source documents are editable; runtime configs contain expanded hotkeys.
 mod document;
+mod legacy;
 mod parse;
 mod schema;
 mod types;
 pub use document::ConfigDocument;
+pub use parse::removed_layout_warnings;
 pub use schema::*;
 pub use types::*;
 
@@ -18,5 +21,7 @@ pub fn load_any(text: &str) {
     }
     let _ = ConfigDocument::load(text);
 }
+#[cfg(test)]
+mod roundtrip_tests;
 #[cfg(test)]
 mod tests;

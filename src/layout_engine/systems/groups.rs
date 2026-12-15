@@ -1,3 +1,4 @@
+// Modified in the Hajarat/rift fork, December 2026: three layouts (bsp, master_stack, scrolling) and a workspace floating flag.
 use std::ops::ControlFlow;
 
 use objc2_core_foundation::CGRect;
@@ -7,32 +8,11 @@ use slotmap::Key;
 use super::{EditResult, Focus, FocusResult, WindowQuery};
 use crate::actor::app::{WindowId, pid_t};
 use crate::common::collections::HashSet;
-use crate::layout_engine::utils::compute_tiling_area;
-use crate::layout_engine::{Direction, LayoutId, LayoutKind, Orientation};
+use crate::layout_engine::{Direction, LayoutId, LayoutKind};
 use crate::model::selection::*;
 use crate::model::tree::{
     LayoutInfo, NodeId, NodeMap, Placement, Tree, WindowIndex, WindowNodeInfo, WindowNodeInfoVec,
 };
-
-fn perpendicular(orientation: Orientation) -> Orientation {
-    match orientation {
-        Orientation::Horizontal => Orientation::Vertical,
-        Orientation::Vertical => Orientation::Horizontal,
-    }
-}
-
-fn group_orientation(
-    base: Orientation,
-    configured: crate::common::config::StackDefaultOrientation,
-) -> Orientation {
-    use crate::common::config::StackDefaultOrientation::*;
-    match configured {
-        Same => base,
-        Perpendicular => perpendicular(base),
-        Horizontal => Orientation::Horizontal,
-        Vertical => Orientation::Vertical,
-    }
-}
 
 /// The forest owns roots. The saved tuple retains compatibility with named root guards.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
@@ -282,38 +262,6 @@ impl GroupLayouts {
         }
     }
 
-    pub(super) fn toggle_orientation(&mut self, layout: LayoutId) -> EditResult {
-        if !self.inactive.is_empty() && self.find_best_focus_target(self.root(layout)).is_none() {
-            return EditResult::Unchanged;
-        }
-        use crate::layout_engine::LayoutKind;
-
-        let map = self.map();
-        let selection_node = self.selection(layout);
-
-        let target_node = match selection_node.parent(map) {
-            Some(p) => p,
-            None => self.root(layout),
-        };
-
-        let current_kind = self.layout(target_node);
-
-        if current_kind.is_group() {
-            return EditResult::Unchanged;
-        }
-
-        let new_kind = match current_kind {
-            LayoutKind::Horizontal => LayoutKind::Vertical,
-            LayoutKind::Vertical => LayoutKind::Horizontal,
-            other => other,
-        };
-
-        // Split weights are axis-independent. Rotating a container should preserve the
-        // user's ratios; `rebalance` is the explicit operation that resets them.
-        self.set_layout(target_node, new_kind);
-        EditResult::Changed
-    }
-
     pub(super) fn toggle_fullscreen(
         &mut self,
         layout: LayoutId,
@@ -347,19 +295,6 @@ impl GroupLayouts {
             next = node.parent(self.map());
         }
         EditResult::from(exited)
-    }
-
-    pub(super) fn split_selection(&mut self, layout: LayoutId, kind: LayoutKind) -> EditResult {
-        if !self.inactive.is_empty() && self.find_best_focus_target(self.root(layout)).is_none() {
-            return EditResult::Unchanged;
-        }
-        let selection = self.selection(layout);
-        self.nest_in_container_internal(layout, selection, kind);
-        EditResult::Changed
-    }
-
-    pub(super) fn container_tree(&self, layout: LayoutId) -> rift_protocol::ContainerTreeNode {
-        self.container_tree_with_roles(layout, &[])
     }
 
     pub(super) fn window_slot(&self, layout: LayoutId, window: WindowId) -> Option<Vec<usize>> {
@@ -401,17 +336,6 @@ impl GroupLayouts {
         } else {
             ascii_tree::Tree::Node(desc, children)
         }
-    }
-
-    pub(super) fn add_window_under(
-        &mut self,
-        layout: LayoutId,
-        parent: NodeId,
-        wid: WindowId,
-    ) -> NodeId {
-        let node = self.tree.insert(Placement::Back(parent));
-        self.tree.window.set_window(&mut self.tree.map, layout, node, wid);
-        node
     }
 
     pub(super) fn window_at(&self, node: NodeId) -> Option<WindowId> { self.tree.map.window(node) }
@@ -497,11 +421,6 @@ impl GroupLayouts {
         })
         .continue_value();
         windows
-    }
-
-    pub(super) fn first_visible_window(&self, node: NodeId) -> Option<(NodeId, WindowId)> {
-        self.visit_visible_windows(node, &mut |node, window| ControlFlow::Break((node, window)))
-            .break_value()
     }
 
     pub(super) fn visit_visible_windows<B>(
@@ -667,37 +586,6 @@ impl GroupLayouts {
         }
     }
 
-    pub(super) fn apply_stacking_to_parent_of_selection(
-        &mut self,
-        layout: LayoutId,
-        default_orientation: crate::common::config::StackDefaultOrientation,
-    ) -> Vec<WindowId> {
-        if !self.inactive.is_empty() && self.find_best_focus_target(self.root(layout)).is_none() {
-            return Vec::new();
-        }
-        let selection = self.selection(layout);
-        let container = if self.window_at(selection).is_some() {
-            selection.parent(self.map())
-        } else {
-            Some(selection)
-        };
-        let Some(container) = container else { return Vec::new() };
-        let kind = self.layout(container);
-        let orientation = if kind.is_stacked() {
-            perpendicular(kind.orientation())
-        } else {
-            group_orientation(kind.orientation(), default_orientation)
-        };
-        self.set_layout(container, match orientation {
-            Orientation::Horizontal => LayoutKind::HorizontalStack,
-            Orientation::Vertical => LayoutKind::VerticalStack,
-        });
-        if let Some(first) = container.first_child(self.map()) {
-            self.select(first);
-        }
-        self.visible_windows_under_internal(container)
-    }
-
     fn stacked_selection_container(&self, layout: LayoutId) -> Option<NodeId> {
         let selection = self.selection(layout);
         let stacked = |&node: &NodeId| self.layout(node).is_stacked();
@@ -708,26 +596,6 @@ impl GroupLayouts {
         } else {
             selection.children(self.map()).find(stacked)
         }
-    }
-
-    pub(super) fn unstack_parent_of_selection(
-        &mut self,
-        layout: LayoutId,
-        default_orientation: crate::common::config::StackDefaultOrientation,
-    ) -> Vec<WindowId> {
-        if !self.inactive.is_empty() && self.find_best_focus_target(self.root(layout)).is_none() {
-            return Vec::new();
-        }
-        let Some(container) = self.stacked_selection_container(layout) else {
-            return Vec::new();
-        };
-        let orientation =
-            group_orientation(self.layout(container).orientation(), default_orientation);
-        self.set_layout(container, match orientation {
-            Orientation::Horizontal => LayoutKind::Horizontal,
-            Orientation::Vertical => LayoutKind::Vertical,
-        });
-        self.visible_windows_under_internal(container)
     }
 
     pub(super) fn move_stack_tab(
@@ -1043,43 +911,6 @@ impl GroupLayouts {
         let map = self.map();
         std::iter::successors(start, move |&node| node.step(region, map, forward))
             .filter_map(|node| self.window_at(node))
-    }
-
-    pub(super) fn contains_any_window(&self, wid: WindowId) -> bool {
-        self.tree.window.window_nodes.contains_key(&wid)
-    }
-
-    pub(super) fn visible_stack_child(&self, node: NodeId) -> Option<NodeId> {
-        self.map()
-            .participating_child(node, false, |child| self.first_visible_window(child).is_some())
-    }
-
-    pub(super) fn node_is_visible(&self, node: NodeId) -> bool {
-        self.window_at(node).is_some_and(|window| self.window_participates(window))
-            && node.ancestors_with_parent(self.map()).all(|(child, parent)| {
-                parent.is_none_or(|parent| {
-                    !self.layout(parent).is_stacked()
-                        || self.visible_stack_child(parent) == Some(child)
-                })
-            })
-    }
-
-    pub(super) fn fullscreen_frame(
-        &self,
-        node: NodeId,
-        screen: CGRect,
-        gaps: &crate::common::config::GapSettings,
-    ) -> Option<CGRect> {
-        node.ancestors(self.map()).find_map(|node| {
-            let info = &self.tree.map[node].layout;
-            if info.is_fullscreen {
-                Some(screen)
-            } else if info.is_fullscreen_within_gaps {
-                Some(compute_tiling_area(screen, gaps))
-            } else {
-                None
-            }
-        })
     }
 
     pub(super) fn set_layout(&mut self, node: NodeId, kind: LayoutKind) {

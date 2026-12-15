@@ -1,3 +1,4 @@
+// Modified in the Hajarat/rift fork, December 2026: three layouts (bsp, master_stack, scrolling) and a workspace floating flag.
 use objc2_core_foundation::CGRect;
 
 use super::super::*;
@@ -178,7 +179,7 @@ impl Reactor {
             return;
         }
         self.windows.clear_floating_display_geometry(wid);
-        // External moves as well as resizes are authoritative for floating layouts.
+        // External moves as well as resizes are authoritative for floating windows.
         // Requested frame acknowledgements have already been filtered by the classifier.
         if let Some(space) = assigned_space.or(old_space)
             && Some(space) == new_space

@@ -1,5 +1,6 @@
 // Modified in the Hajarat/rift fork, December 2026: run_about checks the About and Licenses
 // pages; the update check is removed.
+// Also three layouts (bsp, master_stack, scrolling) and a workspace floating flag.
 use cgs::controls::SheetActions;
 use cgs::layout::VStack;
 use cgs::settings::Section;
@@ -614,9 +615,10 @@ pub fn run(ui: Ui) {
                     navigation_row(&sidebar, "Layouts") as isize
                 );
             }
-            settings.router.layouts().select_target(layouts::Target::Layout(
-                crate::common::config::LayoutMode::Traditional,
-            ));
+            settings
+                .router
+                .layouts()
+                .select_target(layouts::Target::Layout(crate::common::config::LayoutMode::Bsp));
             let position = named::<NSPopUpButton>(root, "New window position").unwrap();
             assert_eq!(
                 position.titleOfSelectedItem().unwrap().to_string(),
@@ -636,11 +638,11 @@ pub fn run(ui: Ui) {
                 "the menu marks the shared value"
             );
             assert!(
-                named::<NSButton>(root, "Traditional, default").is_some()
-                    && named::<NSButton>(root, "Traditional").is_none(),
+                named::<NSButton>(root, "BSP, default").is_some()
+                    && named::<NSButton>(root, "BSP").is_none(),
                 "the default tile says so to assistive apps"
             );
-            let toggle = named::<NSSwitch>(root, "Keep windows equally sized").unwrap();
+            let toggle = named::<NSSwitch>(root, "Split along the longer side").unwrap();
             let original_state = toggle.state();
             let pending_state = if original_state == 0 { 1 } else { 0 };
             toggle.setState(pending_state);
@@ -672,9 +674,14 @@ pub fn run(ui: Ui) {
                 "synchronization never submits edits"
             );
             let mut reloaded = before.clone();
-            reloaded.settings.layout.traditional.equalize_nodes = false;
+            reloaded.settings.layout.bsp.split_by_aspect_ratio =
+                !before.settings.layout.bsp.split_by_aspect_ratio;
             settings.synchronize(reloaded);
-            assert_eq!(toggle.state(), 0, "external reload updates visible controls");
+            assert_ne!(
+                toggle.state(),
+                original_state,
+                "external reload updates visible controls"
+            );
             settings.synchronize(before.clone());
             // BSP’s aspect ratio is Automatic or Custom, never a keyword typed into a field.
             settings
@@ -703,7 +710,7 @@ pub fn run(ui: Ui) {
                 .unwrap()
                 .setString(&objc2_foundation::NSString::from_str("1.5"));
             unsafe {
-                tile(root, "Traditional").unwrap().performClick(None);
+                tile(root, "Master Stack").unwrap().performClick(None);
             }
             let request = pending.try_recv().expect("switch commits the field’s source edit");
             let Action::Edit(edit) = request.action else {
@@ -737,7 +744,7 @@ pub fn run(ui: Ui) {
             settings.synchronize(external.clone());
             let scrolling = named::<NSButton>(root, "Scrolling, default").unwrap();
             assert_eq!(scrolling.state(), 1, "making a layout default keeps editing it");
-            assert_eq!(tile(root, "Traditional").unwrap().state(), 0);
+            assert_eq!(tile(root, "BSP").unwrap().state(), 0);
             external.settings.layout.mode = before.settings.layout.mode;
             assert!(
                 external == before,
@@ -746,7 +753,7 @@ pub fn run(ui: Ui) {
             settings.synchronize(before.clone());
             assert_eq!(
                 default.titleOfSelectedItem().unwrap().to_string(),
-                "Traditional",
+                "BSP",
                 "external changes update the default popup"
             );
             // Reset only the inspected algorithm, preserving defaults and display overrides.
@@ -1192,7 +1199,7 @@ pub fn run(ui: Ui) {
             |s| {
                 s.settings
                     .layout
-                    .stack
+                    .master_stack
                     .base
                     .window_insertion_point
                     .unwrap_or(crate::common::config::WindowInsertionPoint::NextToSelection)
@@ -1240,7 +1247,7 @@ pub fn run(ui: Ui) {
             page.synchronize(&settings.router.model);
         }
         let mut source = settings.router.model.source.borrow().as_ref().clone();
-        source.settings.layout.stack.base.window_insertion_point =
+        source.settings.layout.master_stack.base.window_insertion_point =
             Some(crate::common::config::WindowInsertionPoint::EndOfTree);
         settings.router.model.replace_source(source);
         page.synchronize(&settings.router.model);
@@ -2372,6 +2379,7 @@ pub fn render(
     if scope == Some(22) {
         snapshot.virtual_workspaces.workspace_rules.push(
             crate::common::config::WorkspaceLayoutRule {
+                floating: None,
                 workspace: crate::common::config::WorkspaceSelector::Index(1),
                 layout: None,
                 display: Some(vec![

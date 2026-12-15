@@ -1,3 +1,4 @@
+// Modified in the Hajarat/rift fork, December 2026: three layouts (bsp, master_stack, scrolling) and a workspace floating flag.
 //! Searchable settings destinations, without constructing hidden page trees.
 use cgs::settings::SettingsSearchRow;
 
@@ -373,25 +374,22 @@ fn catalog() -> &'static [Entry] {
         append::<LayoutSettings>(&mut out, "", Layouts, None, "Layouts");
         append::<BaseLayoutSettings>(&mut out, "", Layouts, None, "Layouts › Shared settings");
         for (title, layout) in super::pages::layouts() {
-            if *layout != LayoutMode::Floating {
-                append::<BaseLayoutSettings>(
-                    &mut out,
-                    "",
-                    Layouts,
-                    Some(*layout),
-                    &format!("Layouts › {title}"),
-                );
-            }
+            append::<BaseLayoutSettings>(
+                &mut out,
+                "",
+                Layouts,
+                Some(*layout),
+                &format!("Layouts › {title}"),
+            );
         }
-        append::<TraditionalLayoutSettings>(
+        append::<BspLayoutSettings>(&mut out, "", Layouts, Some(LayoutMode::Bsp), "Layouts › BSP");
+        append::<StackSettings>(
             &mut out,
             "",
             Layouts,
-            Some(LayoutMode::Traditional),
-            "Layouts › Traditional",
+            Some(LayoutMode::Bsp),
+            "Layouts › BSP › Stacked windows",
         );
-        append::<BspLayoutSettings>(&mut out, "", Layouts, Some(LayoutMode::Bsp), "Layouts › BSP");
-        append::<StackSettings>(&mut out, "", Layouts, Some(LayoutMode::Stack), "Layouts › Stack");
         append::<MasterStackSettings>(
             &mut out,
             "",
@@ -490,7 +488,7 @@ mod tests {
                 Some(LayoutMode::Scrolling),
             ),
             (" FFM ", "Focus follows pointer", Mouse, None),
-            ("stack offset", "Window offset", Layouts, Some(LayoutMode::Stack)),
+            ("stack offset", "Window offset", Layouts, Some(LayoutMode::Bsp)),
             ("screen edges", "Screen edges", Layouts, None),
             ("per display override", "Display overrides", Layouts, None),
             ("overview shortcuts zoom in", "Zoom In", Overview, None),

@@ -1,3 +1,5 @@
+// Modified in the Hajarat/rift fork, December 2026: three layouts (bsp, master_stack, scrolling) and a workspace floating flag.
+
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
@@ -118,6 +120,10 @@ struct SavedWindow {
     fingerprint: WindowFingerprint,
     workspace: VirtualWorkspaceId,
     frame: Option<CGRect>,
+    /// The user floated it by hand.
+    by_hand: bool,
+    /// An app rule floated it.
+    by_rule: bool,
 }
 
 /// Restoration in progress. Live windows are described by `WindowStore` and have no entry here, so
@@ -152,6 +158,7 @@ impl LayoutEngine {
         title: Option<&str>,
         size: CGSize,
         app_id: Option<&str>,
+        rule_floats: Option<bool>,
     ) -> bool {
         if !self.is_restoring() {
             return false;
@@ -166,7 +173,8 @@ impl LayoutEngine {
             height: size.height,
             app_id: app_id.filter(|app_id| !app_id.trim().is_empty()).map(str::to_owned),
         };
-        self.reconcile_saved_window(window_store, window, &live, matcher::MatchScope::Space(space))
+        let scope = matcher::MatchScope::Space(space);
+        self.reconcile_saved_window(window_store, window, &live, scope, rule_floats)
     }
 
     pub(super) fn forget_persisted_window(&mut self, window: WindowId) {
@@ -181,6 +189,27 @@ impl LayoutEngine {
 
     pub(super) fn forget_persisted_workspace(&mut self, workspace: VirtualWorkspaceId) {
         self.persistence.pending.retain(|_, saved| saved.workspace != workspace);
+        self.settle_floating_focus();
+    }
+
+    /// The floating window focused last names a window floating over tiles, or a saved one until
+    /// it matches. A floating workspace's own windows float over no tiles, and a window dropped
+    /// from the saved ones is no longer there to return to.
+    pub(super) fn settle_floating_focus(&mut self) {
+        let Some(window) = self.floating.last_focus() else {
+            return;
+        };
+        let held = self.workspaces.catalog().any(|id| {
+            let workspace = &self.workspaces[id];
+            workspace.floating
+                && workspace
+                    .active_layout()
+                    .is_some_and(|layout| workspace.layout_system.contains_window(layout, window))
+        });
+        let over_tiles = self.floating.is_floating(window) && !held;
+        if !over_tiles && !self.persistence.pending.contains_key(&window) {
+            self.floating.set_last_focus(None);
+        }
     }
 }
 

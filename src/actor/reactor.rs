@@ -1,4 +1,5 @@
 // Modified in the Hajarat/rift fork, December 2026: a clean quit removes the crash guard marker.
+// Also three layouts (bsp, master_stack, scrolling) and a workspace floating flag.
 //! The Reactor's job is to maintain coherence between the system and model state.
 //!
 //! It takes events from the rest of the system and builds a coherent picture of
@@ -4096,8 +4097,7 @@ impl Reactor {
                 window,
             )
             && !self.layout_manager.layout_engine.is_window_floating(window)
-            && self.layout_manager.layout_engine.active_layout_mode_at(target)
-                != crate::common::config::LayoutMode::Floating
+            && !self.layout_manager.layout_engine.active_workspace_floating_at(target)
         {
             // The destination tile is calculated once from the fully reconciled model.
             self.windows.request_transfer(window, None, target, true);
@@ -4762,7 +4762,9 @@ impl Reactor {
             | LayoutEvent::WindowRemovedPreserveFloating(wid)
             | LayoutEvent::WindowSuspended(wid) => self
                 .assigned_space_for_window_id(*wid)
-                .or_else(|| self.layout_manager.layout_engine.space_with_window(*wid))
+                .or_else(|| {
+                    self.layout_manager.layout_engine.space_with_window(&self.windows, *wid)
+                })
                 .or_else(|| self.layout_manager.layout_engine.space_with_layout_member(*wid)),
             _ => None,
         };
@@ -4913,8 +4915,7 @@ impl Reactor {
             frame,
         );
         if let Some(workspace) = self.windows.workspace_for_window(placement.window)
-            && self.layout_manager.layout_engine.workspaces()[workspace].layout_mode()
-                == crate::common::config::LayoutMode::Floating
+            && self.layout_manager.layout_engine.workspaces()[workspace].floating
         {
             self.layout_manager.layout_engine.store_floating_position(
                 workspace,
@@ -5691,7 +5692,7 @@ impl Reactor {
             && let Some(space) = self
                 .layout_manager
                 .layout_engine
-                .space_with_window(wid)
+                .space_with_window(&self.windows, wid)
                 .filter(|space| self.is_space_active(*space))
                 .or_else(|| self.workspace_command_space())
         {
@@ -5791,7 +5792,7 @@ impl Reactor {
                     matches!(&engine.workspaces()[ws].layout_system,
                         crate::layout_engine::LayoutSystemKind::Scrolling(system) if system.viewport_gesture_available(layout))
                 }) {
-                mode = crate::common::config::LayoutMode::Traditional;
+                mode = crate::common::config::LayoutMode::Bsp;
             }
             if last_modes.get(&space).copied() != Some(mode) {
                 changed = true;
@@ -6278,9 +6279,11 @@ impl Reactor {
             .collect::<Vec<_>>();
 
         if !floating_windows_in_workspace.is_empty() {
-            self.layout_manager
-                .layout_engine
-                .store_floating_window_positions(space, &floating_windows_in_workspace);
+            self.layout_manager.layout_engine.store_floating_window_positions(
+                &self.windows,
+                space,
+                &floating_windows_in_workspace,
+            );
         }
     }
 }

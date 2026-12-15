@@ -1,3 +1,4 @@
+// Modified in the Hajarat/rift fork, December 2026: three layouts (bsp, master_stack, scrolling) and a workspace floating flag.
 use super::WindowLayoutConstraints;
 use crate::layout_engine::LayoutKind;
 
@@ -6,7 +7,7 @@ type AxisSummary = (f64, Option<f64>, Option<f64>, bool);
 pub(super) type ConstraintCache =
     crate::common::collections::HashMap<crate::model::tree::NodeId, [AxisSummary; 2]>;
 
-// Shared by Traditional containers and BSP splits. A sole child contributes
+// Shared by master/stack containers and BSP splits. A sole child contributes
 // exactly its own constraints; gaps and stack decorations belong to projections.
 pub(super) fn container_axis_constraints(
     children: impl Iterator<Item = AxisSummary>,
@@ -83,7 +84,7 @@ pub(super) fn constrain_frame(
     frame
 }
 
-pub(super) fn traditional_leaf_axis_constraints(
+pub(super) fn leaf_axis_constraints(
     c: WindowLayoutConstraints,
     horizontal: bool,
 ) -> (f64, Option<f64>, Option<f64>, bool) {
@@ -95,7 +96,7 @@ pub(super) fn traditional_leaf_axis_constraints(
             return (min, Some(fixed), Some(fixed), false);
         }
         // Some apps report transient or overly conservative min/max bounds while still
-        // being user-resizable. In traditional tiling, honoring those bounds at split
+        // being user-resizable. In container tiling, honoring those bounds at split
         // time causes visibly uneven insertion (e.g. 2:1 right after a 50/50 split).
         return (0.0, None, max, true);
     }

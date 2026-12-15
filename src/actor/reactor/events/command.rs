@@ -1,3 +1,4 @@
+// Modified in the Hajarat/rift fork, December 2026: three layouts (bsp, master_stack, scrolling) and a workspace floating flag.
 use tracing::{info, warn};
 
 use super::super::*;
@@ -59,7 +60,12 @@ impl Reactor {
                 .or(command_space),
             _ => command_space,
         };
-        let workspace_layout = matches!(cmd, LayoutCommand::SetWorkspaceLayout { .. });
+        let workspace_layout = matches!(
+            cmd,
+            LayoutCommand::SetWorkspaceLayout { .. }
+                | LayoutCommand::ToggleWorkspaceFloating
+                | LayoutCommand::SetWorkspaceFloating { .. }
+        );
         let workspace_create = matches!(cmd, LayoutCommand::CreateWorkspace);
         info!(?cmd);
         let moves_workspace_membership = matches!(cmd, LayoutCommand::MoveWindowToWorkspace { .. });
@@ -78,22 +84,12 @@ impl Reactor {
                 | LayoutCommand::SwitchToWorkspace(_)
                 | LayoutCommand::SwitchToLastWorkspace => (true, true, true),
                 LayoutCommand::MoveWindowToWorkspace { follow, .. } => (true, follow, follow),
-                LayoutCommand::SetWorkspaceLayout { .. } | LayoutCommand::CreateWorkspace => {
-                    (true, false, true)
-                }
+                LayoutCommand::SetWorkspaceLayout { .. }
+                | LayoutCommand::ToggleWorkspaceFloating
+                | LayoutCommand::SetWorkspaceFloating { .. }
+                | LayoutCommand::CreateWorkspace => (true, false, true),
                 _ => (false, false, false),
             };
-        if matches!(
-            cmd,
-            LayoutCommand::JoinWindow(_)
-                | LayoutCommand::ToggleStack
-                | LayoutCommand::ConsumeOrExpelWindow(_)
-        ) && let Some(space) = command_space
-            && self.layout_manager.layout_engine.active_layout_mode_at(space)
-                == LayoutMode::Floating
-        {
-            self.store_current_floating_positions(space);
-        }
         let workspace_space = if requires_workspace_space {
             if let Some(space) = command_space {
                 self.store_current_floating_positions(space);

@@ -1,3 +1,4 @@
+// Modified in the Hajarat/rift fork, December 2026: three layouts (bsp, master_stack, scrolling) and a workspace floating flag.
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::SyncSender;
 
@@ -215,6 +216,9 @@ impl ConfigActor {
     fn reject_stale(&mut self, text: String) -> String {
         match ConfigDocument::load(&text) {
             Ok((document, config)) => {
+                for warning in crate::common::config::removed_layout_warnings(&text) {
+                    tracing::warn!("{}: {warning}", self.config_path.display());
+                }
                 self.document = document;
                 self.config = config;
                 self.disk = Some(text);
@@ -252,6 +256,9 @@ impl ConfigActor {
                 }
                 (self.document, self.config) =
                     ConfigDocument::load(&text).map_err(|error| error.to_string())?;
+                for warning in crate::common::config::removed_layout_warnings(&text) {
+                    tracing::warn!("{}: {warning}", self.config_path.display());
+                }
                 self.disk = Some(text);
             }
             ConfigCommand::Set { key, value } => {
@@ -469,6 +476,7 @@ mod tests {
                 s.settings.animate = true;
                 s.virtual_workspaces.workspace_names[1] = "Development".into();
                 s.virtual_workspaces.workspace_rules.push(WorkspaceLayoutRule {
+                    floating: None,
                     workspace: WorkspaceSelector::Index(1),
                     layout: Some(LayoutMode::Scrolling),
                     display: None,
@@ -684,5 +692,235 @@ mod tests {
             serde_json::to_value(unread.recv().unwrap()).unwrap(),
             serde_json::to_value(&config).unwrap()
         );
+    }
+
+    #[test]
+    fn a_migrated_floating_source_reads_back_unchanged_through_settings() {
+        for (label, text) in [
+            (
+                "layout_rule_floating",
+                "[settings.layout]\nmode = \"bsp\"\n[keys]\n[virtual_workspaces]\ndefault_workspace_count = 3\nworkspace_names = [\"one\", \"two\", \"three\"]\nworkspace_rules = [\n  { workspace = \"three\", layout = \"floating\" },\n]\n",
+            ),
+            (
+                "mode_floating",
+                "[settings.layout]\nmode = \"floating\"\n[keys]\n[virtual_workspaces]\ndefault_workspace_count = 3\nworkspace_names = [\"one\", \"two\", \"three\"]\n",
+            ),
+        ] {
+            let directory = tempfile::tempdir().unwrap();
+            let path = directory.path().join("config.toml");
+            std::fs::write(&path, text).unwrap();
+            let (reactor, _updates) = actor::channel();
+            let (events, mut changes) = actor::channel();
+            let mut actor = ConfigActor::load(Config::read(&path).unwrap(), reactor, events, path);
+
+            let initial = actor.source_snapshot().unwrap();
+            let json = serde_json::to_value(&initial.source).unwrap();
+            let roundtripped: ConfigSource = serde_json::from_value(json).unwrap();
+            assert!(
+                roundtripped == initial.source,
+                "{label}: the source does not read back equal through Settings' JSON"
+            );
+
+            let unchanged = actor.apply_source(initial.revision, roundtripped).unwrap();
+            assert_eq!(
+                unchanged.revision, initial.revision,
+                "{label}: no-op ApplySource with JSON-round-tripped source bumped revision instead of skipping"
+            );
+            assert!(
+                changes.try_recv().is_err(),
+                "{label}: no-op ApplySource broadcast ConfigChanged"
+            );
+        }
+    }
+
+    #[test]
+    fn changing_the_default_layout_from_floating_writes_no_floating_key() {
+        use crate::common::config::{LayoutMode, removed_layout_warnings};
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("config.toml");
+        let toml = "[settings.layout]\nmode = \"floating\"\n[keys]\n[virtual_workspaces]\ndefault_workspace_count = 3\nworkspace_names = [\"one\", \"two\", \"three\"]\n";
+        std::fs::write(&path, toml).unwrap();
+        let (reactor, _updates) = actor::channel();
+        let (events, _changes) = actor::channel();
+        let mut actor =
+            ConfigActor::load(Config::read(&path).unwrap(), reactor, events, path.clone());
+
+        let wire = |s: &ConfigSource| -> ConfigSource {
+            serde_json::from_value(serde_json::to_value(s).unwrap()).unwrap()
+        };
+
+        let snap0 = actor.source_snapshot().unwrap();
+        assert!(
+            snap0.source.settings.layout.floating
+                && serde_json::to_value(&snap0.source).unwrap()["settings"]["layout"]["mode"]
+                    == "floating",
+            "the source holds the old floating default as it was written"
+        );
+        let mut s1 = wire(&snap0.source);
+
+        // Mirrors Settings Layouts -> Use as Default (src/ui/settings/layouts.rs:259).
+        s1.settings.layout.mode = LayoutMode::Scrolling;
+        let snap1 = actor.apply_source(snap0.revision, wire(&s1)).unwrap();
+
+        // A later Settings edit from the returned snapshot writes no floating key.
+        let mut s2 = wire(&snap1.source);
+        s2.settings.animate = !s2.settings.animate;
+        let _snap2 = actor.apply_source(snap1.revision, wire(&s2)).unwrap();
+
+        let saved = std::fs::read_to_string(&path).unwrap();
+        let warnings = removed_layout_warnings(&saved);
+        assert!(
+            !saved.contains("floating = true") && warnings.is_empty(),
+            "Settings wrote settings.layout.floating = true to disk after changing default layout from \"floating\" (warnings={warnings:?}):\n{saved}",
+        );
+    }
+
+    #[test]
+    fn changing_the_default_layout_from_floating_then_picking_a_layout_tiles() {
+        use crate::common::config::LayoutMode;
+        use crate::model::virtual_workspace::WorkspaceStore;
+        use crate::sys::screen::SpaceId;
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("config.toml");
+        let toml = "[settings.layout]\nmode = \"floating\"\n[keys]\n[virtual_workspaces]\ndefault_workspace_count = 3\nworkspace_names = [\"one\", \"two\", \"three\"]\n";
+        std::fs::write(&path, toml).unwrap();
+        let (reactor, _updates) = actor::channel();
+        let (events, _changes) = actor::channel();
+        let mut actor =
+            ConfigActor::load(Config::read(&path).unwrap(), reactor, events, path.clone());
+
+        let wire = |s: &ConfigSource| -> ConfigSource {
+            serde_json::from_value(serde_json::to_value(s).unwrap()).unwrap()
+        };
+
+        let snap0 = actor.source_snapshot().unwrap();
+        let mut s1 = wire(&snap0.source);
+        s1.settings.layout.mode = LayoutMode::Scrolling;
+        let snap1 = actor.apply_source(snap0.revision, wire(&s1)).unwrap();
+        assert!(!actor.config.settings.layout.floating);
+
+        assert!(
+            !snap1.source.settings.layout.floating,
+            "returned snapshot still reports workspaces as floating after default mode changed to scrolling"
+        );
+        let reloaded = Config::read(&path).unwrap();
+        let mut store = WorkspaceStore::new_with_config(
+            &reloaded.virtual_workspaces,
+            &reloaded.settings.layout,
+        );
+        let ws = store.list_workspaces(SpaceId::new(1));
+        assert!(!store[ws[0].0].floating);
+    }
+
+    #[test]
+    fn config_set_rejects_settings_layout_floating() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("config.toml");
+        std::fs::write(&path, "[settings.layout]\nmode = \"bsp\"\n[keys]\n").unwrap();
+        let (reactor, _updates) = actor::channel();
+        let (events, _changes) = actor::channel();
+        let mut actor = ConfigActor::load(Config::read(&path).unwrap(), reactor, events, path);
+
+        let result = actor.handle_config_command(ConfigCommand::Set {
+            key: "settings.layout.floating".into(),
+            value: serde_json::json!(true),
+        });
+        assert!(
+            result.is_err(),
+            "ConfigCommand::Set accepted settings.layout.floating = true and wrote it to the document:\n{}",
+            actor.document
+        );
+    }
+}
+
+/// A stale save, a reload and a Settings save around removed layout names: the verifier's
+/// check with its assertions as written.
+#[cfg(test)]
+mod verify_11_actor_repros {
+    use serde_json::json;
+
+    use super::*;
+
+    /// A save over a file changed on disk is refused; after a reload, only the names the file holds
+    /// can be set again.
+    #[test]
+    fn stale_save_reload_and_unsaved_draft() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let file = |name: &str| {
+            format!(
+                "settings=[true,0.3,60.0,'linear',false,false,false,false,'top-to-bottom','Fn',true,[],{{mode='{name}'}}]\nvirtual_workspaces=['global',true,2,true,true,false,false,false,false,['one','two'],0,false,[],[[0,'{name}'],[1,'scrolling']]]\n[keys]\n"
+            )
+        };
+        let set_mode = |name: &str| ConfigCommand::Set {
+            key: "settings.layout.mode".into(),
+            value: json!(name),
+        };
+        let set_rules = |name: &str| ConfigCommand::Set {
+            key: "virtual_workspaces.workspace_rules".into(),
+            value: json!([[0, name], [1, "master_stack"]]),
+        };
+        std::fs::write(&path, file("stack")).unwrap();
+        let mut actor = ConfigActor::load(
+            Config::read(&path).unwrap(),
+            actor::channel().0,
+            actor::channel().0,
+            path.clone(),
+        );
+        let mut before = actor.source_snapshot().unwrap();
+        before.source.settings.animate = false;
+        std::fs::write(&path, file("traditional")).unwrap();
+        assert!(
+            actor
+                .apply_source(before.revision, before.source)
+                .err()
+                .unwrap()
+                .contains("changed on disk")
+        );
+        for (now, old) in [("traditional", "stack"), ("stack", "traditional")] {
+            let snap = actor.source_snapshot().unwrap();
+            let mut wire = serde_json::to_value(snap.source).unwrap();
+            wire["settings"]["animate"] = json!(false);
+            wire["virtual_workspaces"]["workspace_rules"][1]["layout"] = json!("master_stack");
+            let request = rift_protocol::RiftRequest::ApplySettingsSource {
+                expected_revision: snap.revision,
+                source: wire,
+            };
+            let rift_protocol::RiftRequest::ApplySettingsSource { expected_revision, source } =
+                serde_json::from_slice(&serde_json::to_vec(&request).unwrap()).unwrap()
+            else {
+                panic!("the request reads back as itself")
+            };
+            let updated = actor
+                .apply_source(expected_revision, serde_json::from_value(source).unwrap())
+                .unwrap();
+            assert!(actor.source_snapshot().unwrap().source == updated.source);
+            let saved = std::fs::read_to_string(&path).unwrap();
+            let raw = toml::from_str::<toml::Value>(&saved).unwrap();
+            assert_eq!(raw["settings"]["layout"]["mode"].as_str(), Some(now));
+            assert_eq!(
+                raw["virtual_workspaces"]["workspace_rules"][0]["layout"].as_str(),
+                Some(now)
+            );
+            for edit in [set_mode(old), set_rules(old)] {
+                assert!(actor.handle_config_command(edit).is_err());
+            }
+            for edit in [
+                set_mode(now),
+                set_rules(now),
+                set_mode("bsp"),
+                set_rules("bsp"),
+            ] {
+                actor.handle_config_command(edit).unwrap();
+            }
+            for edit in [set_mode(now), set_rules(now)] {
+                assert!(actor.handle_config_command(edit).is_err());
+            }
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), saved);
+            std::fs::write(&path, file(old)).unwrap();
+            actor.handle_config_command(ConfigCommand::ReloadConfig).unwrap();
+        }
     }
 }

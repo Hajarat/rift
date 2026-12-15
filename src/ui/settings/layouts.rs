@@ -1,8 +1,8 @@
+// Modified in the Hajarat/rift fork, December 2026: three layouts (bsp, master_stack, scrolling) and a workspace floating flag.
 //! Layout configuration and independent, lazy shared-settings disclosures.
 use std::cell::OnceCell;
 
 use cgs::controls::{HelpButton, LayoutTile, Popup, PreviewAnimation, PreviewWindow};
-use cgs::image::ImageView;
 use cgs::layout::{Disclosure, Divider, GroupBox, HStack, Spacer, VStack};
 use cgs::menu::{Menu, MenuItem, WeakMenuItem};
 use cgs::settings::{Section, SettingsPage, ValidationMessage};
@@ -15,9 +15,7 @@ use objc2::Message;
 use objc2_app_kit::NSAccessibility;
 
 use super::*;
-use crate::common::config::{
-    LayoutMode, MasterStackSide, ScrollingAlignment, StackDefaultOrientation,
-};
+use crate::common::config::{LayoutMode, MasterStackSide, ScrollingAlignment};
 use crate::layout_engine::Orientation;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -28,8 +26,8 @@ pub(super) enum Target {
 }
 /// Canvas size of each layout tile’s illustration.
 const TILE: CGSize = CGSize::new(64.0, 40.0);
-/// Cache slots after the six layouts: Spacing, then Display overrides.
-const SHARED: usize = 6;
+/// Cache slots after the three layouts: Spacing, then Display overrides.
+const SHARED: usize = 3;
 
 /// One page answers, top to bottom: which layout is the default (the toolbar popup),
 /// which is being configured (the gallery’s selection), its own settings, the settings
@@ -47,17 +45,15 @@ pub(super) struct Inspector {
     actions: Rc<Popup>,
     /// Use as Default in the selected layout’s actions and each tile’s context menu.
     default_items: Vec<WeakMenuItem>,
-    restore_item: WeakMenuItem,
     _tile_menus: Vec<Menu>,
     error: Rc<ValidationMessage>,
     host: Rc<PageHost>,
-    floating: Rc<HStack>,
     shared_hosts: [Rc<PageHost>; 2],
     disclosures: [Rc<Disclosure>; 2],
     selected: Cell<LayoutMode>,
     /// The (edited, default) pair the tiles and header currently show.
     shown: Cell<Option<(LayoutMode, LayoutMode)>>,
-    pages: RefCell<[Option<Page>; 8]>,
+    pages: RefCell<[Option<Page>; SHARED + 2]>,
 }
 impl Inspector {
     pub fn new(ui: Ui, model: &Rc<Model>) -> Rc<Self> {
@@ -78,7 +74,7 @@ impl Inspector {
                         "Shows {title}’s settings. Doesn’t change the default layout."
                     ))));
                 // Right-click a tile to make it the default or restore its settings.
-                let (menu, item, _) = layout_menu(&ui, weak, Some(mode));
+                let (menu, item) = layout_menu(&ui, weak, Some(mode));
                 // SAFETY: the menu is kept alive with the tile in `tile_menus`.
                 unsafe { tile.ns_button().setMenu(Some(menu.ns_menu())) };
                 default_items.push(item);
@@ -126,7 +122,7 @@ impl Inspector {
 
             let title = Label::new(&ui, "").font(&Font::title3());
             let summary = Caption::new(&ui, "").max_lines(2);
-            let (menu, use_as_default, restore_item) = layout_menu(&ui, weak, None);
+            let (menu, use_as_default) = layout_menu(&ui, weak, None);
             let actions = Rc::new(Popup::actions(&ui, "Layout actions", menu));
             let heading = HStack::new(&ui)
                 .alignment(objc2_app_kit::NSLayoutAttribute::FirstBaseline)
@@ -139,7 +135,6 @@ impl Inspector {
                 .push(Spacer::new(&ui))
                 .push(actions.clone());
             let host = Rc::new(PageHost::content_sized(&ui));
-            let floating = Rc::new(floating_note(&ui));
             let error = Rc::new(ValidationMessage::new(&ui));
             let editor = VStack::new(&ui)
                 .spacing(14.0)
@@ -147,7 +142,6 @@ impl Inspector {
                 .push(Divider::new(&ui))
                 .push(heading)
                 .push(host.clone())
-                .push(floating.clone())
                 .push(error.clone());
 
             let mut form = FormBuilder::new(ui, model);
@@ -238,11 +232,9 @@ impl Inspector {
                 summary,
                 actions,
                 default_items: default_items.into_iter().chain([use_as_default]).collect(),
-                restore_item,
                 _tile_menus: tile_menus,
                 error,
                 host,
-                floating,
                 shared_hosts,
                 disclosures,
                 selected: Cell::new(selected),
@@ -341,10 +333,6 @@ impl Inspector {
         let page = pages[index].as_ref().unwrap();
         page.synchronize(&model);
         self.host.set_cached_page(page.view.clone());
-        let floating = mode == LayoutMode::Floating;
-        self.host.set_hidden(floating);
-        self.floating.set_hidden(!floating);
-        self.restore_item.set_enabled(!floating);
         self.update_selection(&model.source.borrow());
     }
 
@@ -461,11 +449,7 @@ impl NativeView for Inspector {
 
 /// A layout’s Use as Default and Restore Defaults… actions, for one layout or, with
 /// `None`, whichever layout is being edited.
-fn layout_menu(
-    ui: &Ui,
-    owner: &Weak<Inspector>,
-    mode: Option<LayoutMode>,
-) -> (Menu, WeakMenuItem, WeakMenuItem) {
+fn layout_menu(ui: &Ui, owner: &Weak<Inspector>, mode: Option<LayoutMode>) -> (Menu, WeakMenuItem) {
     let target = move |inspector: &Inspector| mode.unwrap_or(inspector.selected.get());
     let weak = owner.clone();
     let make_default = MenuItem::new(ui, "Use as Default Layout").on_click(move || {
@@ -479,41 +463,8 @@ fn layout_menu(
             inspector.confirm_restore(target(&inspector));
         }
     });
-    restore.set_enabled(mode != Some(LayoutMode::Floating));
-    let items = (make_default.weak(), restore.weak());
-    (
-        Menu::new(ui).item(make_default).separator().item(restore),
-        items.0,
-        items.1,
-    )
-}
-
-/// Floating has nothing to configure; say what it does instead of showing an empty form.
-fn floating_note(ui: &Ui) -> HStack {
-    let note = HStack::new(ui)
-        .spacing(12.0)
-        .alignment(objc2_app_kit::NSLayoutAttribute::CenterY);
-    if let Some(symbol) = ImageView::symbol(ui, "macwindow.on.rectangle") {
-        let image = symbol.ns_image_view();
-        image.setSymbolConfiguration(Some(
-            &objc2_app_kit::NSImageSymbolConfiguration::configurationWithPointSize_weight(
-                22.0,
-                unsafe { objc2_app_kit::NSFontWeightRegular },
-            ),
-        ));
-        image.setContentTintColor(Some(&objc2_app_kit::NSColor::secondaryLabelColor()));
-        note.add(symbol);
-    }
-    note.add(
-        VStack::new(ui)
-            .spacing(2.0)
-            .push(Label::new(ui, "Windows stay where you put them"))
-            .push(Caption::new(
-                ui,
-                "Rift doesn’t arrange windows in floating workspaces, so this layout has no settings of its own.",
-            )),
-    );
-    note
+    let item = make_default.weak();
+    (Menu::new(ui).item(make_default).separator().item(restore), item)
 }
 
 /// A row divider aligned with the shared settings’ content.
@@ -589,51 +540,16 @@ fn sample(source: &ConfigSource, mode: LayoutMode, size: CGSize) -> [PreviewWind
     );
     let layout = &source.settings.layout;
     match mode {
-        LayoutMode::Traditional | LayoutMode::Bsp => {
-            if mode == LayoutMode::Bsp
-                && let Some(ratio) = layout.bsp.single_window_aspect_ratio
-            {
+        LayoutMode::Bsp => {
+            if let Some(ratio) = layout.bsp.single_window_aspect_ratio {
                 let width = w.min(h * ratio);
                 let height = h.min(w / ratio);
                 add((w - width) / 2.0, (h - height) / 2.0, width, height);
             } else {
-                let ratio = if mode == LayoutMode::Traditional && !layout.traditional.equalize_nodes
-                {
-                    0.6
-                } else {
-                    0.5
-                };
-                let left = (w - gap) * ratio;
-                if mode == LayoutMode::Bsp {
-                    add(0.0, 0.0, left, (h - gap) / 2.0);
-                    add(0.0, (h + gap) / 2.0, left, (h - gap) / 2.0);
-                    add(left + gap, 0.0, w - left - gap, h);
-                } else {
-                    add(0.0, 0.0, left, h);
-                    add(left + gap, 0.0, w - left - gap, (h - gap) / 2.0);
-                    add(left + gap, (h + gap) / 2.0, w - left - gap, (h - gap) / 2.0);
-                }
-            }
-        }
-        LayoutMode::Stack => {
-            let vertical = matches!(
-                layout.stack.default_orientation,
-                StackDefaultOrientation::Vertical | StackDefaultOrientation::Perpendicular
-            );
-            // Cascaded cards: each window further back peeks out by the offset and
-            // is narrower, so the stack reads as depth rather than stripes.
-            let along = if vertical { h } else { w };
-            let offset = (layout.stack.stack_offset * 0.15 * scale).clamp(3.0, along / 5.0);
-            let inset = if vertical { w } else { h } / 12.0;
-            for i in 0..3 {
-                let depth = (2 - i) as f64;
-                let (x, y) = (depth * inset, i as f64 * offset);
-                let (across, length) = (2.0 * depth * inset, 2.0 * offset);
-                if vertical {
-                    add(x, y, w - across, h - length);
-                } else {
-                    add(y, x, w - length, h - across);
-                }
+                let left = (w - gap) * 0.5;
+                add(0.0, 0.0, left, (h - gap) / 2.0);
+                add(0.0, (h + gap) / 2.0, left, (h - gap) / 2.0);
+                add(left + gap, 0.0, w - left - gap, h);
             }
         }
         LayoutMode::MasterStack => {
@@ -700,10 +616,6 @@ fn sample(source: &ConfigSource, mode: LayoutMode, size: CGSize) -> [PreviewWind
                 add(left, 0.0, (right - left).max(0.0), h);
             }
         }
-        LayoutMode::Floating => {
-            add(0.0, h * 0.1, w * 0.55, h * 0.65);
-            add(w * 0.4, h * 0.35, w * 0.55, h * 0.55);
-        }
     }
     windows
 }
@@ -715,16 +627,13 @@ pub(super) fn restore(model: &Weak<Model>, mode: LayoutMode, error: Weak<Validat
         Box::new(move |source| {
             let layout = &mut source.settings.layout;
             match mode {
-                LayoutMode::Traditional => layout.traditional = Default::default(),
                 LayoutMode::Bsp => layout.bsp = Default::default(),
-                LayoutMode::Stack => layout.stack = Default::default(),
                 LayoutMode::MasterStack => layout.master_stack = Default::default(),
                 LayoutMode::Scrolling => {
                     let displays = std::mem::take(&mut layout.scrolling.per_display);
                     layout.scrolling = Default::default();
                     layout.scrolling.per_display = displays;
                 }
-                LayoutMode::Floating => {}
             }
             Ok(())
         }),

@@ -1,3 +1,4 @@
+// Modified in the Hajarat/rift fork, December 2026: three layouts (bsp, master_stack, scrolling) and a workspace floating flag.
 use objc2_core_foundation::CGRect;
 
 use crate::actor::app::WindowId;
@@ -37,8 +38,6 @@ pub struct DragSceneTarget {
 
 #[derive(Debug, Clone, Default)]
 pub struct DragScene {
-    /// Layout-wide semantic override. Stack layouts use Swap for every zone.
-    pub action_override: Option<WindowDropAction>,
     /// Whether each source-tile edge points toward a logical tiled neighbor.
     pub source_neighbors: [bool; 4],
     pub targets: Vec<DragSceneTarget>,

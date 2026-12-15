@@ -1,3 +1,4 @@
+// Modified in the Hajarat/rift fork, December 2026: three layouts (bsp, master_stack, scrolling) and a workspace floating flag.
 use objc2_core_foundation::{CGPoint, CGSize};
 use test_log::test;
 
@@ -153,6 +154,7 @@ fn pinning_a_dormant_workspace_publishes_the_source_replacement() {
         .virtual_workspaces
         .workspace_rules
         .push(crate::common::config::WorkspaceLayoutRule {
+            floating: None,
             workspace: WorkspaceSelector::Name(workspaces[moved].name.clone()),
             layout: None,
             display: Some(vec!["test-display-0".into()]),
@@ -1210,22 +1212,13 @@ fn scrolling_focus_warps_to_revealed_window() {
 
 #[test]
 fn ordinary_focus_keeps_warp_in_raise_request() {
-    for mode in [
-        LayoutMode::Traditional,
-        LayoutMode::Bsp,
-        LayoutMode::Stack,
-        LayoutMode::MasterStack,
-        LayoutMode::Floating,
-    ] {
+    for mode in [Some(LayoutMode::Bsp), Some(LayoutMode::MasterStack), None] {
         for enabled in [true, false] {
             let (mut apps, mut reactor) = test_context();
             let screen = CGRect::new(CGPoint::ZERO, CGSize::new(1000., 1000.));
             let space = SpaceId::new(1);
             reactor.handle_event(space_state_event(vec![screen], vec![Some(space)]));
-            reactor.handle_test_layout_command(LayoutCommand::SetWorkspaceLayout {
-                workspace: None,
-                mode,
-            });
+            set_test_layout(&mut reactor, mode);
             make_active_app(
                 &mut apps,
                 &mut reactor,
@@ -1265,7 +1258,7 @@ fn ordinary_focus_keeps_warp_in_raise_request() {
 
 #[test]
 fn cross_display_workspace_focus_keeps_relative_warp() {
-    for mode in [LayoutMode::Traditional, LayoutMode::Scrolling] {
+    for mode in [LayoutMode::Bsp, LayoutMode::Scrolling] {
         for enabled in [true, false] {
             let (mut apps, mut reactor, _left, right) = two_displays(shared_settings());
             reactor.handle_test_layout_command(LayoutCommand::SetWorkspaceLayout {
@@ -2817,10 +2810,7 @@ fn modifier_resize_reconciles_fractional_floating_frames_once() {
     let screen = CGRect::new(CGPoint::ZERO, CGSize::new(1000., 800.));
     let window = WindowId::new(1, 1);
     apps.make_app_and_settle_on_screen(&mut reactor, screen, space, 1, make_windows(1));
-    reactor.handle_test_layout_command(LayoutCommand::SetWorkspaceLayout {
-        workspace: None,
-        mode: LayoutMode::Floating,
-    });
+    set_test_layout(&mut reactor, None);
     apps.simulate_until_quiet(&mut reactor);
     let original = apps.windows[&window].frame;
     let anchor = CGPoint::new(original.max().x - 10., original.max().y - 10.);
@@ -4901,9 +4891,9 @@ fn inactive_workspaces_keep_floating_and_unchanged_tile_sizes() {
     assert_eq!(apps.windows[&floating].frame.size, floating_size);
     assert_eq!(apps.windows[&tiled].frame.size, observed.size);
 
-    reactor.handle_test_layout_command(LayoutCommand::SetWorkspaceLayout {
+    reactor.handle_test_layout_command(LayoutCommand::SetWorkspaceFloating {
         workspace: Some(1),
-        mode: LayoutMode::Floating,
+        floating: true,
     });
     apps.simulate_until_quiet(&mut reactor);
     assert_eq!(apps.windows[&floating].frame.size, floating_size);
@@ -5607,7 +5597,7 @@ fn auto_workspace_switch_follows_activated_window_when_same_app_is_visible_elsew
 
 #[test]
 fn same_app_native_focus_follows_window_to_workspace() {
-    for mode in [LayoutMode::Traditional, LayoutMode::Scrolling] {
+    for mode in [LayoutMode::Bsp, LayoutMode::Scrolling] {
         for ax_first in [false, true] {
             let (mut apps, mut reactor) = test_context_with_workspace_count(2);
             let space = SpaceId::new(1);
@@ -7052,7 +7042,7 @@ fn rediscovering_an_unchanged_inventory_does_not_raise_or_refocus() {
     make_active_app(&mut apps, &mut reactor, 1, make_windows(2), Some(focused));
     reactor.handle_test_layout_command(LayoutCommand::SetWorkspaceLayout {
         workspace: None,
-        mode: LayoutMode::Stack,
+        mode: LayoutMode::MasterStack,
     });
     apps.simulate_until_quiet(&mut reactor);
     while focus_rx.try_recv().is_ok() {}
@@ -9138,22 +9128,17 @@ fn native_tab_layout_fixture() -> (Apps, Reactor, CGRect, SpaceId, WindowId, Win
 #[test]
 fn native_tab_creation_and_close_preserve_layout_slot_and_other_windows() {
     let modes = [
-        LayoutMode::Traditional,
-        LayoutMode::Bsp,
-        LayoutMode::Stack,
-        LayoutMode::MasterStack,
-        LayoutMode::Scrolling,
-        LayoutMode::Floating,
+        Some(LayoutMode::Bsp),
+        Some(LayoutMode::MasterStack),
+        Some(LayoutMode::Scrolling),
+        None,
     ];
     for (mode, departure_first, old_ordered_in) in modes.into_iter().flat_map(|mode| {
         [(false, true), (false, false), (true, false)]
             .map(|(departure, ordered)| (mode, departure, ordered))
     }) {
         let (mut apps, mut reactor, screen, space, old, separate) = native_tab_layout_fixture();
-        reactor.handle_test_layout_command(LayoutCommand::SetWorkspaceLayout {
-            workspace: None,
-            mode,
-        });
+        set_test_layout(&mut reactor, mode);
         apps.simulate_until_quiet(&mut reactor);
         reactor.handle_test_layout_event(LayoutEvent::WindowFocused(space, old));
         let before = test_layout(&mut reactor, space, screen);
@@ -9523,8 +9508,8 @@ fn native_tab_departure_keeps_recovery_without_a_native_successor() {
 #[test]
 fn closing_focused_window_refocuses_survivor() {
     for mode in [
-        LayoutMode::Traditional,
-        LayoutMode::Stack,
+        LayoutMode::Bsp,
+        LayoutMode::MasterStack,
         LayoutMode::Scrolling,
     ] {
         for ax_first in [false, true] {
@@ -10964,7 +10949,13 @@ fn stack_tabs_follow_focus_without_arranging_windows() {
     reactor.handle_event(space_state_event(vec![screen], vec![Some(space)]));
     reactor.handle_events(apps.make_app(1, make_windows(2)));
     apps.simulate_until_quiet(&mut reactor);
-    reactor.handle_test_layout_command(LayoutCommand::ToggleStack);
+    // Master stack publishes stack tabs; both windows share its master area.
+    reactor.handle_test_layout_command(LayoutCommand::SetWorkspaceLayout {
+        workspace: None,
+        mode: LayoutMode::MasterStack,
+    });
+    reactor.handle_test_layout_command(LayoutCommand::AdjustMasterCount { delta: 1 });
+    stack_windows(&mut reactor, space, &[WindowId::new(1, 1), WindowId::new(1, 2)]);
     apps.simulate_until_quiet(&mut reactor);
     let (tx, mut rx) = actor::channel();
     reactor.channels.stack_line_tx = Some(tx);
@@ -10993,25 +10984,53 @@ fn stack_tabs_follow_focus_without_arranging_windows() {
 type Inbox<T> = actor::Receiver<T>;
 
 /// Three offset windows in a stack, with tab and broadcast events captured from the start.
+/// Master stack publishes stack tabs: all three windows sit in its master area, dropped into one
+/// group that runs along the area, so a master area on top gives a horizontal stack.
 fn stacked_reactor(
     horizontal: bool,
 ) -> (Apps, Reactor, Inbox<stack_line::Event>, Inbox<BroadcastEvent>) {
     let (mut apps, mut reactor) = test_context();
+    let space = SpaceId::new(1);
     let screen = CGRect::new(CGPoint::new(0., 0.), CGSize::new(1000., 1000.));
-    reactor.config.settings.layout.stack.stack_offset = 40.0;
-    reactor.handle_event(space_state_event(vec![screen], vec![Some(SpaceId::new(1))]));
+    let mut config = reactor.config.clone();
+    config.settings.layout.stack.stack_offset = 40.0;
+    if horizontal {
+        config.settings.layout.master_stack.master_side =
+            crate::common::config::MasterStackSide::Top;
+    }
+    reactor.handle_event(Event::ConfigUpdated(Box::new(config)));
+    reactor.handle_event(space_state_event(vec![screen], vec![Some(space)]));
     reactor.handle_events(apps.make_app(1, make_windows(3)));
     apps.simulate_until_quiet(&mut reactor);
     let (tabs_tx, tabs) = actor::channel();
     let (events_tx, events) = actor::channel();
     reactor.channels.stack_line_tx = Some(tabs_tx);
     reactor.channels.event_broadcaster = events_tx;
-    reactor.handle_test_layout_command(LayoutCommand::ToggleStack);
-    if horizontal {
-        reactor.handle_test_layout_command(LayoutCommand::ToggleOrientation);
-    }
+    reactor.handle_test_layout_command(LayoutCommand::SetWorkspaceLayout {
+        workspace: None,
+        mode: LayoutMode::MasterStack,
+    });
+    reactor.handle_test_layout_command(LayoutCommand::AdjustMasterCount { delta: 2 });
+    stack_windows(&mut reactor, space, &[1, 2, 3].map(|idx| WindowId::new(1, idx)));
     apps.simulate_until_quiet(&mut reactor);
     (apps, reactor, tabs, events)
+}
+
+/// Stacks the other windows onto the first one, as dropping each onto it does.
+fn stack_windows(reactor: &mut Reactor, space: SpaceId, windows: &[WindowId]) {
+    reactor.commit_test(|reactor, changes| {
+        for &source in &windows[1..] {
+            assert!(reactor.layout_manager.layout_engine.apply_window_drop(
+                crate::layout_engine::WindowDropRequest {
+                    source,
+                    target: windows[0],
+                    space,
+                    action: crate::layout_engine::WindowDropAction::Stack,
+                },
+            ));
+        }
+        changes.arrange(Some(space), Presentation::Instant).layout_changed = true;
+    });
 }
 
 fn last_groups(rx: &mut Inbox<stack_line::Event>) -> Option<Vec<stack_line::GroupInfo>> {
@@ -11101,12 +11120,15 @@ fn toggling_stack_tabs_reserves_and_publishes_only_while_enabled() {
             "IPC clients must receive stack data with the overlay enabled={enabled}"
         );
     }
-    reactor.handle_test_layout_command(LayoutCommand::ToggleStack);
+    reactor.handle_test_layout_command(LayoutCommand::SetWorkspaceLayout {
+        workspace: None,
+        mode: LayoutMode::Bsp,
+    });
     apps.simulate_until_quiet(&mut reactor);
     assert_eq!(
         last_groups(&mut tabs),
         Some(Vec::new()),
-        "unstacked spaces drop their bars"
+        "spaces without stacks drop their bars"
     );
 }
 
@@ -11150,32 +11172,24 @@ fn stack_tabs_keep_fullscreen_suppression_when_another_display_has_focus() {
 
 #[test]
 fn dragging_a_stack_tab_reorders_the_published_stack() {
-    for mode in [LayoutMode::Traditional, LayoutMode::Stack] {
-        let (mut apps, mut reactor, mut tabs, _) = stacked_reactor(false);
-        if mode == LayoutMode::Stack {
-            reactor.handle_test_layout_command(LayoutCommand::SetWorkspaceLayout {
-                workspace: None,
-                mode,
-            });
-            apps.simulate_until_quiet(&mut reactor);
-        }
-        let order = |groups: Option<Vec<stack_line::GroupInfo>>| {
-            let groups = groups.unwrap();
-            let group = groups.iter().max_by_key(|g| g.tabs.len()).unwrap();
-            group.tabs.iter().map(|t| t.window_id).collect::<Vec<_>>()
-        };
-        reactor.refresh_stack_tabs(SpaceId::new(1));
-        let before = order(last_groups(&mut tabs));
-        assert_eq!(before.len(), 3, "{mode:?}");
-        reactor.handle_event(Event::Command(Command::Layout(LayoutCommand::MoveStackTab {
-            window: before[0].into(),
-            target: before[2].into(),
-        })));
-        apps.simulate_until_quiet(&mut reactor);
-        let mut expected = before.clone();
-        expected.rotate_left(1);
-        assert_eq!(order(last_groups(&mut tabs)), expected, "{mode:?}");
-    }
+    let (mut apps, mut reactor, mut tabs, _) = stacked_reactor(false);
+    let order = |groups: Option<Vec<stack_line::GroupInfo>>| {
+        let groups = groups.unwrap();
+        let group = groups.iter().max_by_key(|g| g.tabs.len()).unwrap();
+        group.tabs.iter().map(|t| t.window_id).collect::<Vec<_>>()
+    };
+    reactor.refresh_stack_tabs(SpaceId::new(1));
+    let before = order(last_groups(&mut tabs));
+    let last = before.len() - 1;
+    assert!(last > 0);
+    reactor.handle_event(Event::Command(Command::Layout(LayoutCommand::MoveStackTab {
+        window: before[0].into(),
+        target: before[last].into(),
+    })));
+    apps.simulate_until_quiet(&mut reactor);
+    let mut expected = before.clone();
+    expected.rotate_left(1);
+    assert_eq!(order(last_groups(&mut tabs)), expected);
 }
 
 #[test]
@@ -11440,7 +11454,10 @@ fn disconnect_does_not_erase_display_layout_memory() {
     assert_eq!(reactor.test_active_workspace_windows(b), vec![wid]);
     assert!(has_window_in_layout(&mut reactor, b, right, wid));
     let before = active_container_tree(&reactor, b);
-    assert!(before.children.iter().any(|child| child.window_id.is_some()));
+    fn holds_window(node: &rift_protocol::ContainerTreeNode) -> bool {
+        node.window_id.is_some() || node.children.iter().any(holds_window)
+    }
+    assert!(holds_window(&before));
     window_server::set_window_spaces_override(wsid, Some(vec![b.get()]));
     window_server::set_window_ordered_in_override(wsid, Some(true));
     reactor.handle_loop_event(space_state_event_with(vec![left], vec![Some(a)], |s| {
@@ -11532,11 +11549,14 @@ fn authoritative_display_membership_round_trip_preserves_ordered_stack() {
         apps.make_app_and_settle_on_screen(&mut reactor, left, origin, 91, make_windows(4));
         reactor.handle_test_layout_command(LayoutCommand::SetWorkspaceLayout {
             workspace: None,
-            mode: LayoutMode::Traditional,
+            mode: LayoutMode::Bsp,
         });
         apps.simulate_until_quiet(&mut reactor);
-        reactor.handle_test_layout_command(LayoutCommand::Ascend);
-        reactor.handle_test_layout_command(LayoutCommand::ToggleStack);
+        stack_windows(
+            &mut reactor,
+            origin,
+            &(1..=4).map(|idx| WindowId::new(91, idx)).collect::<Vec<_>>(),
+        );
         apps.simulate_until_quiet(&mut reactor);
         let before_tree = active_container_tree(&reactor, origin);
         let before = stack_members(&before_tree);
@@ -11608,7 +11628,7 @@ fn authoritative_display_membership_round_trip_preserves_ordered_stack() {
             if returning && case == "user edit" {
                 reactor.handle_test_layout_command(LayoutCommand::SetWorkspaceLayout {
                     workspace: None,
-                    mode: LayoutMode::Bsp,
+                    mode: LayoutMode::MasterStack,
                 });
             }
             if returning && case == "new member" {
@@ -11665,12 +11685,14 @@ fn authoritative_display_membership_round_trip_preserves_ordered_stack() {
                     command_space: Some(origin),
                 });
                 reactor.handle_event(Event::WindowServerFocusChanged(windows[0], origin, None));
-                // A stack reveals only its selected member to Next/PrevWindow, so move
-                // along the stack's own axis to select the other survivor.
-                reactor.handle_test_layout_command(LayoutCommand::MoveFocus(match before[0].0 {
-                    rift_protocol::LayoutKind::HorizontalStack => Direction::Right,
-                    _ => Direction::Down,
-                }));
+                // Bsp moves focus between tiles, so select the other survivor in the stack
+                // the way a tab click does.
+                reactor.handle_event(Event::Command(Command::Reactor(
+                    ReactorCommand::FocusWindow {
+                        window_id: windows[1].into(),
+                        window_server_id: None,
+                    },
+                )));
                 apps.simulate_until_quiet(&mut reactor);
                 survivor_focus = reactor.layout_manager.layout_engine.selected_window(origin);
                 assert_eq!(
@@ -11724,7 +11746,7 @@ fn authoritative_display_membership_round_trip_preserves_ordered_stack() {
         if case == "user edit" {
             assert_eq!(
                 reactor.layout_manager.layout_engine.active_layout_mode_at(origin),
-                LayoutMode::Bsp
+                LayoutMode::MasterStack
             );
             assert!(
                 stack_members(&tree).is_empty(),
@@ -11734,12 +11756,18 @@ fn authoritative_display_membership_round_trip_preserves_ordered_stack() {
             let after = stack_members(&tree);
             assert_eq!(after.len(), 1, "{case}");
             assert_eq!(after[0].0, before[0].0, "{case}");
-            let expected: Vec<_> = before[0]
+            let mut expected: Vec<_> = before[0]
                 .1
                 .iter()
                 .copied()
                 .filter(|idx| case != "closed" || *idx != 4)
                 .collect();
+            if case == "survivor focus" {
+                // Bsp keeps a stack's selected member last, where it shows.
+                let selected = windows[1].idx.get();
+                expected.retain(|&idx| idx != selected);
+                expected.push(selected);
+            }
             assert_eq!(
                 after[0]
                     .1
@@ -11750,8 +11778,10 @@ fn authoritative_display_membership_round_trip_preserves_ordered_stack() {
                 expected,
                 "{case}"
             );
+            // Bsp opens a new window beside the stack, not inside it.
+            let beside = usize::from(case == "new member");
             assert_eq!(
-                after[0].1.len(),
+                after[0].1.len() + beside,
                 windows.len(),
                 "no missing or ghost members: {case}"
             );
@@ -11807,15 +11837,14 @@ fn simultaneous_display_membership_swap_preserves_both_original_layouts() {
         reactor.handle_event(Event::WindowServerFocusChanged(windows[0], spaces[side], None));
         reactor.handle_test_layout_command(LayoutCommand::SetWorkspaceLayout {
             workspace: None,
-            mode: LayoutMode::Traditional,
+            mode: LayoutMode::Bsp,
         });
         if side == 1 {
             reactor.handle_test_layout_command(LayoutCommand::ToggleOrientation);
             reactor.handle_test_layout_command(LayoutCommand::NextWindow);
             reactor.handle_test_layout_command(LayoutCommand::ResizeWindowBy { amount: 0.1 });
         }
-        reactor.handle_test_layout_command(LayoutCommand::Ascend);
-        reactor.handle_test_layout_command(LayoutCommand::ToggleStack);
+        stack_windows(&mut reactor, spaces[side], windows);
         apps.simulate_until_quiet(&mut reactor);
         for &wid in windows {
             assert_eq!(reactor.assigned_space_for_window_id(wid), Some(spaces[side]));
@@ -12131,6 +12160,7 @@ fn shared_destroyed_desktop_evacuates_even_when_its_display_stays_connected() {
     let (mut apps, mut reactor, ids, wsids) = shared_two_display_fixture();
     let mut config = reactor.config.clone();
     config.virtual_workspaces.workspace_rules = vec![crate::common::config::WorkspaceLayoutRule {
+        floating: None,
         workspace: WorkspaceSelector::Index(2),
         layout: None,
         display: Some(vec!["test-display-1".into()]),
@@ -12350,6 +12380,7 @@ fn shared_fullscreen_exit_needs_native_evidence_and_follows_its_workspace() {
     // A pin moves the workspace to the laptop while its member is fullscreen.
     let mut config = reactor.config.clone();
     config.virtual_workspaces.workspace_rules = vec![crate::common::config::WorkspaceLayoutRule {
+        floating: None,
         workspace: WorkspaceSelector::Index(0),
         layout: None,
         display: Some(vec!["test-display-0".into()]),
@@ -13078,6 +13109,7 @@ fn shared_mode_opens_new_windows_on_the_pointer_display() {
 fn shared_move_workspace_to_display_moves_a_rule_bound_workspace_and_suspends_the_rule() {
     let mut settings = shared_settings();
     settings.workspace_rules = vec![crate::common::config::WorkspaceLayoutRule {
+        floating: None,
         workspace: WorkspaceSelector::Index(0),
         layout: None,
         display: Some(vec!["test-display-0".into(), "right".into()]),
@@ -13149,6 +13181,7 @@ fn shared_destroyed_dormant_desktop_releases_ownership_without_rebuilding_catalo
 fn shared_explicit_move_overrides_an_unavailable_pin_across_reload_and_return() {
     let mut settings = shared_settings();
     settings.workspace_rules = vec![crate::common::config::WorkspaceLayoutRule {
+        floating: None,
         workspace: WorkspaceSelector::Index(0),
         layout: None,
         display: Some(vec!["offline-pin".into()]),
@@ -13182,8 +13215,9 @@ fn shared_explicit_move_overrides_an_unavailable_pin_across_reload_and_return() 
 
     let pin = reactor.config.virtual_workspaces.workspace_rules[0].clone();
     let layout = crate::common::config::WorkspaceLayoutRule {
+        floating: None,
         workspace: WorkspaceSelector::Name(workspace.name.clone()),
-        layout: Some(LayoutMode::Stack),
+        layout: Some(LayoutMode::MasterStack),
         display: None,
     };
     // Layout-only rules and reordering leave the effective pin unchanged.
@@ -13202,7 +13236,7 @@ fn shared_explicit_move_overrides_an_unavailable_pin_across_reload_and_return() 
             (workspace.space, workspace.rule_overridden),
             (target, overridden)
         );
-        assert_eq!(workspace.layout_mode(), LayoutMode::Stack);
+        assert_eq!(workspace.layout_mode(), LayoutMode::MasterStack);
     }
     // A changed ordered rule explicitly reactivates automatic placement.
     let mut config = reactor.config.clone();
@@ -13241,6 +13275,7 @@ fn connecting_displays_balances_the_existing_global_catalog() {
                 .into_iter()
                 .enumerate()
                 .map(|(index, display)| crate::common::config::WorkspaceLayoutRule {
+                    floating: None,
                     workspace: WorkspaceSelector::Index(index),
                     layout: None,
                     display: Some(vec![format!("test-display-{display}")]),
@@ -13336,6 +13371,7 @@ fn display_rules_balance_an_existing_eight_to_two_split() {
     let topology = || Event::SpaceStateChanged(forwarded_space_state(screens.clone()));
     let names = ["B", "C", "E", "T", "X", "S", "M", "N", "G", "V"];
     let pinned = |workspace, display: &str| WorkspaceLayoutRule {
+        floating: None,
         workspace,
         layout: None,
         display: Some(vec![display.into()]),
@@ -13387,6 +13423,7 @@ fn connecting_display_applies_named_pin_after_disambiguating_native_workspaces()
     settings.default_workspace_count = 1;
     settings.workspace_names = vec!["Code".into()];
     settings.workspace_rules = vec![crate::common::config::WorkspaceLayoutRule {
+        floating: None,
         workspace: WorkspaceSelector::Name("Code".into()),
         layout: None,
         display: Some(vec!["test-display-1".into()]),
@@ -13446,6 +13483,7 @@ fn named_pin_reload_moves_immediately_without_creating_workspaces() {
         settings.default_workspace_count = 2;
         settings.workspace_names = vec!["a".into(), "d".into()];
         settings.workspace_rules = vec![crate::common::config::WorkspaceLayoutRule {
+            floating: None,
             workspace: WorkspaceSelector::Name("d".into()),
             layout: Some(LayoutMode::Bsp),
             display: Some(vec!["test-display-1".into()]),
@@ -13516,17 +13554,11 @@ fn named_pin_reload_moves_immediately_without_creating_workspaces() {
 
 #[test]
 fn floating_frames_follow_same_desktop_display_geometry_through_undock_and_redock() {
-    for (mode, width, fitted_width) in [
-        (LayoutMode::Bsp, 350., 350.),
-        (LayoutMode::Floating, 950., 700.),
-    ] {
+    for (mode, width, fitted_width) in [(Some(LayoutMode::Bsp), 350., 350.), (None, 950., 700.)] {
         let (mut apps, mut reactor, a, b) = two_displays(shared_settings());
         let window = WindowId::new(1, 1);
-        reactor.handle_test_layout_command(LayoutCommand::SetWorkspaceLayout {
-            workspace: None,
-            mode,
-        });
-        if mode != LayoutMode::Floating {
+        set_test_layout(&mut reactor, mode);
+        if mode.is_some() {
             reactor.handle_test_layout_command(LayoutCommand::ToggleWindowFloating);
         }
         apps.simulate_until_quiet(&mut reactor);
@@ -13574,7 +13606,7 @@ fn floating_frames_follow_same_desktop_display_geometry_through_undock_and_redoc
                 actual.size,
                 CGSize::new(if frame == laptop { fitted_width } else { width }, 400.)
             );
-            if mode == LayoutMode::Bsp {
+            if mode.is_some() {
                 assert_eq!(actual.origin.x, if frame == laptop { 350. } else { 600. });
             }
         }
@@ -13584,9 +13616,9 @@ fn floating_frames_follow_same_desktop_display_geometry_through_undock_and_redoc
 #[test]
 fn floating_display_transfer_round_trip_preserves_user_geometry() {
     for (mode, single_window) in [
-        (LayoutMode::Bsp, false),
-        (LayoutMode::Bsp, true),
-        (LayoutMode::Floating, false),
+        (Some(LayoutMode::Bsp), false),
+        (Some(LayoutMode::Bsp), true),
+        (None, false),
     ] {
         let (mut apps, mut reactor, _, _) = two_displays(shared_settings());
         let window = WindowId::new(1, 1);
@@ -13599,11 +13631,8 @@ fn floating_display_transfer_round_trip_preserves_user_geometry() {
                 Some(MouseState::Up),
             )
         };
-        reactor.handle_test_layout_command(LayoutCommand::SetWorkspaceLayout {
-            workspace: None,
-            mode,
-        });
-        if mode != LayoutMode::Floating {
+        set_test_layout(&mut reactor, mode);
+        if mode.is_some() {
             reactor.handle_test_layout_command(LayoutCommand::ToggleWindowFloating);
         }
         let move_to = |index| {
@@ -13769,9 +13798,7 @@ fn window_moves_never_relocate_workspaces_or_strand_layout_members() {
 #[test]
 fn deminiaturized_window_restores_exact_layout_including_restart() {
     for mode in [
-        LayoutMode::Traditional,
         LayoutMode::Bsp,
-        LayoutMode::Stack,
         LayoutMode::MasterStack,
         LayoutMode::Scrolling,
     ] {
@@ -14904,8 +14931,6 @@ fn native_fullscreen_restores_middle_window_exactly_across_notification_ordering
     use crate::model::window_store::InventoryWindowObservation;
     for mode in [
         LayoutMode::Bsp,
-        LayoutMode::Traditional,
-        LayoutMode::Stack,
         LayoutMode::MasterStack,
         LayoutMode::Scrolling,
     ] {
@@ -15202,5 +15227,19 @@ fn master_stack_master_area_survives_its_window_going_away() {
             original,
             "{away:?}: the returning window gets its master slot back"
         );
+    }
+}
+
+/// Run a test under a tiling layout, or on a floating workspace when `mode` is `None`.
+fn set_test_layout(reactor: &mut Reactor, mode: Option<LayoutMode>) {
+    reactor.handle_test_layout_command(LayoutCommand::SetWorkspaceLayout {
+        workspace: None,
+        mode: mode.unwrap_or_default(),
+    });
+    if mode.is_none() {
+        reactor.handle_test_layout_command(LayoutCommand::SetWorkspaceFloating {
+            workspace: None,
+            floating: true,
+        });
     }
 }

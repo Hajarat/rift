@@ -1,3 +1,4 @@
+// Modified in the Hajarat/rift fork, December 2026: three layouts (bsp, master_stack, scrolling) and a workspace floating flag.
 use tracing::trace;
 
 use super::super::{Changes, Presentation, Reactor};
@@ -14,7 +15,6 @@ pub fn build_drag_scene(
     space: SpaceId,
 ) -> crate::actor::drag::DragScene {
     crate::actor::drag::DragScene {
-        action_override: layout.drop_action_override(space),
         source_neighbors: layout.source_move_neighbors(space, source),
         targets: layout
             .drop_scene_windows(space, source)

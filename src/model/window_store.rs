@@ -1,3 +1,4 @@
+// Modified in the Hajarat/rift fork, December 2026: three layouts (bsp, master_stack, scrolling) and a workspace floating flag.
 use rift_protocol::WindowClaimFlags;
 
 use crate::actor::app::WindowId;
@@ -171,6 +172,9 @@ pub struct WindowStore {
     native_fullscreen_original_window_by_current_window: HashMap<WindowId, WindowId>,
     native_fullscreen_original_window_by_window_server: HashMap<WindowServerId, WindowId>,
     claims: HashMap<ClaimOwner, Vec<WindowId>>,
+    /// The workspace of each window dropped here before the layout engine removed it, so the
+    /// engine's removal still finds where the window was (see `last_workspace_for_window`).
+    departed: HashMap<WindowId, VirtualWorkspaceId>,
 }
 
 /// Restored native lifecycle facts; placement and actor effects remain external.
@@ -755,6 +759,7 @@ impl WindowStore {
             window.info.frame.size = size;
         }
         let wsid = window.info.sys_id;
+        self.departed.remove(&window_id);
         let retained_workspace = {
             let record = self.windows.entry(window_id).or_default();
             record.state = Some(window);
@@ -1296,6 +1301,7 @@ impl WindowStore {
         if let Some(claim) = self.windows.get_mut(&window_id).and_then(|r| r.claim.as_mut()) {
             return claim.workspace.replace(assignment);
         }
+        self.departed.remove(&window_id);
         let old = self.windows.get(&window_id).and_then(|record| record.workspace);
         if old == Some(assignment) {
             return old;
@@ -1318,6 +1324,25 @@ impl WindowStore {
 
     pub fn workspace_for_window(&self, window_id: WindowId) -> Option<VirtualWorkspaceId> {
         self.windows.get(&window_id).and_then(|record| record.workspace)
+    }
+
+    /// The window's workspace, or the one it had when this store dropped it, until the layout
+    /// engine has removed it too.
+    pub(crate) fn last_workspace_for_window(
+        &self,
+        window_id: WindowId,
+    ) -> Option<VirtualWorkspaceId> {
+        self.workspace_for_window(window_id)
+            .or_else(|| self.departed.get(&window_id).copied())
+    }
+
+    /// The layout engine has removed the window: its departed workspace is no longer needed.
+    pub(crate) fn forget_departed(&mut self, window_id: WindowId) {
+        self.departed.remove(&window_id);
+    }
+
+    pub(crate) fn forget_departed_app(&mut self, pid: i32) {
+        self.departed.retain(|window, _| window.pid != pid);
     }
 
     pub fn workspace_windows(&self, workspace_id: VirtualWorkspaceId) -> Vec<WindowId> {
@@ -1370,6 +1395,9 @@ impl WindowStore {
         }
         self.transfer_persistent_window_metadata(from, to);
         self.remove_window(from);
+        // `from` lives on as `to`, so neither id is a departed window.
+        self.departed.remove(&from);
+        self.departed.remove(&to);
     }
 
     fn transfer_persistent_window_metadata(&mut self, from: WindowId, to: WindowId) {
@@ -1495,6 +1523,7 @@ impl WindowStore {
         }
         if let Some(assignment) = record.workspace {
             self.remove_window_from_workspace_index(window_id, assignment);
+            self.departed.insert(window_id, assignment);
         }
         if let Some(wsid) = record.window_server_id {
             self.remove_window_server_state(wsid);
@@ -1564,6 +1593,14 @@ impl WindowStore {
             if record.workspace == Some(old) {
                 record.workspace = replacement;
             }
+        }
+        match replacement {
+            Some(id) => {
+                for workspace in self.departed.values_mut().filter(|workspace| **workspace == old) {
+                    *workspace = id;
+                }
+            }
+            None => self.departed.retain(|_, workspace| *workspace != old),
         }
         for wid in self.claims.values().flatten() {
             if let Some(claim) = self.windows.get_mut(wid).and_then(|r| r.claim.as_mut())

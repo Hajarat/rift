@@ -1,5 +1,6 @@
 // Modified in the Hajarat/rift fork, December 2026: legacy commands have a nesting limit, so
 // every decoded request decodes again after encoding.
+// Also three layouts (bsp, master_stack, scrolling) and a workspace floating flag.
 use std::path::PathBuf;
 
 use serde::de::Error as DeError;
@@ -55,7 +56,7 @@ pub struct ToggleWindowFloatingOptions {
     defaults(
         Direction = "Direction::Left",
         ResizeOrientation = "ResizeOrientation::Smart",
-        LayoutMode = "LayoutMode::Traditional"
+        LayoutMode = "LayoutMode::Bsp"
     )
 )]
 pub enum LayoutCommand {
@@ -131,6 +132,15 @@ pub enum LayoutCommand {
     SetWorkspaceLayout {
         workspace: Option<usize>,
         mode: LayoutMode,
+    },
+    /// Float every window of the active workspace, or tile them again.
+    #[command(group = 4, label = "Toggle workspace floating", order = 43)]
+    ToggleWorkspaceFloating,
+    /// Turn a workspace's floating flag on or off (active workspace when omitted).
+    #[command(skip)]
+    SetWorkspaceFloating {
+        workspace: Option<usize>,
+        floating: bool,
     },
     #[command(skip)]
     CreateWorkspace,

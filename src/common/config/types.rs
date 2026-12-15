@@ -1,4 +1,5 @@
 // Modified in the Hajarat/rift fork, December 2026: reasons on its allow attributes, for the lint gates.
+// Also three layouts (bsp, master_stack, scrolling) and a workspace floating flag.
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -128,9 +129,10 @@ pub struct VirtualWorkspaceSettings {
     pub workspace_rules: Vec<WorkspaceLayoutRule>,
 }
 
+/// Read through `legacy::ConfigRule`, which translates the removed layout names.
 #[serde_with::serde_as]
 #[derive(Serialize, Deserialize, Debug, PartialEq, Clone)]
-#[serde(deny_unknown_fields)]
+#[serde(try_from = "super::legacy::ConfigRule")]
 pub struct WorkspaceLayoutRule {
     pub workspace: WorkspaceSelector,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -141,6 +143,9 @@ pub struct WorkspaceLayoutRule {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[serde_as(as = "Option<serde_with::OneOrMany<_>>")]
     pub display: Option<Vec<String>>,
+    /// Every window of the workspace floats; the layout applies when this is turned off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub floating: Option<bool>,
 }
 
 // Allow specifying a workspace by numeric index or by name in the config.
@@ -423,8 +428,10 @@ impl VirtualWorkspaceSettings {
         }
 
         for (index, rule) in self.workspace_rules.iter().enumerate() {
-            if rule.layout.is_none() && rule.display.is_none() {
-                issues.push(format!("Workspace rule {index} has no layout or display"));
+            if rule.layout.is_none() && rule.floating.is_none() && rule.display.is_none() {
+                issues.push(format!(
+                    "Workspace rule {index} has no layout, floating or display"
+                ));
             }
             if let Some(preferences) = &rule.display
                 && (preferences.is_empty()
@@ -1354,28 +1361,6 @@ pub struct BaseLayoutSettings {
     pub window_insertion_point: Option<WindowInsertionPoint>,
 }
 
-#[derive(Serialize, Deserialize, Debug, PartialEq, Clone, ConfigSchema)]
-#[serde(deny_unknown_fields)]
-pub struct TraditionalLayoutSettings {
-    #[serde(flatten)]
-    #[setting(ignore)]
-    pub base: BaseLayoutSettings,
-    /// Use Sway-style sibling normalization when inserting nodes. New nodes receive the
-    /// average sibling weight instead of splitting the selected node's share.
-    #[serde(default = "yes")]
-    #[setting(label = "Keep windows equally sized")]
-    pub equalize_nodes: bool,
-}
-
-impl Default for TraditionalLayoutSettings {
-    fn default() -> Self {
-        Self {
-            base: BaseLayoutSettings::default(),
-            equalize_nodes: true,
-        }
-    }
-}
-
 #[derive(Serialize, Deserialize, Debug, PartialEq, Clone, Default, ConfigSchema)]
 #[serde(deny_unknown_fields)]
 pub struct BspLayoutSettings {
@@ -1391,42 +1376,39 @@ pub struct BspLayoutSettings {
     pub single_window_aspect_ratio: Option<f64>,
 }
 
+/// `[settings.layout]`. It reads and writes through [`super::legacy::LayoutWire`], which keeps an
+/// old `mode = "floating"` as it was written.
 #[derive(Serialize, Deserialize, Debug, PartialEq, Clone, Default, ConfigSchema)]
-#[serde(deny_unknown_fields)]
+#[serde(
+    try_from = "super::legacy::LayoutWire",
+    into = "super::legacy::LayoutWire"
+)]
 pub struct LayoutSettings {
     /// Settings inherited by every layout type unless overridden by its table.
-    #[serde(flatten)]
     #[setting(ignore)]
     pub base: BaseLayoutSettings,
     /// Layout used by workspaces without their own layout override.
-    #[serde(default)]
     #[setting(label = "Default layout", choices)]
     pub mode: LayoutMode,
     /// Exit fullscreen on the selected window when moving focus directionally.
-    #[serde(default)]
     #[setting(ignore)]
     pub exit_fullscreen_on_move_focus: bool,
-    /// Traditional layout configuration
-    #[serde(default)]
+    /// Workspaces without a `floating` workspace rule start floating: an old `mode = "floating"`,
+    /// with `mode` bsp. It writes back as that `mode` while `mode` stays bsp.
     #[setting(ignore)]
-    pub traditional: TraditionalLayoutSettings,
+    pub floating: bool,
     /// BSP layout configuration
-    #[serde(default)]
     #[setting(ignore)]
     pub bsp: BspLayoutSettings,
     /// Stack system configuration
-    #[serde(default)]
     #[setting(ignore)]
     pub stack: StackSettings,
     /// Master/stack layout configuration
-    #[serde(default)]
     #[setting(ignore)]
     pub master_stack: MasterStackSettings,
-    #[serde(default)]
     #[setting(ignore)]
     pub gaps: GapSettings,
     /// Scrolling layout configuration (niri-style columns)
-    #[serde(default)]
     #[setting(ignore)]
     pub scrolling: ScrollingLayoutSettings,
 }
@@ -1672,7 +1654,8 @@ pub enum StackDefaultOrientation {
 #[derive(Serialize, Deserialize, Debug, PartialEq, Clone, ConfigSchema)]
 #[serde(deny_unknown_fields)]
 pub struct StackSettings {
-    #[serde(flatten)]
+    /// The removed stack layout's shared settings: read, kept and ignored.
+    #[serde(flatten, deserialize_with = "super::legacy::stack_base")]
     #[setting(ignore)]
     pub base: BaseLayoutSettings,
     /// Stack offset - how much each stacked window is offset (in pixels)
@@ -1810,12 +1793,9 @@ impl Settings {
 impl LayoutSettings {
     pub fn base_for(&self, mode: LayoutMode) -> &BaseLayoutSettings {
         match mode {
-            LayoutMode::Traditional => &self.traditional.base,
             LayoutMode::Bsp => &self.bsp.base,
-            LayoutMode::Stack => &self.stack.base,
             LayoutMode::MasterStack => &self.master_stack.base,
             LayoutMode::Scrolling => &self.scrolling.base,
-            LayoutMode::Floating => &self.base,
         }
     }
 

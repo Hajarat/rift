@@ -1,3 +1,4 @@
+// Modified in the Hajarat/rift fork, December 2026: three layouts (bsp, master_stack, scrolling) and a workspace floating flag.
 //! Single-owner drag interaction primitives.
 //!
 //! The event tap only publishes the latest pointer value. Geometry and drag
@@ -715,7 +716,7 @@ fn hit_test_available(
             space: target.space,
             frame: target.frame,
             zone,
-            action: scene.action_override.unwrap_or_else(|| resolve_action(zone, center)),
+            action: resolve_action(zone, center),
         })
     };
 
@@ -732,8 +733,7 @@ fn hit_test_available(
         && let Some(space) = source.current_space
         && let Some(zone) = classify_zone(source.origin_frame, point, fraction)
     {
-        if let (None, WindowDropAction::Insert(direction)) =
-            (scene.action_override, resolve_action(zone, center))
+        if let WindowDropAction::Insert(direction) = resolve_action(zone, center)
             && !scene.source_neighbors[match direction {
                 Direction::Left => 0,
                 Direction::Right => 1,
@@ -848,14 +848,12 @@ mod tests {
     }
     fn scene(frame: CGRect) -> DragScene {
         DragScene {
-            action_override: None,
             source_neighbors: [false; 4],
             targets: vec![target(2, frame)],
         }
     }
     fn scene_with(targets: Vec<DragSceneTarget>) -> DragScene {
         DragScene {
-            action_override: None,
             source_neighbors: [false; 4],
             targets,
         }
@@ -1212,16 +1210,6 @@ mod tests {
         actor.set_preview(intent, Some(there));
         let target = actor.finish(MouseButton::Left).unwrap().target.unwrap();
         assert_eq!((target.intent.window, target.intent.space), (w(3), destination));
-    }
-
-    #[test]
-    fn stack_scene_resolves_every_zone_to_swap() {
-        let mut scene = scene(rect());
-        scene.action_override = Some(WindowDropAction::Swap);
-        for point in [point(1.0, 50.0), point(100.0, 50.0)] {
-            let intent = hit_test(&scene, point, 0.25, MouseDropAction::Stack, None).unwrap();
-            assert_eq!(intent.action, WindowDropAction::Swap);
-        }
     }
 
     #[test]

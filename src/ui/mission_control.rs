@@ -1,3 +1,4 @@
+// Modified in the Hajarat/rift fork, December 2026: three layouts (bsp, master_stack, scrolling) and a workspace floating flag.
 //! Persistent window geometry; only the camera projects it into the overview.
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -951,8 +952,6 @@ impl DisplayOverview {
         for region in &mut self.regions {
             if let Some(ws) = self.workspaces.iter().find(|ws| ws.workspace_id == region.id) {
                 region.update_label(ws, &self.windows);
-                region.drops.action_override = (ws.layout_mode == "stack")
-                    .then_some(crate::layout_engine::WindowDropAction::Swap);
                 region.drops.targets.clear();
                 region.drops.targets.extend(
                     self.windows

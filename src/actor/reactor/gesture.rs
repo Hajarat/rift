@@ -1,3 +1,4 @@
+// Modified in the Hajarat/rift fork, December 2026: three layouts (bsp, master_stack, scrolling) and a workspace floating flag.
 //! Paced consumption of cumulative physical motion; no layout preparation here.
 use std::time::{Duration, Instant};
 
@@ -900,7 +901,7 @@ mod tests {
         };
         assert_eq!(
             modes,
-            vec![(ctx.space, LayoutMode::Traditional)],
+            vec![(ctx.space, LayoutMode::Bsp)],
             "empty strips must not acquire viewport strokes"
         );
         assert_eq!(

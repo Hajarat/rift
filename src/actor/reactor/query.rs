@@ -1,3 +1,4 @@
+// Modified in the Hajarat/rift fork, December 2026: three layouts (bsp, master_stack, scrolling) and a workspace floating flag.
 use std::collections::BTreeMap;
 use std::sync::mpsc::{RecvError, SyncSender, sync_channel};
 
@@ -399,6 +400,7 @@ impl Reactor {
                     windows: frames,
                     has_fullscreen,
                     layout_mode: workspace.layout_mode().to_string(),
+                    floating: workspace.floating,
                 }
             })
             .collect()
@@ -512,6 +514,7 @@ impl Reactor {
                 id: format!("{id:?}"),
                 name: workspace.name.clone(),
                 layout_mode: workspace.layout_mode().to_string(),
+                floating: workspace.floating,
                 is_active,
                 display_uuid: engine.display_uuid_for_space(space).map(str::to_owned),
                 is_focused: is_active && Some(space) == focused_space,
@@ -544,6 +547,7 @@ impl Reactor {
                     index,
                     name: workspace.name.clone(),
                     layout_mode: workspace.layout_mode().to_string(),
+                    floating: workspace.floating,
                     is_active: workspaces.active_workspace(workspace.space) == Some(id),
                 }
             })
@@ -792,6 +796,7 @@ impl Reactor {
             workspace_id: snapshot.workspace_index,
             is_active_workspace: snapshot.is_active,
             mode: snapshot.mode.to_string(),
+            floating: snapshot.floating,
             floating_windows: floating_windows.into_iter().map(Into::into).collect(),
             tiled_windows: tiled_windows.into_iter().map(Into::into).collect(),
             focused_window: focused_window.map(Into::into),

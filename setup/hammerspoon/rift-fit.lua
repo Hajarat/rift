@@ -51,7 +51,7 @@ function M.fit()
   query({ "query", "displays" }, function(displays)
     for _, d in ipairs(displays) do
       query({ "query", "layout", "--display", d.uuid }, function(l)
-        if l.mode == "floating" then return end
+        if l.floating then return end
         for _, node in ipairs(windows(l.container_tree, {})) do pcall(fitOne, node) end
       end)
     end

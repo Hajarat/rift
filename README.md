@@ -1,3 +1,4 @@
+<!-- Modified in the Hajarat/rift fork, December 2026: three layouts (bsp, master_stack, scrolling) and a workspace floating flag. -->
 <div align="center">
 
 # rift
@@ -24,13 +25,11 @@
 </div>
 
 ## features
-- multiple layout styles
-  - tiling (i3/sway-like)
-  - scrolling columns (niri-style)
-  - binary space partitioning (bspwm-like)
-  - stack (accordion)
+- three layout styles
+  - binary space partitioning (bspwm-like), the default
   - master-stack (dwm-like)
-  - floating (independent window frames with optional stacks)
+  - scrolling columns (niri-style)
+- floating workspaces: one flag floats every window of a workspace, and turning it off tiles them again
 - menubar icon that opens a menu for switching workspaces, changing layouts, and accessing quick rift controls <details> <summary><sup>click to see the menu bar icon</sup></summary><img src="assets/menu_menu.png" alt="Rift menu bar icon" /></details>
 - save and restore layouts from the menu bar or CLI, with reusable layouts listed from a configurable folder <details> <summary><sup>click to see the menu</sup></summary><img src="assets/menu_layouts.png" alt="Rift menu for restoring layouts" /></details>
 - niri-style mission control for viewing workspaces and dragging windows between them <details><summary><sup>click to see mission control</sup></summary><img src="assets/mission_control_demo.gif" alt="Rift Mission Control view" /></details>

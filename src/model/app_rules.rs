@@ -1,3 +1,4 @@
+// Modified in the Hajarat/rift fork, December 2026: three layouts (bsp, master_stack, scrolling) and a workspace floating flag.
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use regex::{Regex, RegexBuilder};
 use tracing::warn;
@@ -46,6 +47,8 @@ pub struct AppRuleEffects {
     pub size: Option<AppRuleSize>,
     pub focus: bool,
     pub was_rule_floating: bool,
+    /// The window took its saved placement and floating state from a layout file.
+    pub(crate) restored: bool,
 }
 
 impl AppRuleEffects {

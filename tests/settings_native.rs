@@ -1,5 +1,6 @@
 // Modified in the Hajarat/rift fork, December 2026: reasons on its allow attributes, for the lint gates.
-pub use rift_wm::{actor, common, layout_engine, sys, ui};
+// Also three layouts (bsp, master_stack, scrolling) and a workspace floating flag.
+pub use rift_wm::{actor, common, layout_engine, model, sys, ui};
 #[allow(
     dead_code,
     unused_imports,

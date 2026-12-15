@@ -1,3 +1,4 @@
+// Modified in the Hajarat/rift fork, December 2026: three layouts (bsp, master_stack, scrolling) and a workspace floating flag.
 use super::matcher::MatchScope;
 use super::snapshot::PersistedLayout;
 use super::*;
@@ -149,8 +150,9 @@ impl PersistedLayout {
 
 impl LayoutEngine {
     /// Everything fallible happens before the first mutation. After that, a window absent from the
-    /// file keeps its assignment and floating state, a saved window with no live match leaves no
-    /// trace, and anything outside the mapped workspaces is not touched.
+    /// file keeps its assignment and floating state (unless only its workspace's flag, which the
+    /// file replaces, floated it), a saved window with no live match leaves no trace, and anything
+    /// outside the mapped workspaces is not touched.
     pub fn restore_layout(
         &mut self,
         path: PathBuf,
@@ -181,6 +183,15 @@ impl LayoutEngine {
             })
             .collect();
         let targets: Vec<_> = mappings.iter().map(|(_, target)| *target).collect();
+        let flagged: Vec<_> = targets
+            .iter()
+            .copied()
+            .filter(|&target| self.workspaces[target].floating)
+            .collect();
+        let sitting_out: Vec<_> = (targets.iter())
+            .flat_map(|target| self.sitting_out(window_store, *target))
+            .filter(|window| window_store.contains_window(*window))
+            .collect();
         // Candidates still waiting in a replaced workspace lose their slots with its tree.
         self.persistence.pending.retain(|_, saved| !targets.contains(&saved.workspace));
         for &(source, target) in &mappings {
@@ -217,6 +228,7 @@ impl LayoutEngine {
                 self.discard_saved_window(window, previous);
             }
         }
+        self.settle_floating_focus();
 
         let mut report = RestoreReport {
             workspaces_replaced: mappings.len(),
@@ -236,15 +248,24 @@ impl LayoutEngine {
             };
             let frame = window.frame_monotonic;
             let evidence = WindowFingerprint::of(live, window);
-            let matched = self.reconcile_saved_window(window_store, live, &evidence, scope);
+            let matched = self.reconcile_saved_window(window_store, live, &evidence, scope, None);
             report.matched += usize::from(matched);
+            if !matched
+                && flagged.contains(&target)
+                && !self.workspaces[target].floating
+                && self.floating.is_floating(live)
+                && !self.floating.has_own_reason(live)
+            {
+                // It floated for the flag the file turned off, so it tiles with the rest.
+                self.floating.remove_floating(live);
+            }
+            // A match can move the window: the workspace it ends on decides.
+            let owner = window_store.workspace_for_window(live).unwrap_or(target);
             if !matched && self.floating.is_floating(live) {
                 self.floating_positions.store_if_absent(target, live, frame);
             }
-            // Rebuild the projection for both outcomes: a matched floating window needs its
-            // runtime-only active entry, and a current window absent from the file needs a slot
+            // Lay it out for both outcomes: a current window absent from the file needs a slot
             // in the replaced tree.
-            let owner = window_store.workspace_for_window(live).unwrap_or(target);
             let (from, space) = (self.workspaces[target].space, self.workspaces[owner].space);
             if from != space {
                 report.moved.push((live, from, space));
@@ -253,6 +274,10 @@ impl LayoutEngine {
             if self.focused_window == Some(live) {
                 self.workspaces.set_last_focused_window(space, owner, Some(live));
             }
+        }
+        // A window that sat out before the restore (minimised) sits out in the restored layout.
+        for window in sitting_out {
+            self.suspend_window(window_store, window);
         }
         let unmatched: Vec<_> = (self.persistence.pending.iter())
             .filter(|(_, saved)| targets.contains(&saved.workspace))

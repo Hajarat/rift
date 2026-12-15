@@ -1,3 +1,4 @@
+// Modified in the Hajarat/rift fork, December 2026: three layouts (bsp, master_stack, scrolling) and a workspace floating flag.
 use std::collections::btree_map::Entry as BTreeEntry;
 use std::collections::hash_map::Entry;
 
@@ -77,6 +78,12 @@ impl PersistedLayout {
 
     /// Read and fully validate a layout file. Whatever fails here has touched no live state.
     pub(super) fn parse(buf: &str) -> anyhow::Result<Self> {
+        if let Some(layout) = removed_layout(buf) {
+            anyhow::bail!(
+                "the layout file uses the removed {layout} layout, so it is dropped; \
+                 Rift now arranges windows with bsp, master_stack or scrolling"
+            );
+        }
         let mut persisted: Self = match ron::from_str(buf) {
             Ok(persisted) => persisted,
             Err(original_error) => {
@@ -188,7 +195,7 @@ impl PersistedLayout {
     /// identity without a fingerprint has no evidence with which to match a live window, and a
     /// fingerprint without a location has nowhere to restore it to: both are dropped here.
     fn resolve_locations(&mut self, positions: FloatingPositionStore) {
-        let marked = self.floating.take_persisted_windows();
+        let [marked, by_hand, by_rule] = self.floating.take_persisted_windows();
         let windows = &mut self.identities.windows;
         let pending = &mut self.pending;
         for (workspace, window, frame) in positions.into_sorted() {
@@ -199,6 +206,8 @@ impl PersistedLayout {
                     fingerprint: entry.remove(),
                     workspace,
                     frame: Some(frame),
+                    by_hand: by_hand.contains(&window),
+                    by_rule: by_rule.contains(&window),
                 });
             }
         }
@@ -216,12 +225,21 @@ impl PersistedLayout {
                     {
                         return false;
                     }
+                    // A floating workspace holds its saved floats, in the order it saved them,
+                    // dormant until each is matched.
+                    Entry::Occupied(saved)
+                        if entry.floating && saved.get().workspace == workspace =>
+                    {
+                        return true;
+                    }
                     Entry::Vacant(slot) => {
                         if let Some(fingerprint) = windows.remove(&window) {
                             slot.insert(SavedWindow {
                                 fingerprint,
                                 workspace,
                                 frame: None,
+                                by_hand: false,
+                                by_rule: false,
                             });
                             return true;
                         }
@@ -255,6 +273,7 @@ impl PersistedLayout {
             native_reconcile_batch: None,
             retile_workspaces: Default::default(),
             evicted: HashMap::default(),
+            spread_floating: Default::default(),
             floating: self.floating,
             floating_positions: FloatingPositionStore::default(),
             app_rules: AppRuleEngine::default(),
@@ -291,11 +310,27 @@ impl LayoutEngine {
                 .map(|space| space.get()),
             ..PersistedIdentities::default()
         };
+        let mut by_hand = crate::common::collections::BTreeSet::new();
+        let mut by_rule = crate::common::collections::BTreeSet::new();
+        let mut reasons = |window, hand: bool, rule: bool| {
+            if hand {
+                by_hand.insert(window);
+            }
+            if rule {
+                by_rule.insert(window);
+            }
+        };
         for (&window, saved) in &self.persistence.pending {
+            // A live window can take a pending one's id (a native tab replacement rekeys it):
+            // then the live window is the one written, with its own place and reasons.
+            if window_store.workspace_for_window(window).is_some() {
+                continue;
+            }
             identities.windows.insert(window, saved.fingerprint.clone());
             if let Some(frame) = saved.frame {
                 floating.store(saved.workspace, window, frame);
             }
+            reasons(window, saved.by_hand, saved.by_rule);
         }
         for (window, state) in window_store.iter_windows() {
             // An unassigned window has no restorable location, and tiled windows carry no frame.
@@ -303,6 +338,11 @@ impl LayoutEngine {
                 continue;
             };
             identities.windows.insert(window, WindowFingerprint::of(window, state));
+            reasons(
+                window,
+                self.floating.floated_by_hand(window),
+                self.floating.floated_by_rule(window),
+            );
             if self.floating.is_floating(window) {
                 // A hidden window's live frame is its parked position, not its placement.
                 let stored = self.floating_positions.get(workspace, window).filter(|_| {
@@ -314,7 +354,11 @@ impl LayoutEngine {
         }
         ron::ser::to_string(&PersistedLayoutRef {
             schema_version: CURRENT_SCHEMA_VERSION,
-            floating: &self.floating.persisted_view(floating.positioned_windows()),
+            floating: &self.floating.persisted_view(
+                floating.positioned_windows(),
+                by_hand,
+                by_rule,
+            ),
             floating_positions: &floating,
             workspaces: &self.workspaces,
             space_display_map: &self.space_display_map,
@@ -325,13 +369,79 @@ impl LayoutEngine {
     }
 }
 
+/// The layouts this fork removed. A file holding one of their trees cannot be turned into another
+/// layout's tree, so it is dropped whole rather than half restored.
+const REMOVED_LAYOUTS: [&str; 3] = ["traditional", "stack", "floating"];
+
+/// The removed layout a layout file names, outside its strings: `layout_mode:stack`,
+/// `layout_system:traditional(..)` or the legacy `(kind:"stack",..)`.
+pub(super) fn removed_layout(buf: &str) -> Option<&'static str> {
+    let bytes = buf.as_bytes();
+    let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let skip_space = |mut i: usize| {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        i
+    };
+    let ident_at = |i: usize| {
+        let end = (i..bytes.len()).find(|&j| !is_ident(bytes[j])).unwrap_or(bytes.len());
+        (&buf[i..end], end)
+    };
+    let removed = |name: &str| REMOVED_LAYOUTS.iter().copied().find(|removed| *removed == name);
+    let (mut i, mut in_string, mut escaped) = (0, false, false);
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_string {
+            match b {
+                _ if escaped => escaped = false,
+                b'\\' => escaped = true,
+                b'"' => in_string = false,
+                _ => {}
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'"' {
+            in_string = true;
+            i += 1;
+            continue;
+        }
+        if !is_ident(b) || (i > 0 && is_ident(bytes[i - 1])) {
+            i += 1;
+            continue;
+        }
+        let (word, end) = ident_at(i);
+        let colon = skip_space(end);
+        if bytes.get(colon) == Some(&b':') {
+            let value = skip_space(colon + 1);
+            match word {
+                "layout_mode" | "layout_system" => {
+                    if let Some(name) = removed(ident_at(value).0) {
+                        return Some(name);
+                    }
+                }
+                "kind" if i > 0 && bytes[i - 1] == b'(' && bytes.get(value) == Some(&b'"') => {
+                    let name = ident_at(value + 1).0;
+                    if bytes.get(value + 1 + name.len()) == Some(&b'"')
+                        && let Some(name) = removed(name)
+                    {
+                        return Some(name);
+                    }
+                }
+                _ => {}
+            }
+        }
+        i = end;
+    }
+    None
+}
+
 pub(super) fn migrate_legacy_layout_system_tags(input: &str) -> Option<String> {
-    const TAGS: [(&str, &str); 5] = [
-        ("(kind:\"traditional\",", "traditional(("),
+    const TAGS: [(&str, &str); 3] = [
         ("(kind:\"bsp\",", "bsp(("),
         ("(kind:\"master_stack\",", "master_stack(("),
         ("(kind:\"scrolling\",", "scrolling(("),
-        ("(kind:\"stack\",", "stack(("),
     ];
 
     let mut output = String::with_capacity(input.len());

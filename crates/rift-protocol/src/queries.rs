@@ -1,3 +1,4 @@
+// Modified in the Hajarat/rift fork, December 2026: three layouts (bsp, master_stack, scrolling) and a workspace floating flag.
 use std::fmt;
 
 use serde::de::{self, MapAccess, SeqAccess, Visitor};
@@ -146,6 +147,9 @@ pub struct WorkspaceData {
     pub index: usize,
     pub name: String,
     pub layout_mode: String,
+    /// Every window of the workspace floats; the layout mode applies when this is off.
+    #[serde(default)]
+    pub floating: bool,
     pub is_active: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display_uuid: Option<String>,
@@ -163,6 +167,8 @@ pub struct WorkspaceLayoutData {
     pub index: usize,
     pub name: String,
     pub layout_mode: String,
+    #[serde(default)]
+    pub floating: bool,
     pub is_active: bool,
 }
 
@@ -181,6 +187,9 @@ pub struct LayoutStateData {
     pub workspace_id: usize,
     pub is_active_workspace: bool,
     pub mode: String,
+    /// The workspace's floating flag.
+    #[serde(default)]
+    pub floating: bool,
     pub floating_windows: Vec<WindowId>,
     pub tiled_windows: Vec<WindowId>,
     pub focused_window: Option<WindowId>,
