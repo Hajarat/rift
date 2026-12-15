@@ -3501,45 +3501,6 @@ workspace_rules = [{ workspace = 0, layout = "floating",
             assert_eq!(rows[1]["layout"].as_str(), Some("bsp"), "fresh pick: {rows}");
         }
 
-        /// Resetting and setting a display leaves an untouched middle rule in place.
-        #[test]
-        #[ignore = "a decision for Hassan: whether a Settings save carries each rule's identity"]
-        fn reset_display_keeps_middle() {
-            let text = format!(
-                "{PREFIX}workspace_rules=[\n  {{workspace=0,layout='bsp',display='left'}},\n  {{workspace=0,layout='scrolling',display='right'}},\n  # third, untouched\n  {{workspace=0,layout='traditional'}},\n  {{workspace=0,layout='scrolling'}},\n]\n"
-            );
-            let saved = save(&text, |s| {
-                set_workspace_display(s, 0, vec![]);
-                set_workspace_display(s, 0, vec!["left".into()]);
-            });
-            let rows = toml::from_str::<toml::Value>(&saved).unwrap();
-            assert_eq!(
-                rows["virtual_workspaces"]["workspace_rules"][2]["layout"].as_str(),
-                Some("traditional"),
-                "third row moved: {saved}"
-            );
-        }
-
-        /// A rename, a cleared display and a pick leave an untouched rule in place.
-        #[test]
-        #[ignore = "a decision for Hassan: compound Settings edits that make an edited rule equal to an untouched one (decisions log, Round 12)"]
-        fn rename_clear_display_pick() {
-            let text = format!(
-                "{PREFIX}workspace_rules=[\n  {{workspace='scratch',layout='bsp',display='left'}},\n  # untouched\n  {{workspace='scratch',layout='traditional'}},\n  {{workspace='one',layout='bsp'}},\n]\n"
-            );
-            let saved = save(&text, |s| {
-                rename(s, 0, "scratch".into());
-                set_workspace_display(s, 0, vec![]);
-                set_workspace_display(s, 0, vec!["left".into()]);
-            });
-            let rows = toml::from_str::<toml::Value>(&saved).unwrap();
-            assert_eq!(
-                rows["virtual_workspaces"]["workspace_rules"][1]["layout"].as_str(),
-                Some("traditional"),
-                "second row moved: {saved}"
-            );
-        }
-
         /// config set takes a binding respelled in place (positional or named arguments).
         #[test]
         fn binding_same_place() {
@@ -3664,28 +3625,6 @@ workspace_rules = [{ workspace = 0, layout = "floating",
                     seq[0]["set_workspace_layout"]["mode"].as_str(),
                     Some("stack"),
                     "{seq}"
-                );
-            }
-
-            /// Two keymaps renamed in one save keep their own removed layout names.
-            #[test]
-            #[ignore = "a decision for Hassan: whether a Settings save carries each keymap's identity"]
-            fn two_renamed_keymaps_keep_their_own_removed_names() {
-                let text = "[settings]\n[keys]\n[binding_modes.nav]\n'Alt + 1'={set_workspace_layout={mode='stack'}} # nav\n[binding_modes.edit]\n'Alt + 1'={set_workspace_layout={mode='traditional'}} # edit\n";
-                let saved = save(text, |s| {
-                    s.rename_keymap("nav", "browse".into()).unwrap();
-                    s.rename_keymap("edit", "change".into()).unwrap();
-                });
-                let raw: toml::Value = toml::from_str(&saved).unwrap();
-                let mode = |key: &str| {
-                    raw["binding_modes"][key]["Alt + 1"]["set_workspace_layout"]["mode"]
-                        .as_str()
-                        .unwrap()
-                };
-                assert_eq!(
-                    (mode("browse"), mode("change")),
-                    ("stack", "traditional"),
-                    "{saved}"
                 );
             }
 

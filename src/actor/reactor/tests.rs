@@ -15243,3 +15243,73 @@ fn set_test_layout(reactor: &mut Reactor, mode: Option<LayoutMode>) {
         });
     }
 }
+
+/// A floating workspace whose mode is scrolling is no scrolling strip: its display gets no
+/// scrolling bounds.
+#[test]
+fn a_floating_scrolling_workspace_gets_no_scrolling_bounds() {
+    let mut reactor = test_reactor();
+    let s1 = SpaceId::new(1);
+    let s2 = SpaceId::new(2);
+    let left = CGRect::new(CGPoint::new(0., 0.), CGSize::new(1000., 800.));
+    let right = CGRect::new(CGPoint::new(1000., 0.), CGSize::new(1000., 800.));
+    reactor.handle_event(space_state_event(vec![left, right], vec![Some(s1), Some(s2)]));
+    reactor.handle_test_layout_event(LayoutEvent::SpaceExposed(s1, left.size));
+    reactor.handle_test_layout_event(LayoutEvent::SpaceExposed(s2, right.size));
+
+    reactor.handle_test_layout_command(LayoutCommand::SetWorkspaceLayout {
+        workspace: None,
+        mode: LayoutMode::Scrolling,
+    });
+    assert!(
+        super::animation::scrolling_bounds(&reactor, s1).is_some(),
+        "precondition: tiled Scrolling on multi-display produces scrolling bounds"
+    );
+
+    reactor.handle_test_layout_command(LayoutCommand::SetWorkspaceFloating {
+        workspace: None,
+        floating: true,
+    });
+    assert!(reactor.layout_manager.layout_engine.active_workspace_floating_at(s1));
+    assert!(
+        super::animation::scrolling_bounds(&reactor, s1).is_none(),
+        "a floating Held workspace must not be bounded as an active Scrolling strip"
+    );
+}
+
+/// The layout state of a floating workspace gives each window in its container tree the frame
+/// the window has, never a zero-sized one.
+#[test]
+fn a_floating_workspace_reports_its_windows_own_frames() {
+    let mut reactor = test_reactor();
+    let space = SpaceId::new(1);
+    let screen = CGRect::new(CGPoint::new(0., 0.), CGSize::new(1000., 800.));
+    reactor.handle_event(space_state_event(vec![screen], vec![Some(space)]));
+    reactor.handle_test_layout_event(LayoutEvent::SpaceExposed(space, screen.size));
+    reactor.handle_test_layout_command(LayoutCommand::SetWorkspaceFloating {
+        workspace: None,
+        floating: true,
+    });
+
+    let f1 = CGRect::new(CGPoint::new(50., 60.), CGSize::new(400., 300.));
+    let f2 = CGRect::new(CGPoint::new(300., 200.), CGSize::new(420., 310.));
+    for (window, frame) in [(WindowId::new(42, 1), f1), (WindowId::new(42, 2), f2)] {
+        reactor.insert_test_window_state(window, frame, None, true);
+        reactor.assign_test_window_to_active_workspace(space, window);
+        reactor.handle_test_layout_event(LayoutEvent::WindowAdded(space, window));
+    }
+
+    let state = reactor.query_layout_state(Some(space.get()), None).expect("layout state");
+    assert!(state.floating);
+    assert!(state.tiled_windows.is_empty());
+    assert_eq!(state.floating_windows.len(), 2);
+    assert!(
+        state
+            .container_tree
+            .children
+            .iter()
+            .all(|node| node.frame.size.width > 0.0 && node.frame.size.height > 0.0),
+        "query_layout_state exposed zero-sized leaves in container_tree for floating workspace: {:?}",
+        state.container_tree.children
+    );
+}

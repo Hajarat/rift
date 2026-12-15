@@ -768,15 +768,23 @@ impl Reactor {
             );
             &calculated
         };
-        let target_frames: HashMap<WindowId, Rect> = target_frames
+        let mut target_frames: HashMap<WindowId, Rect> = target_frames
             .iter()
             .map(|&(window, frame)| (window, protocol_rect(frame)))
             .collect();
+        // A floating workspace lays none of its windows out: each keeps the frame it has.
+        let workspace_windows = self.windows.workspace_windows(snapshot.workspace_id);
+        if snapshot.floating {
+            for &window in workspace_windows.iter() {
+                if let Some(state) = self.windows.window(window) {
+                    target_frames.entry(window).or_insert(protocol_rect(state.frame_monotonic));
+                }
+            }
+        }
         let tiling_area = crate::layout_engine::utils::compute_tiling_area(screen.frame, &gaps);
         attach_target_frames(&mut snapshot.container_tree, &target_frames);
         snapshot.container_tree.frame = protocol_rect(tiling_area);
         propagate_single_child_allocations(&mut snapshot.container_tree);
-        let workspace_windows = self.windows.workspace_windows(snapshot.workspace_id);
         let floating_windows: Vec<WindowId> = workspace_windows
             .iter()
             .filter(|&&wid| self.layout_manager.layout_engine.is_window_floating(wid))

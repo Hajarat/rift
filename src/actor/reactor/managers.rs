@@ -1,3 +1,4 @@
+// Modified in the Hajarat/rift fork, December 2026: three layouts (bsp, master_stack, scrolling) and a workspace floating flag.
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -14,7 +15,7 @@ use crate::actor::reactor::Reactor;
 use crate::actor::reactor::animation::AnimationManager;
 use crate::actor::{input, stack_line, wm_controller};
 use crate::common::collections::{HashMap, HashSet};
-use crate::common::config::{DragDropSettings, LayoutMode};
+use crate::common::config::DragDropSettings;
 use crate::layout_engine::LayoutEngine;
 use crate::layout_engine::engine::GroupContainerInfo;
 use crate::model::broadcast::{BroadcastEvent, BroadcastSender, protocol_workspace_id};
@@ -346,7 +347,8 @@ impl Reactor {
                     },
                 );
                 let engine = &layout.layout_engine;
-                let bounds = (engine.active_layout_mode_at(space) == LayoutMode::Scrolling)
+                let bounds = engine
+                    .active_layout_is_scrolling(space)
                     .then(|| {
                         ScrollingDisplayBounds::for_screen(frame, screens.iter().map(|s| s.frame))
                     })
@@ -518,8 +520,7 @@ impl Reactor {
             }
             if let Some(window) = changes.focus_warp
                 && changes.display_warp.is_none()
-                && self.layout_manager.layout_engine.active_layout_mode_at(space)
-                    == LayoutMode::Scrolling
+                && self.layout_manager.layout_engine.active_layout_is_scrolling(space)
                 && let Some((_, frame)) = layout.iter().find(|(wid, _)| *wid == window)
             {
                 changes.focus_warp = None;

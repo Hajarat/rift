@@ -954,6 +954,14 @@ impl LayoutEngine {
             .unwrap_or_default()
     }
 
+    /// Whether the workspace shown on `space` lays its windows out as a scrolling strip. A
+    /// floating workspace whose mode is scrolling holds its windows: it is no strip.
+    pub fn active_layout_is_scrolling(&self, space: SpaceId) -> bool {
+        self.workspaces.active_workspace(space).is_some_and(|id| {
+            matches!(self.workspaces[id].layout_system, LayoutSystemKind::Scrolling(_))
+        })
+    }
+
     pub(crate) fn focus_changes_geometry(&self, space: SpaceId) -> bool {
         self.workspaces
             .active_layout_for_space(space)
@@ -2566,8 +2574,7 @@ impl LayoutEngine {
                     }
                     self.record_focus(window_store, wid);
                     return EventResponse {
-                        changed: selection_changed
-                            && self.active_layout_mode_at(space) == LayoutMode::Scrolling,
+                        changed: selection_changed && self.active_layout_is_scrolling(space),
                         ..EventResponse::default()
                     };
                 } else {
@@ -9476,8 +9483,9 @@ mod verify_11_focus_repros {
 
     /// Windows that arrive on a floating workspace without taking focus tile, once the flag
     /// goes off, where origin/main's floating layout had them: each after the one before it.
+    /// Windows sent there tile in the held order in every layout (decision 1), which in
+    /// scrolling differs from origin/main's [1, 2, 9, 3].
     #[test]
-    #[ignore = "a decision for Hassan: where windows sent to a hidden floating workspace tile in scrolling"]
     fn windows_arriving_without_focus_tile_in_the_order_origin_main_did() {
         let failures = arrival_order_failures();
         assert!(
@@ -9485,19 +9493,6 @@ mod verify_11_focus_repros {
             "the flag going off tiles windows that arrived without focus in another order than \
              origin/main ({} of 6 scenes):\n{}",
             failures.len(),
-            failures.join("\n")
-        );
-    }
-
-    /// The same scenes, all but scrolling's send scene, which waits on its decision.
-    #[test]
-    fn windows_arriving_without_focus_tile_in_main_order_but_for_the_scrolling_send() {
-        let failures = arrival_order_failures();
-        assert!(
-            failures
-                .iter()
-                .all(|failure| failure.starts_with("  Scrolling, windows 1, 2, 3 sent")),
-            "{}",
             failures.join("\n")
         );
     }
@@ -9519,7 +9514,7 @@ mod verify_11_focus_repros {
         // holds window 9, then switches to it.
         failures.extend(tiles_differ(
             "windows 1, 2, 3 sent one by one to the hidden floating workspace of window 9",
-            [&[9, 1, 2, 3], &[3, 2, 1, 9], &[1, 2, 9, 3]],
+            [&[9, 1, 2, 3], &[3, 2, 1, 9], &[9, 1, 2, 3]],
             |mode| {
                 let mut rig = Rig::new(mode);
                 let left = rig.left;

@@ -3,7 +3,6 @@ use tracing::{info, warn};
 
 use super::super::*;
 use crate::actor::wm_controller::{WmCmd, WmCommand};
-use crate::common::config::LayoutMode;
 use crate::layout_engine::LayoutCommand;
 use crate::model::space_activation::ToggleSpaceContext;
 
@@ -160,8 +159,7 @@ impl Reactor {
             Presentation::WorkspaceSwitch
         } else if is_resize
             && target.is_some_and(|space| {
-                self.layout_manager.layout_engine.active_layout_mode_at(space)
-                    == LayoutMode::Scrolling
+                self.layout_manager.layout_engine.active_layout_is_scrolling(space)
             })
         {
             // The viewport applies sizes up front. Place neighbors on the same
