@@ -124,6 +124,8 @@ struct SavedWindow {
     by_hand: bool,
     /// An app rule floated it.
     by_rule: bool,
+    /// The file recorded the two reasons (it was saved since round 8).
+    recorded: bool,
 }
 
 /// Restoration in progress. Live windows are described by `WindowStore` and have no entry here, so
@@ -187,15 +189,40 @@ impl LayoutEngine {
         self.persistence.pending.retain(|window, _| window.pid != pid);
     }
 
+    /// The flag went off a workspace: its saved windows that floated only for the flag are tiles
+    /// now, so one found later tiles and one never found leaves no node behind.
+    pub(super) fn tile_saved_flag_floats(&mut self, workspace: VirtualWorkspaceId) {
+        for saved in self.persistence.pending.values_mut() {
+            if saved.workspace == workspace && !saved.by_hand && !saved.by_rule {
+                saved.frame = None;
+            }
+        }
+    }
+
     pub(super) fn forget_persisted_workspace(&mut self, workspace: VirtualWorkspaceId) {
         self.persistence.pending.retain(|_, saved| saved.workspace != workspace);
-        self.settle_floating_focus();
+        self.forget_vanished_floating_focus();
     }
 
     /// The floating window focused last names a window floating over tiles, or a saved one until
     /// it matches. A floating workspace's own windows float over no tiles, and a window dropped
     /// from the saved ones is no longer there to return to.
-    pub(super) fn settle_floating_focus(&mut self) {
+    pub(super) fn settle_floating_focus(&mut self, window_store: &WindowStore) {
+        let Some(window) = self.floating.last_focus() else {
+            return;
+        };
+        let pending = self.persistence.pending.get(&window).map(|saved| saved.workspace);
+        let workspace = window_store.workspace_for_window(window).or(pending);
+        if workspace.is_some_and(|workspace| self.workspaces[workspace].floating) {
+            self.floating.set_last_focus(None);
+        }
+        self.forget_vanished_floating_focus();
+    }
+
+    /// The part of `settle_floating_focus` that needs no window store, for a discarded saved
+    /// window: a window that is neither floating nor saved is no longer there to return to, and
+    /// one a floating workspace lays out floats over no tiles.
+    fn forget_vanished_floating_focus(&mut self) {
         let Some(window) = self.floating.last_focus() else {
             return;
         };

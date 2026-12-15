@@ -198,7 +198,7 @@ fn with_floating(
         .iter()
         .for_each(|(id, window, frame)| positions.store(*id, *window, *frame));
     file.replacen(
-        r#""floating":(floating_windows:[],last_floating_focus:None),"floating_positions":(positions:{})"#,
+        r#""floating":(floating_windows:[],last_floating_focus:None,reasons_saved:true),"floating_positions":(positions:{})"#,
         &format!(
             r#""floating":{},"floating_positions":{}"#,
             ron::ser::to_string(&floating).unwrap(),
@@ -951,7 +951,9 @@ mod floating_records_and_shown_windows {
 
         // A file written before the reasons were saved.
         let text = std::fs::read_to_string(&saved_file).unwrap();
-        let older = text.replace(&format!("by_hand:[{}]", ron::to_string(&w_hand).unwrap()), "");
+        let older = text
+            .replace(",reasons_saved:true", "")
+            .replace(&format!("by_hand:[{}]", ron::to_string(&w_hand).unwrap()), "");
         assert_ne!(older, text, "{text}");
         std::fs::write(&saved_file, &older).unwrap();
         // Tile w_hand, then restore the saved layout where w_hand was floated by hand.
@@ -2031,7 +2033,7 @@ mod floating_records_and_shown_windows {
         open_with_app_rule(&mut eng, &mut st, left, calculator, "com.apple.Calculator");
         assert!(eng.floating.floated_by_rule(calculator));
         let saved = eng.serialize_to_string(&st);
-        let legacy = saved.replace(
+        let legacy = saved.replace(",reasons_saved:true", "").replace(
             &format!("by_rule:[{}]", ron::to_string(&calculator).unwrap()),
             "",
         );
@@ -4553,8 +4555,9 @@ mod verify_9_floating_repros {
             );
             assert_eq!(reasons(&eng, w1), (true, false, true));
             let saved = eng.serialize_to_string(&st);
-            let stripped =
-                saved.replace(&format!("by_rule:[{}]", ron::to_string(&w1).unwrap()), "");
+            let stripped = saved
+                .replace(",reasons_saved:true", "")
+                .replace(&format!("by_rule:[{}]", ron::to_string(&w1).unwrap()), "");
             assert_ne!(stripped, saved);
             stripped
         };
@@ -8080,6 +8083,1213 @@ mod verify_11_floating_repros {
              (is_floating={}, by_rule={}), violating the S2/S3 own-reason invariant",
             eng.is_window_floating(w1),
             eng.floating.floated_by_rule(w1),
+        );
+    }
+}
+
+// Verify-12 repros (seat C), ported with their assertions; the file-format one asserts the
+// format blocker 15 asks for in place of the held(( variant it found.
+#[cfg(test)]
+mod verify_12_floating_repros {
+    use std::path::PathBuf;
+
+    use objc2_core_foundation::{CGPoint, CGRect, CGSize};
+
+    use super::*;
+    use crate::actor::app::WindowId;
+    use crate::common::config::{
+        AppWorkspaceRule, GapSettings, LayoutMode, LayoutSettings, VirtualWorkspaceSettings,
+        WorkspaceLayoutRule,
+    };
+    use crate::layout_engine::engine::{LayoutEngine, LayoutEvent};
+    use crate::layout_engine::systems::WindowQuery;
+    use crate::layout_engine::{
+        LayoutCommand, LayoutSystem, LayoutSystemKind, WindowDropAction, WindowDropRequest,
+    };
+    use crate::model::WindowStore;
+    use crate::model::reactor::WindowState;
+    use crate::model::virtual_workspace::WorkspaceContext;
+    use crate::sys::screen::SpaceId;
+    use crate::sys::window_server::WindowServerId;
+
+    fn rect(x: f64, y: f64, w: f64, h: f64) -> CGRect {
+        CGRect::new(CGPoint::new(x, y), CGSize::new(w, h))
+    }
+
+    fn screen() -> CGRect { rect(0., 0., 1440., 900.) }
+
+    fn make_state(w: WindowId, app: &str, title: &str, wsid: u32, frame: CGRect) -> WindowState {
+        let mut s = live_state(w);
+        s.info.bundle_id = Some(app.to_string());
+        s.info.title = title.to_string();
+        s.info.sys_id = Some(WindowServerId::new(wsid));
+        s.info.frame = frame;
+        s.frame_monotonic = frame;
+        s
+    }
+
+    fn open_win(
+        eng: &mut LayoutEngine,
+        st: &mut WindowStore,
+        space: SpaceId,
+        w: WindowId,
+        app: &str,
+        title: &str,
+        wsid: u32,
+        frame: CGRect,
+    ) {
+        st.insert_window(w, make_state(w, app, title, wsid, frame));
+        let Ok(Some(crate::model::AppRuleResult::Managed(effects))) = eng
+            .assign_window_with_app_info(
+                st,
+                w,
+                space,
+                crate::model::WindowRuleContext {
+                    app_bundle_id: Some(app),
+                    app_name: None,
+                    window_title: Some(title),
+                    ax_role: None,
+                    ax_subrole: None,
+                    window_tags: None,
+                    initial_size: Some(frame.size),
+                },
+                false,
+            )
+        else {
+            panic!("assign failed for {w:?}");
+        };
+        let info = crate::layout_engine::WindowLayoutInfo {
+            window_id: w,
+            title: Some(title.into()),
+            ax_role: None,
+            ax_subrole: None,
+            is_resizable: true,
+            current_size: frame.size,
+            min_size: None,
+            max_size: None,
+        };
+        let _ = eng.handle_event(
+            st,
+            LayoutEvent::WindowObserved(space, crate::layout_engine::ResolvedWindow {
+                info,
+                effects,
+            }),
+        );
+    }
+
+    fn kind_name(kind: &LayoutSystemKind) -> &'static str {
+        match kind {
+            LayoutSystemKind::Bsp(_) => "Bsp",
+            LayoutSystemKind::MasterStack(_) => "MasterStack",
+            LayoutSystemKind::Scrolling(_) => "Scrolling",
+            LayoutSystemKind::Held(_) => "Held",
+        }
+    }
+
+    fn unique_tmp(name: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("rift_verify_12_{name}_{}.ron", std::process::id()))
+    }
+
+    /// Layout files three earlier builds of this branch wrote (d7e244f, d5c1610 and 4e134f8).
+    fn fixtures() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("src/layout_engine/engine/persistence/fixtures")
+    }
+
+    /// A workspace floating by a workspace rule, the floating default or CreateWorkspace under it
+    /// holds its windows in the held layout: no tiling query or command finds a tile, and its
+    /// layout file reloads held.
+    #[test]
+    fn a_workspace_floating_by_configuration_holds_its_windows_untiled() {
+        let s1 = SpaceId::new(10);
+        let frames_map = [(s1, screen())].into_iter().collect();
+
+        let mut vw = VirtualWorkspaceSettings::default();
+        vw.workspace_rules.push(WorkspaceLayoutRule {
+            workspace: rift_protocol::WorkspaceSelector::Index(0),
+            layout: Some(LayoutMode::MasterStack),
+            floating: Some(true),
+            display: None,
+        });
+        vw.workspace_rules.push(WorkspaceLayoutRule {
+            workspace: rift_protocol::WorkspaceSelector::Index(1),
+            layout: Some(LayoutMode::Scrolling),
+            floating: Some(true),
+            display: None,
+        });
+        let mut ls = LayoutSettings::default();
+        ls.floating = true; // migrated settings.layout.mode = "floating"
+
+        let mut eng = LayoutEngine::new(&vw, &ls);
+        let mut st = WindowStore::default();
+        let _ = eng.handle_event(&mut st, LayoutEvent::SpaceExposed(s1, screen().size));
+
+        let ws0 = eng.workspaces.workspace_id_at(s1, Some(0)).unwrap();
+        let ws1 = eng.workspaces.workspace_id_at(s1, Some(1)).unwrap();
+        let ws2 = eng.workspaces.workspace_id_at(s1, Some(2)).unwrap();
+
+        let mut failures = Vec::new();
+        for (label, ws) in [
+            ("ws0(rule+MasterStack)", ws0),
+            ("ws1(rule+Scrolling)", ws1),
+            ("ws2(default floating+Bsp)", ws2),
+        ] {
+            assert!(eng.workspaces[ws].floating, "{label} must start floating");
+            if !matches!(eng.workspaces[ws].layout_system, LayoutSystemKind::Held(_)) {
+                failures.push(format!(
+                    "{label}: expected LayoutSystemKind::Held, got {}",
+                    kind_name(&eng.workspaces[ws].layout_system)
+                ));
+            }
+        }
+
+        // CreateWorkspace when default is floating
+        let before = eng.workspaces.workspace_ids(s1).len();
+        let _ = eng.handle_virtual_workspace_command(
+            &mut st,
+            WorkspaceContext { space: s1, visible: &[s1] },
+            &LayoutCommand::CreateWorkspace,
+        );
+        let created = eng.workspaces.workspace_ids(s1)[before];
+        if !matches!(eng.workspaces[created].layout_system, LayoutSystemKind::Held(_)) {
+            failures.push(format!(
+                "CreateWorkspace(default floating): expected Held, got {}",
+                kind_name(&eng.workspaces[created].layout_system)
+            ));
+        }
+
+        // Tiling queries & commands on config-floating MasterStack ws0
+        let (w1, w2, w3) = (WindowId::new(1, 1), WindowId::new(1, 2), WindowId::new(1, 3));
+        open_win(
+            &mut eng,
+            &mut st,
+            s1,
+            w1,
+            "com.a.A",
+            "W1",
+            101,
+            rect(10., 10., 400., 300.),
+        );
+        open_win(
+            &mut eng,
+            &mut st,
+            s1,
+            w2,
+            "com.a.A",
+            "W2",
+            102,
+            rect(20., 20., 400., 300.),
+        );
+        open_win(
+            &mut eng,
+            &mut st,
+            s1,
+            w3,
+            "com.a.A",
+            "W3",
+            103,
+            rect(30., 30., 400., 300.),
+        );
+
+        let calc0 = eng.calculate_workspace_layout(
+            s1,
+            ws0,
+            screen(),
+            &GapSettings::default(),
+            Default::default(),
+        );
+        if !calc0.is_empty() {
+            failures.push(format!(
+                "ws0 calculate_workspace_layout returned {} tiled frames",
+                calc0.len()
+            ));
+        }
+        let nbrs0 = eng.source_move_neighbors(s1, w1);
+        if nbrs0 != [false; 4] {
+            failures.push(format!("ws0 source_move_neighbors returned {nbrs0:?}"));
+        }
+        let rot = eng.handle_command(
+            &mut st,
+            Some(s1),
+            &[s1],
+            &frames_map,
+            LayoutCommand::RotateMasterStackNext,
+        );
+        if rot.changed {
+            failures.push("ws0 RotateMasterStackNext returned changed=true".into());
+        }
+        eng.focused_window = None;
+        let fs = eng.handle_command(
+            &mut st,
+            Some(s1),
+            &[s1],
+            &frames_map,
+            LayoutCommand::ToggleFullscreen,
+        );
+        if fs.changed || eng.active_workspace_for_space_has_fullscreen(s1) {
+            failures.push(format!(
+                "ws0 unfocused ToggleFullscreen set tiled fullscreen (changed={}, has_fs={})",
+                fs.changed,
+                eng.active_workspace_for_space_has_fullscreen(s1),
+            ));
+        }
+
+        // Scrolling config-floating ws1
+        let _ = eng.activate_workspace(&mut st, s1, ws1, None);
+        if eng.focus_changes_geometry(s1) {
+            failures.push("ws1(config-floating Scrolling) focus_changes_geometry=true".into());
+        }
+        if eng.layout_specific_animate_settings(s1).is_some() {
+            failures.push(format!(
+                "ws1(config-floating Scrolling) layout_specific_animate_settings={:?}",
+                eng.layout_specific_animate_settings(s1)
+            ));
+        }
+
+        // BSP config-floating ws2: drop preview & drop swap
+        let _ = eng.activate_workspace(&mut st, s1, ws2, None);
+        let (b1, b2) = (WindowId::new(2, 1), WindowId::new(2, 2));
+        open_win(
+            &mut eng,
+            &mut st,
+            s1,
+            b1,
+            "com.b.B",
+            "B1",
+            201,
+            rect(10., 10., 400., 300.),
+        );
+        open_win(
+            &mut eng,
+            &mut st,
+            s1,
+            b2,
+            "com.b.B",
+            "B2",
+            202,
+            rect(20., 20., 400., 300.),
+        );
+        let preview = eng.drop_preview_frame(
+            s1,
+            b1,
+            b2,
+            WindowDropAction::Swap,
+            screen(),
+            None,
+            &Default::default(),
+        );
+        if preview.is_some() {
+            failures.push("ws2(config-floating Bsp) drop_preview_frame returned Some".into());
+        }
+        if eng.apply_window_drop(WindowDropRequest {
+            source: b1,
+            target: b2,
+            space: s1,
+            action: WindowDropAction::Swap,
+        }) {
+            failures.push("ws2(config-floating Bsp) apply_window_drop(Swap) returned true".into());
+        }
+
+        // layout.ron keeps the held layouts in a field origin/main ignores, and writes a tiling
+        // layout in their place, which origin/main reads (verify-12 blocker 15).
+        let ron = eng.serialize_to_string(&st);
+        if ron.contains("held((") || !ron.contains("held:Some(") {
+            failures.push("saved layout.ron for config-floating workspaces writes no held layout origin/main can read past".into());
+        }
+        let reloaded = LayoutEngine::deserialize_from_str(&ron).unwrap();
+        for (label, ws) in [("ws0", ws0), ("ws1", ws1), ("ws2", ws2)] {
+            if !matches!(reloaded.workspaces[ws].layout_system, LayoutSystemKind::Held(_)) {
+                failures.push(format!(
+                    "{label}: reloaded as {}",
+                    kind_name(&reloaded.workspaces[ws].layout_system)
+                ));
+            }
+        }
+
+        assert!(
+            failures.is_empty(),
+            "config-floating workspaces violated HeldLayoutSystem contract:\n  - {}",
+            failures.join("\n  - ")
+        );
+    }
+
+    /// A workspace floating by configuration holds arrivals in the held order, so turning the flag
+    /// off tiles them in that order.
+    #[test]
+    fn a_workspace_floating_by_configuration_tiles_in_its_held_order() {
+        let s1 = SpaceId::new(10);
+        let (w1, w2, w3) = (WindowId::new(1, 1), WindowId::new(1, 2), WindowId::new(1, 3));
+
+        // Config-floating MasterStack workspace
+        let mut vw = VirtualWorkspaceSettings::default();
+        vw.workspace_rules.push(WorkspaceLayoutRule {
+            workspace: rift_protocol::WorkspaceSelector::Index(0),
+            layout: Some(LayoutMode::MasterStack),
+            floating: Some(true),
+            display: None,
+        });
+        let mut eng_cfg = LayoutEngine::new(&vw, &LayoutSettings::default());
+        let mut st_cfg = WindowStore::default();
+        let _ = eng_cfg.handle_event(&mut st_cfg, LayoutEvent::SpaceExposed(s1, screen().size));
+        open_win(
+            &mut eng_cfg,
+            &mut st_cfg,
+            s1,
+            w1,
+            "com.a.A",
+            "W1",
+            101,
+            rect(10., 10., 400., 300.),
+        );
+        let _ = eng_cfg.handle_event(&mut st_cfg, LayoutEvent::WindowFocused(s1, w1));
+        open_win(
+            &mut eng_cfg,
+            &mut st_cfg,
+            s1,
+            w2,
+            "com.a.A",
+            "W2",
+            102,
+            rect(20., 20., 400., 300.),
+        );
+        let _ = eng_cfg.handle_event(&mut st_cfg, LayoutEvent::WindowFocused(s1, w2));
+        let _ = eng_cfg.handle_event(&mut st_cfg, LayoutEvent::WindowFocused(s1, w1));
+        open_win(
+            &mut eng_cfg,
+            &mut st_cfg,
+            s1,
+            w3,
+            "com.a.A",
+            "W3",
+            103,
+            rect(30., 30., 400., 300.),
+        );
+        let ws_cfg = eng_cfg.workspaces.workspace_id_at(s1, Some(0)).unwrap();
+        assert!(eng_cfg.set_workspace_floating(&st_cfg, ws_cfg, false));
+        let ord_cfg = eng_cfg.workspaces[ws_cfg].layout_system.windows(
+            eng_cfg.workspaces[ws_cfg].active_layout().unwrap(),
+            WindowQuery::All,
+        );
+
+        // Reference: toggled-floating MasterStack workspace (which uses Held)
+        let ls_ms = LayoutSettings {
+            mode: LayoutMode::MasterStack,
+            ..LayoutSettings::default()
+        };
+        let mut eng_held = LayoutEngine::new(&VirtualWorkspaceSettings::default(), &ls_ms);
+        let mut st_held = WindowStore::default();
+        let _ = eng_held.handle_event(&mut st_held, LayoutEvent::SpaceExposed(s1, screen().size));
+        let ws_held = eng_held.workspaces.workspace_id_at(s1, Some(0)).unwrap();
+        assert!(eng_held.set_workspace_floating(&st_held, ws_held, true));
+        open_win(
+            &mut eng_held,
+            &mut st_held,
+            s1,
+            w1,
+            "com.a.A",
+            "W1",
+            101,
+            rect(10., 10., 400., 300.),
+        );
+        let _ = eng_held.handle_event(&mut st_held, LayoutEvent::WindowFocused(s1, w1));
+        open_win(
+            &mut eng_held,
+            &mut st_held,
+            s1,
+            w2,
+            "com.a.A",
+            "W2",
+            102,
+            rect(20., 20., 400., 300.),
+        );
+        let _ = eng_held.handle_event(&mut st_held, LayoutEvent::WindowFocused(s1, w2));
+        let _ = eng_held.handle_event(&mut st_held, LayoutEvent::WindowFocused(s1, w1));
+        open_win(
+            &mut eng_held,
+            &mut st_held,
+            s1,
+            w3,
+            "com.a.A",
+            "W3",
+            103,
+            rect(30., 30., 400., 300.),
+        );
+        assert!(eng_held.set_workspace_floating(&st_held, ws_held, false));
+        let ord_held = eng_held.workspaces[ws_held].layout_system.windows(
+            eng_held.workspaces[ws_held].active_layout().unwrap(),
+            WindowQuery::All,
+        );
+
+        assert_eq!(
+            ord_cfg, ord_held,
+            "config-floating MasterStack unfloat order must match Held order"
+        );
+    }
+
+    /// A floating workspace restored from a file written before held layouts (startup and
+    /// restore_layout) holds its windows untiled.
+    #[test]
+    fn a_floating_workspace_from_an_older_file_restores_held() {
+        let dir = fixtures();
+        let s1 = SpaceId::new(10);
+        let mut vw = VirtualWorkspaceSettings::default();
+        vw.app_rules.push(AppWorkspaceRule {
+            app_id: Some("com.rule.Float".into()),
+            floating: true,
+            ..AppWorkspaceRule::default()
+        });
+        let ls = LayoutSettings {
+            mode: LayoutMode::MasterStack,
+            ..LayoutSettings::default()
+        };
+        let frames_map = [(s1, screen())].into_iter().collect();
+        let mut failures = Vec::new();
+
+        for tag in ["d7e244f", "d5c1610", "4e134f8"] {
+            let path = dir.join(format!("hist_{tag}.ron"));
+            let ron = std::fs::read_to_string(&path).unwrap();
+
+            // Startup restore
+            let mut eng = LayoutEngine::deserialize_from_str(&ron).unwrap();
+            eng.finish_loading(&vw, &ls).unwrap();
+            eng.await_topology();
+            let mut st = WindowStore::default();
+            let mut inv = crate::common::collections::HashMap::default();
+            inv.insert("disp-1".to_string(), vec![s1]);
+            eng.resolve_saved_spaces(&mut st, &[(s1, "disp-1".into(), screen().size)], 1, &inv);
+            let ws1 = eng.workspaces.workspace_id_at(s1, Some(1)).unwrap();
+            open_win(
+                &mut eng,
+                &mut st,
+                s1,
+                WindowId::new(13, 1),
+                "com.b.B",
+                "F1",
+                201,
+                rect(100., 100., 500., 400.),
+            );
+            open_win(
+                &mut eng,
+                &mut st,
+                s1,
+                WindowId::new(14, 1),
+                "com.rule.Float",
+                "R2",
+                202,
+                rect(200., 150., 500., 400.),
+            );
+            open_win(
+                &mut eng,
+                &mut st,
+                s1,
+                WindowId::new(13, 2),
+                "com.b.B",
+                "M2",
+                203,
+                rect(300., 200., 500., 400.),
+            );
+
+            let calc = eng.calculate_workspace_layout(
+                s1,
+                ws1,
+                screen(),
+                &GapSettings::default(),
+                Default::default(),
+            );
+            let rot = eng.handle_command(
+                &mut st,
+                Some(s1),
+                &[s1],
+                &frames_map,
+                LayoutCommand::RotateMasterStackNext,
+            );
+            if !matches!(eng.workspaces[ws1].layout_system, LayoutSystemKind::Held(_))
+                || !calc.is_empty()
+                || rot.changed
+            {
+                failures.push(format!(
+                    "{tag}/startup: floating=true but kind={}, calc_frames={}, rotate_changed={}",
+                    kind_name(&eng.workspaces[ws1].layout_system),
+                    calc.len(),
+                    rot.changed,
+                ));
+            }
+
+            // restore_layout
+            let mut live = LayoutEngine::new(&vw, &ls);
+            let mut lst = WindowStore::default();
+            let _ = live.handle_event(&mut lst, LayoutEvent::SpaceExposed(s1, screen().size));
+            live.update_space_display(s1, Some("disp-1"));
+            open_win(
+                &mut live,
+                &mut lst,
+                s1,
+                WindowId::new(3, 1),
+                "com.b.B",
+                "F1",
+                201,
+                rect(100., 100., 500., 400.),
+            );
+            open_win(
+                &mut live,
+                &mut lst,
+                s1,
+                WindowId::new(4, 1),
+                "com.rule.Float",
+                "R2",
+                202,
+                rect(200., 150., 500., 400.),
+            );
+            open_win(
+                &mut live,
+                &mut lst,
+                s1,
+                WindowId::new(3, 2),
+                "com.b.B",
+                "M2",
+                203,
+                rect(300., 200., 500., 400.),
+            );
+            let _ = live
+                .restore_layout(
+                    path,
+                    RestoreRequest {
+                        scope: RestoreScope::Displays,
+                        active_space: s1,
+                        source: RestoreSource::CurrentSpace,
+                    },
+                    &[s1],
+                    &mut lst,
+                    &ls,
+                )
+                .unwrap();
+            let lws1 = live.workspaces.workspace_id_at(s1, Some(1)).unwrap();
+            let lcalc = live.calculate_workspace_layout(
+                s1,
+                lws1,
+                screen(),
+                &GapSettings::default(),
+                Default::default(),
+            );
+            let lrot = live.handle_command(
+                &mut lst,
+                Some(s1),
+                &[s1],
+                &frames_map,
+                LayoutCommand::RotateMasterStackNext,
+            );
+            if !matches!(live.workspaces[lws1].layout_system, LayoutSystemKind::Held(_))
+                || !lcalc.is_empty()
+                || lrot.changed
+            {
+                failures.push(format!(
+                    "{tag}/restore_layout: floating=true but kind={}, calc_frames={}, rotate_changed={}",
+                    kind_name(&live.workspaces[lws1].layout_system),
+                    lcalc.len(),
+                    lrot.changed,
+                ));
+            }
+        }
+
+        assert!(
+            failures.is_empty(),
+            "pre-round-12 files restored floating workspaces without Held:\n  - {}",
+            failures.join("\n  - ")
+        );
+    }
+
+    /// Turning the flag off while saved windows still wait tiles them: one never found leaves no
+    /// node, and one found tiles rather than floating by hand.
+    #[test]
+    fn flag_off_with_saved_windows_pending_tiles_them_and_leaves_no_node() {
+        let s1 = SpaceId::new(10);
+        let mut eng =
+            LayoutEngine::new(&VirtualWorkspaceSettings::default(), &LayoutSettings::default());
+        let mut st = WindowStore::default();
+        let _ = eng.handle_event(&mut st, LayoutEvent::SpaceExposed(s1, screen().size));
+        eng.update_space_display(s1, Some("disp-1"));
+        let ws0 = eng.workspaces.workspace_id_at(s1, Some(0)).unwrap();
+        assert!(eng.set_workspace_floating(&st, ws0, true));
+
+        let (w1, w2) = (WindowId::new(1, 1), WindowId::new(2, 1));
+        open_win(
+            &mut eng,
+            &mut st,
+            s1,
+            w1,
+            "com.a.A",
+            "W1",
+            101,
+            rect(10., 10., 400., 300.),
+        );
+        open_win(
+            &mut eng,
+            &mut st,
+            s1,
+            w2,
+            "com.b.B",
+            "W2",
+            201,
+            rect(200., 10., 400., 300.),
+        );
+        assert!(!eng.floating.floated_by_hand(w2) && !eng.floating.floated_by_rule(w2));
+        let ron = eng.serialize_to_string(&st);
+
+        // Restart: w1 and w2 are dormant in Held and pending with saved.frame = Some(...)
+        let mut rest = LayoutEngine::deserialize_from_str(&ron).unwrap();
+        rest.finish_loading(&VirtualWorkspaceSettings::default(), &LayoutSettings::default())
+            .unwrap();
+        rest.await_topology();
+        let mut rst = WindowStore::default();
+        let mut inv = crate::common::collections::HashMap::default();
+        inv.insert("disp-1".to_string(), vec![s1]);
+        rest.resolve_saved_spaces(&mut rst, &[(s1, "disp-1".into(), screen().size)], 1, &inv);
+        let rws0 = rest.workspaces.workspace_id_at(s1, Some(0)).unwrap();
+
+        // Turn floating OFF while w1 and w2 are still pending!
+        assert!(rest.set_workspace_floating(&rst, rws0, false));
+        let layout = rest.workspaces[rws0].active_layout().unwrap();
+
+        // (a) App A finishes discovery with 0 windows -> w1 is discarded.
+        assert_eq!(
+            rest.discard_unmatched_candidates_for_app(1, Some("com.a.A"), &[s1]),
+            1
+        );
+        let w1_leaked = rest.workspaces[rws0].layout_system.contains_window(layout, w1);
+        let w1_space = rest.space_with_window(&rst, w1);
+
+        // (b) App B launches and w2 matches as live window lw2 -> should tile (as origin/main does).
+        let lw2 = WindowId::new(22, 1);
+        open_win(
+            &mut rest,
+            &mut rst,
+            s1,
+            lw2,
+            "com.b.B",
+            "W2",
+            201,
+            rect(200., 10., 400., 300.),
+        );
+        let lw2_floating = rest.is_window_floating(lw2);
+        let lw2_by_hand = rest.floating.floated_by_hand(lw2);
+        let lw2_in_bsp = rest.workspaces[rws0].layout_system.contains_window(layout, lw2);
+
+        assert!(
+            !w1_leaked && w1_space.is_none() && !lw2_floating && !lw2_by_hand && lw2_in_bsp,
+            "flag-off with dormant pending windows broke: \
+             w1_leaked_in_bsp={w1_leaked} (expected false), w1_space={w1_space:?} (expected None), \
+             lw2_floating={lw2_floating} (expected false), lw2_by_hand={lw2_by_hand} (expected false), \
+             lw2_in_bsp={lw2_in_bsp} (expected true)"
+        );
+    }
+
+    /// restore_layout leaves the floating focus naming no window a restored floating workspace
+    /// holds.
+    #[test]
+    fn restore_layout_onto_a_floating_workspace_drops_the_floating_focus_it_holds() {
+        let s1 = SpaceId::new(10);
+        let frames_map = [(s1, screen())].into_iter().collect();
+        let tmp = unique_tmp("d1_restore_float_last_focus");
+
+        let mut src =
+            LayoutEngine::new(&VirtualWorkspaceSettings::default(), &LayoutSettings::default());
+        let mut sst = WindowStore::default();
+        let _ = src.handle_event(&mut sst, LayoutEvent::SpaceExposed(s1, screen().size));
+        src.update_space_display(s1, Some("disp-1"));
+        let sws0 = src.workspaces.workspace_id_at(s1, Some(0)).unwrap();
+        assert!(src.set_workspace_floating(&sst, sws0, true));
+        src.save_current_layout(tmp.clone(), &sst, Some(s1)).unwrap();
+
+        let mut live =
+            LayoutEngine::new(&VirtualWorkspaceSettings::default(), &LayoutSettings::default());
+        let mut lst = WindowStore::default();
+        let _ = live.handle_event(&mut lst, LayoutEvent::SpaceExposed(s1, screen().size));
+        live.update_space_display(s1, Some("disp-1"));
+        let h1 = WindowId::new(1, 1);
+        open_win(
+            &mut live,
+            &mut lst,
+            s1,
+            h1,
+            "com.a.A",
+            "H1",
+            101,
+            rect(10., 10., 400., 300.),
+        );
+        let _ = live.handle_event(&mut lst, LayoutEvent::WindowFocused(s1, h1));
+        let _ = live.handle_command(
+            &mut lst,
+            Some(s1),
+            &[s1],
+            &frames_map,
+            LayoutCommand::ToggleWindowFloating,
+        );
+        assert_eq!(live.floating.last_focus(), Some(h1));
+
+        let _ = live
+            .restore_layout(
+                tmp.clone(),
+                RestoreRequest {
+                    scope: RestoreScope::Workspace,
+                    active_space: s1,
+                    source: RestoreSource::CurrentSpace,
+                },
+                &[s1],
+                &mut lst,
+                &LayoutSettings::default(),
+            )
+            .unwrap();
+        let _ = std::fs::remove_file(&tmp);
+
+        let lws0 = live.workspaces.workspace_id_at(s1, Some(0)).unwrap();
+        assert!(live.workspaces[lws0].floating);
+        assert!(
+            live.workspaces[lws0]
+                .layout_system
+                .contains_window(live.workspaces[lws0].active_layout().unwrap(), h1)
+        );
+        assert_eq!(
+            live.floating.last_focus(),
+            None,
+            "floating.last_focus must not name {h1:?} now held by floating workspace {lws0:?}"
+        );
+    }
+
+    /// A saved window whose id collides with a pending float over tiles, matched onto a floating
+    /// workspace, takes no floating focus.
+    #[test]
+    fn a_colliding_saved_id_on_a_floating_workspace_takes_no_floating_focus() {
+        let s1 = SpaceId::new(10);
+        let frames_map = [(s1, screen())].into_iter().collect();
+        let tmp = unique_tmp("d2_collision_float_ws");
+        let p = WindowId::new(7, 1);
+
+        // Snapshot A: ws1 has hand float `p` over tiles -> last_floating_focus = Some(p)
+        let mut a =
+            LayoutEngine::new(&VirtualWorkspaceSettings::default(), &LayoutSettings::default());
+        let mut ast = WindowStore::default();
+        let _ = a.handle_event(&mut ast, LayoutEvent::SpaceExposed(s1, screen().size));
+        a.update_space_display(s1, Some("disp-1"));
+        let aws1 = a.workspaces.workspace_id_at(s1, Some(1)).unwrap();
+        let _ = a.activate_workspace(&mut ast, s1, aws1, None);
+        open_win(
+            &mut a,
+            &mut ast,
+            s1,
+            p,
+            "com.a.A",
+            "FloatOverTiles",
+            701,
+            rect(10., 10., 400., 300.),
+        );
+        let _ = a.handle_event(&mut ast, LayoutEvent::WindowFocused(s1, p));
+        let _ = a.handle_command(
+            &mut ast,
+            Some(s1),
+            &[s1],
+            &frames_map,
+            LayoutCommand::ToggleWindowFloating,
+        );
+        assert_eq!(a.floating.last_focus(), Some(p));
+        let ron_a = a.serialize_to_string(&ast);
+
+        // Snapshot B: ws0 is floating and holds a window with colliding id `p`
+        let mut b =
+            LayoutEngine::new(&VirtualWorkspaceSettings::default(), &LayoutSettings::default());
+        let mut bst = WindowStore::default();
+        let _ = b.handle_event(&mut bst, LayoutEvent::SpaceExposed(s1, screen().size));
+        b.update_space_display(s1, Some("disp-1"));
+        let bws0 = b.workspaces.workspace_id_at(s1, Some(0)).unwrap();
+        assert!(b.set_workspace_floating(&bst, bws0, true));
+        open_win(
+            &mut b,
+            &mut bst,
+            s1,
+            p,
+            "com.b.B",
+            "HeldOnFloatWs",
+            702,
+            rect(100., 100., 400., 300.),
+        );
+        b.save_current_layout(tmp.clone(), &bst, Some(s1)).unwrap();
+
+        let mut eng = LayoutEngine::deserialize_from_str(&ron_a).unwrap();
+        eng.finish_loading(&VirtualWorkspaceSettings::default(), &LayoutSettings::default())
+            .unwrap();
+        eng.await_topology();
+        let mut st = WindowStore::default();
+        let mut inv = crate::common::collections::HashMap::default();
+        inv.insert("disp-1".to_string(), vec![s1]);
+        eng.resolve_saved_spaces(&mut st, &[(s1, "disp-1".into(), screen().size)], 1, &inv);
+        let ews0 = eng.workspaces.workspace_id_at(s1, Some(0)).unwrap();
+        let _ = eng.activate_workspace(&mut st, s1, ews0, None);
+        let live_w = WindowId::new(77, 1);
+        open_win(
+            &mut eng,
+            &mut st,
+            s1,
+            live_w,
+            "com.b.B",
+            "HeldOnFloatWs",
+            702,
+            rect(100., 100., 400., 300.),
+        );
+        assert_eq!(eng.floating.last_focus(), Some(p));
+
+        let rep = eng
+            .restore_layout(
+                tmp.clone(),
+                RestoreRequest {
+                    scope: RestoreScope::Workspace,
+                    active_space: s1,
+                    source: RestoreSource::CurrentSpace,
+                },
+                &[s1],
+                &mut st,
+                &LayoutSettings::default(),
+            )
+            .unwrap();
+        let _ = std::fs::remove_file(&tmp);
+        assert_eq!(rep.matched, 1);
+        assert!(eng.workspaces[ews0].floating);
+        assert_eq!(
+            eng.floating.last_focus(),
+            None,
+            "pending ID collision transferred floating.last_focus onto live floating-workspace window {live_w:?}"
+        );
+    }
+
+    /// A minimised hand float remapped onto a floating workspace, or one relocated onto an
+    /// unexposed floating workspace, keeps no floating focus.
+    #[test]
+    fn a_remap_or_relocation_onto_a_floating_workspace_drops_the_floating_focus() {
+        let s1 = SpaceId::new(10);
+        let s2 = SpaceId::new(20);
+        let mut failures = Vec::new();
+
+        // Case 1: remap_space moves minimised hand-float holding last_focus onto floating ws
+        {
+            let mut eng =
+                LayoutEngine::new(&VirtualWorkspaceSettings::default(), &LayoutSettings::default());
+            let mut st = WindowStore::default();
+            let _ = eng.handle_event(&mut st, LayoutEvent::SpaceExposed(s1, screen().size));
+            let _ = eng.handle_event(&mut st, LayoutEvent::SpaceExposed(s2, screen().size));
+            let ws_s1 = eng.workspaces.workspace_id_at(s1, Some(0)).unwrap();
+            assert!(eng.set_workspace_floating(&st, ws_s1, true));
+
+            let h1 = WindowId::new(1, 1);
+            open_win(
+                &mut eng,
+                &mut st,
+                s2,
+                h1,
+                "com.a.A",
+                "H1",
+                101,
+                rect(10., 10., 400., 300.),
+            );
+            let _ = eng.handle_event(&mut st, LayoutEvent::WindowFocused(s2, h1));
+            let _ = eng.handle_command(
+                &mut st,
+                Some(s2),
+                &[s1, s2],
+                &[(s1, screen()), (s2, screen())].into_iter().collect(),
+                LayoutCommand::ToggleWindowFloating,
+            );
+            assert_eq!(eng.floating.last_focus(), Some(h1));
+            st.window_mut(h1).unwrap().info.is_minimized = true;
+            let _ = eng.handle_event(&mut st, LayoutEvent::WindowSuspended(h1));
+
+            eng.remap_space(&mut st, s1, s2);
+            let owner = st.workspace_for_window(h1).unwrap();
+            assert!(eng.workspaces[owner].floating);
+            if eng.floating.last_focus().is_some() {
+                failures.push(format!(
+                    "remap_space of minimised hand-float onto floating ws left last_focus={:?}",
+                    eng.floating.last_focus()
+                ));
+            }
+        }
+
+        // Case 2: relocate_window_to_active_workspace onto unexposed floating ws (active_layout() == None)
+        {
+            let mut vw = VirtualWorkspaceSettings::default();
+            vw.workspace_rules.push(WorkspaceLayoutRule {
+                workspace: rift_protocol::WorkspaceSelector::Index(0),
+                layout: None,
+                floating: Some(true),
+                display: None,
+            });
+            let mut eng = LayoutEngine::new(&vw, &LayoutSettings::default());
+            let mut st = WindowStore::default();
+            let _ = eng.handle_event(&mut st, LayoutEvent::SpaceExposed(s1, screen().size));
+            let ws_s1 = eng.workspaces.workspace_id_at(s1, Some(0)).unwrap();
+            assert!(eng.set_workspace_floating(&st, ws_s1, false));
+            eng.workspaces.ensure_space_initialized(s2);
+            let ws_s2 = eng.workspaces.workspace_id_at(s2, Some(0)).unwrap();
+            assert!(
+                eng.workspaces[ws_s2].floating && eng.workspaces[ws_s2].active_layout().is_none()
+            );
+
+            let h1 = WindowId::new(1, 1);
+            open_win(
+                &mut eng,
+                &mut st,
+                s1,
+                h1,
+                "com.a.A",
+                "H1",
+                101,
+                rect(10., 10., 400., 300.),
+            );
+            let _ = eng.handle_event(&mut st, LayoutEvent::WindowFocused(s1, h1));
+            let _ = eng.handle_command(
+                &mut st,
+                Some(s1),
+                &[s1],
+                &[(s1, screen())].into_iter().collect(),
+                LayoutCommand::ToggleWindowFloating,
+            );
+            assert_eq!(eng.floating.last_focus(), Some(h1));
+            assert_eq!(
+                eng.relocate_window_to_active_workspace(&mut st, h1, s2),
+                Some(s1)
+            );
+            if eng.floating.last_focus().is_some() {
+                failures.push(format!(
+                    "relocate onto unexposed floating ws left last_focus={:?}",
+                    eng.floating.last_focus()
+                ));
+            }
+        }
+
+        assert!(
+            failures.is_empty(),
+            "floating.last_focus escaped settlement:\n  - {}",
+            failures.join("\n  - ")
+        );
+    }
+
+    /// A file from before round 11 whose floating focus names a floating-workspace window gives the
+    /// live window no floating focus.
+    #[test]
+    fn an_older_file_gives_no_floating_focus_to_a_floating_workspace_window() {
+        let dir = fixtures();
+        let s1 = SpaceId::new(10);
+        let mut vw = VirtualWorkspaceSettings::default();
+        vw.app_rules.push(AppWorkspaceRule {
+            app_id: Some("com.rule.Float".into()),
+            floating: true,
+            ..AppWorkspaceRule::default()
+        });
+        let ls = LayoutSettings {
+            mode: LayoutMode::MasterStack,
+            ..LayoutSettings::default()
+        };
+        let mut failures = Vec::new();
+
+        for tag in ["d7e244f", "d5c1610"] {
+            let ron = std::fs::read_to_string(dir.join(format!("hist_{tag}.ron"))).unwrap();
+            let mut eng = LayoutEngine::deserialize_from_str(&ron).unwrap();
+            eng.finish_loading(&vw, &ls).unwrap();
+            eng.await_topology();
+            let mut st = WindowStore::default();
+            let mut inv = crate::common::collections::HashMap::default();
+            inv.insert("disp-1".to_string(), vec![s1]);
+            eng.resolve_saved_spaces(&mut st, &[(s1, "disp-1".into(), screen().size)], 1, &inv);
+
+            let lf1 = WindowId::new(13, 1);
+            open_win(
+                &mut eng,
+                &mut st,
+                s1,
+                lf1,
+                "com.b.B",
+                "F1",
+                201,
+                rect(100., 100., 500., 400.),
+            );
+            let owner = st.workspace_for_window(lf1).unwrap();
+            assert!(eng.workspaces[owner].floating);
+            if eng.floating.last_focus() == Some(lf1) {
+                failures.push(format!(
+                    "{tag}: floating.last_focus names live floating-workspace window {lf1:?}"
+                ));
+            }
+        }
+
+        assert!(
+            failures.is_empty(),
+            "legacy layout.ron leaked floating.last_focus onto floating workspace:\n  - {}",
+            failures.join("\n  - ")
+        );
+    }
+
+    /// A file written before the float reasons were saved restores an app-rule float on a floating
+    /// workspace as floating by its rule, at startup and by restore_layout.
+    #[test]
+    fn a_file_without_float_reasons_keeps_an_app_rule_float_on_a_floating_workspace() {
+        let dir = fixtures();
+        let path = dir.join("hist_d7e244f.ron");
+        let ron = std::fs::read_to_string(&path).unwrap();
+        let s1 = SpaceId::new(10);
+        let mut vw = VirtualWorkspaceSettings::default();
+        vw.app_rules.push(AppWorkspaceRule {
+            app_id: Some("com.rule.Float".into()),
+            floating: true,
+            ..AppWorkspaceRule::default()
+        });
+        let ls = LayoutSettings {
+            mode: LayoutMode::MasterStack,
+            ..LayoutSettings::default()
+        };
+
+        // Startup restore
+        let mut eng = LayoutEngine::deserialize_from_str(&ron).unwrap();
+        eng.finish_loading(&vw, &ls).unwrap();
+        eng.await_topology();
+        let mut st = WindowStore::default();
+        let mut inv = crate::common::collections::HashMap::default();
+        inv.insert("disp-1".to_string(), vec![s1]);
+        eng.resolve_saved_spaces(&mut st, &[(s1, "disp-1".into(), screen().size)], 1, &inv);
+        let lr2 = WindowId::new(14, 1);
+        open_win(
+            &mut eng,
+            &mut st,
+            s1,
+            lr2,
+            "com.rule.Float",
+            "R2",
+            202,
+            rect(200., 150., 500., 400.),
+        );
+        let startup_by_rule = eng.floating.floated_by_rule(lr2);
+
+        // Moving lr2 from floating ws1 to tiled ws0 should keep it floating for its app rule!
+        let _ = eng.handle_event(&mut st, LayoutEvent::WindowFocused(s1, lr2));
+        let _ = eng.handle_virtual_workspace_command(
+            &mut st,
+            WorkspaceContext { space: s1, visible: &[s1] },
+            &LayoutCommand::MoveWindowToWorkspace {
+                workspace: rift_protocol::WorkspaceSelector::Index(0),
+                follow: true,
+                window_id: None,
+            },
+        );
+        let floating_after_move = eng.is_window_floating(lr2);
+
+        // restore_layout
+        let mut live = LayoutEngine::new(&vw, &ls);
+        let mut lst = WindowStore::default();
+        let _ = live.handle_event(&mut lst, LayoutEvent::SpaceExposed(s1, screen().size));
+        live.update_space_display(s1, Some("disp-1"));
+        let r2 = WindowId::new(4, 1);
+        open_win(
+            &mut live,
+            &mut lst,
+            s1,
+            r2,
+            "com.rule.Float",
+            "R2",
+            202,
+            rect(200., 150., 500., 400.),
+        );
+        assert!(
+            live.floating.floated_by_rule(r2),
+            "precondition: rule float before restore_layout"
+        );
+        let _ = live
+            .restore_layout(
+                path,
+                RestoreRequest {
+                    scope: RestoreScope::Displays,
+                    active_space: s1,
+                    source: RestoreSource::CurrentSpace,
+                },
+                &[s1],
+                &mut lst,
+                &ls,
+            )
+            .unwrap();
+        let restore_by_rule = live.floating.floated_by_rule(r2);
+
+        assert!(
+            startup_by_rule && floating_after_move && restore_by_rule,
+            "pre-round-8 layout.ron dropped floated_by_rule on floating workspace: \
+             startup_by_rule={startup_by_rule}, floating_after_move_to_tiled_ws={floating_after_move}, \
+             restore_layout_by_rule={restore_by_rule}"
+        );
+    }
+
+    /// NextWindow on a floating workspace cycles in its held order, as origin/main's floating
+    /// layout did.
+    #[test]
+    fn next_window_on_a_floating_workspace_follows_its_held_order() {
+        let s1 = SpaceId::new(10);
+        let frames_map = [(s1, screen())].into_iter().collect();
+        let mut eng =
+            LayoutEngine::new(&VirtualWorkspaceSettings::default(), &LayoutSettings::default());
+        let mut st = WindowStore::default();
+        let _ = eng.handle_event(&mut st, LayoutEvent::SpaceExposed(s1, screen().size));
+        let ws0 = eng.workspaces.workspace_id_at(s1, Some(0)).unwrap();
+        assert!(eng.set_workspace_floating(&st, ws0, true));
+
+        let (w1, w2, w3) = (WindowId::new(1, 1), WindowId::new(1, 2), WindowId::new(1, 3));
+        open_win(
+            &mut eng,
+            &mut st,
+            s1,
+            w1,
+            "com.a.A",
+            "W1",
+            101,
+            rect(10., 10., 400., 300.),
+        );
+        let _ = eng.handle_event(&mut st, LayoutEvent::WindowFocused(s1, w1));
+        open_win(
+            &mut eng,
+            &mut st,
+            s1,
+            w2,
+            "com.a.A",
+            "W2",
+            102,
+            rect(200., 10., 400., 300.),
+        );
+        let _ = eng.handle_event(&mut st, LayoutEvent::WindowFocused(s1, w2));
+        let _ = eng.handle_event(&mut st, LayoutEvent::WindowFocused(s1, w1));
+        // w3 arrives after selected w1 -> Held order (and origin/main order) is [w1, w3, w2].
+        open_win(
+            &mut eng,
+            &mut st,
+            s1,
+            w3,
+            "com.a.A",
+            "W3",
+            103,
+            rect(500., 10., 400., 300.),
+        );
+
+        let held_order = eng.workspaces[ws0]
+            .layout_system
+            .windows(eng.workspaces[ws0].active_layout().unwrap(), WindowQuery::All);
+        assert_eq!(held_order, vec![w1, w3, w2]);
+
+        let n1 = eng
+            .handle_command(&mut st, Some(s1), &[s1], &frames_map, LayoutCommand::NextWindow)
+            .focus_window;
+        let n2 = eng
+            .handle_command(&mut st, Some(s1), &[s1], &frames_map, LayoutCommand::NextWindow)
+            .focus_window;
+        let n3 = eng
+            .handle_command(&mut st, Some(s1), &[s1], &frames_map, LayoutCommand::NextWindow)
+            .focus_window;
+
+        // origin/main's FloatingLayoutSystem::cycle_windows yields [Some(w3), Some(w2), Some(w1)].
+        assert_eq!(
+            [n1, n2, n3],
+            [Some(w3), Some(w2), Some(w1)],
+            "NextWindow on floating workspace ignored Held order {held_order:?}"
         );
     }
 }

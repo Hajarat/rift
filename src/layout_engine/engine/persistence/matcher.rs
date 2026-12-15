@@ -111,6 +111,7 @@ impl LayoutEngine {
         if self.saved_window_in_scope(&saved, scope) {
             let rule_floats = rule_floats.unwrap_or_else(|| window_store.rule_floating(window));
             self.adopt_saved_window(window_store, selected, window, saved, rule_floats);
+            self.settle_floating_focus(window_store);
             return true;
         }
         self.discard_saved_window(selected, saved);
@@ -140,12 +141,12 @@ impl LayoutEngine {
                     .update(WindowChange::Remove(live));
             }
             // An app rule's reason counts only while the window's rule still floats it. A file
-            // written before the reasons were saved records none; off a floating workspace such
-            // a window floated for its rule if the rule floats it still. Off a floating
+            // written before the reasons were saved records none: such a window floated for
+            // its rule if the rule floats it still, on a floating workspace too. Off a floating
             // workspace a saved float left with no rule to float it floats on by hand, as it
             // did before the restart.
             let off_flag = !self.workspaces[saved.workspace].floating;
-            let unrecorded = !saved.by_hand && !saved.by_rule && off_flag;
+            let unrecorded = !saved.by_hand && !saved.by_rule && (!saved.recorded || off_flag);
             let by_rule = (saved.by_rule || unrecorded) && rule_floats;
             let by_hand = saved.by_hand || (off_flag && !by_rule);
             self.floating.add_restored_floating(live, by_hand, by_rule);
@@ -172,7 +173,7 @@ impl LayoutEngine {
         if workspace.last_focused() == Some(window) {
             workspace.set_last_focused(None);
         }
-        self.settle_floating_focus();
+        self.forget_vanished_floating_focus();
     }
 
     pub(super) fn discard_saved_windows(&mut self, windows: Vec<WindowId>) -> usize {

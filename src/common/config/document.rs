@@ -163,24 +163,47 @@ fn patch(
     position: Option<isize>,
     written: &super::legacy::Written,
 ) -> anyhow::Result<()> {
-    // A keymap only renamed keeps its text, inline or not: commands read as another name (stack
-    // as bsp) stay as written.
-    let mut renamed: std::collections::HashMap<String, Item> = std::collections::HashMap::new();
+    // A renamed keymap keeps its text, inline or not, and is edited like any other: commands read
+    // as another name (stack as bsp) stay as written. It is the one removed keymap whose bindings
+    // read as the added one's, its references to renamed keymaps aside; with two such, which went
+    // where is not in the values, and both are written anew.
+    let mut renamed: std::collections::HashMap<String, (Item, &toml::Value)> =
+        std::collections::HashMap::new();
     if path == "binding_modes" {
-        for (key, new) in after.iter().filter(|(key, _)| !before.contains_key(*key)) {
-            if let Some((old, _)) =
-                before.iter().find(|(old, value)| !after.contains_key(*old) && *value == new)
+        let removed: Vec<_> = before.iter().filter(|(key, _)| !after.contains_key(*key)).collect();
+        let added: Vec<_> = after.iter().filter(|(key, _)| !before.contains_key(*key)).collect();
+        let alike = |old: &toml::Value, new: &toml::Value| without_modes(old) == without_modes(new);
+        for (key, new) in &added {
+            let mut olds = removed.iter().filter(|(_, old)| alike(old, new));
+            if let (Some((old, old_value)), None) = (olds.next(), olds.next())
+                && added.iter().filter(|(_, other)| alike(old_value, other)).count() == 1
                 && let Some(item) = table.get(old)
             {
-                renamed.insert(key.clone(), item.clone());
+                renamed.insert((*key).clone(), (item.clone(), *old_value));
             }
         }
     }
     for key in before.keys().chain(after.keys().filter(|key| !before.contains_key(*key))) {
-        if before.get(key) == after.get(key) {
+        // A rule's name selects another workspace once the names change.
+        let names_changed = key == "workspace_rules"
+            && before.get("workspace_names") != after.get("workspace_names");
+        if before.get(key) == after.get(key) && !names_changed {
             continue;
         }
-        if let Some(item) = renamed.remove(key) {
+        if let Some((mut item, old)) = renamed.remove(key)
+            && let Some(new) = after.get(key)
+        {
+            match (&mut item, old, new) {
+                (Item::Value(text), old, new) => {
+                    let decor = text.decor().clone();
+                    *text = edit_value(text, old, new)?;
+                    *text.decor_mut() = decor;
+                }
+                (Item::Table(text), toml::Value::Table(old), toml::Value::Table(new)) => {
+                    edit_table(text, old, new)?
+                }
+                _ => item = Item::Value(new.serialize(toml_edit::ser::ValueSerializer::new())?),
+            }
             table.insert(key, item);
             continue;
         }
@@ -242,6 +265,33 @@ fn patch(
                 continue;
             }
         }
+        // A changed command keeps the text of the parts the edit leaves alone (a removed layout
+        // name in another step of its sequence), as an array of tables too.
+        if (path == "keys" || path.starts_with("binding_modes."))
+            && let Some(old) = before.get(key)
+        {
+            if let Some(tables) = table.get_mut(actual).and_then(Item::as_array_of_tables_mut)
+                && let (Some(olds), Some(news)) = (old.as_array(), new.as_array())
+                && tables.len() == olds.len()
+                && olds.len() == news.len()
+            {
+                let pairs = olds.iter().zip(news);
+                let pairs: Vec<_> =
+                    pairs.filter_map(|(o, n)| o.as_table().zip(n.as_table())).collect();
+                if pairs.len() == news.len() {
+                    for (text, (old, new)) in tables.iter_mut().zip(pairs) {
+                        edit_table(text, old, new)?;
+                    }
+                    continue;
+                }
+            }
+            if let Some(text) = table.get(actual).and_then(Item::as_value) {
+                let mut value = edit_value(text, old, new)?;
+                *value.decor_mut() = text.decor().clone();
+                insert_value(table, actual, value);
+                continue;
+            }
+        }
         let mut value = new.serialize(toml_edit::ser::ValueSerializer::new())?;
         if new.is_table()
             && table.get(actual).and_then(Item::as_value).is_some_and(|old| old.is_array())
@@ -278,18 +328,33 @@ fn patch(
                 }
                 _ => Vec::new(),
             };
+            let mut used = vec![false; old_values.map_or(0, Vec::len)];
             for (index, element) in array.iter_mut().enumerate() {
                 let source = if key == "workspace_rules" {
                     matched.get(index).copied().flatten()
                 } else {
-                    // An element unchanged in its place keeps its own text; equal values
-                    // elsewhere (stack and bsp both read as bsp) can be spelled differently.
+                    // An element unchanged in its place keeps its own text. An equal value
+                    // elsewhere lends its text only once, and only spelled as it reads (stack
+                    // and bsp both read as bsp).
                     old_values.and_then(|values| {
-                        (values.get(index) == Some(&new_values[index]))
-                            .then_some(index)
-                            .or_else(|| values.iter().position(|old| old == &new_values[index]))
+                        (values.get(index) == Some(&new_values[index])).then_some(index).or_else(
+                            || {
+                                values.iter().enumerate().position(|(old_index, old)| {
+                                    old == &new_values[index]
+                                        && !used[old_index]
+                                        && old_array
+                                            .and_then(|array| array.get(old_index))
+                                            .is_some_and(|text| reads_as_written(text, old))
+                                })
+                            },
+                        )
                     })
                 };
+                if let Some(old_index) = source
+                    && let Some(slot) = used.get_mut(old_index)
+                {
+                    *slot = true;
+                }
                 if let Some(old_index) =
                     source.filter(|&old| old_values.unwrap()[old] == new_values[index])
                     && let Some(old) = old_array.and_then(|array| array.get(old_index))
@@ -371,6 +436,89 @@ fn patch(
     Ok(())
 }
 
+/// `text`, which read as `before`, edited to read as `after`: the parts the edit leaves alone keep
+/// their text, so a removed layout name written there stays. A part of another shape is written
+/// anew.
+fn edit_value(
+    text: &toml_edit::Value,
+    before: &toml::Value,
+    after: &toml::Value,
+) -> anyhow::Result<toml_edit::Value> {
+    if before == after {
+        return Ok(text.clone());
+    }
+    let mut edited = text.clone();
+    match (&mut edited, before, after) {
+        (toml_edit::Value::Array(items), toml::Value::Array(olds), toml::Value::Array(news))
+            if items.len() == olds.len() && olds.len() == news.len() =>
+        {
+            for ((item, old), new) in items.iter_mut().zip(olds).zip(news) {
+                let decor = item.decor().clone();
+                *item = edit_value(item, old, new)?;
+                *item.decor_mut() = decor;
+            }
+        }
+        (
+            toml_edit::Value::InlineTable(items),
+            toml::Value::Table(old),
+            toml::Value::Table(new),
+        ) => edit_table(items, old, new)?,
+        _ => return Ok(after.serialize(toml_edit::ser::ValueSerializer::new())?),
+    }
+    Ok(edited)
+}
+
+/// `table`, which read as `before`, edited to read as `after`, part by part (`edit_value`).
+fn edit_table(
+    table: &mut dyn TableLike,
+    before: &toml::map::Map<String, toml::Value>,
+    after: &toml::map::Map<String, toml::Value>,
+) -> anyhow::Result<()> {
+    for key in before.keys().filter(|key| !after.contains_key(*key)) {
+        remove_value(table, key);
+    }
+    for (key, new) in after {
+        let old = before.get(key);
+        if old == Some(new) {
+            continue;
+        }
+        let value = match (old, table.get(key).and_then(Item::as_value)) {
+            (Some(old), Some(text)) => {
+                let mut value = edit_value(text, old, new)?;
+                *value.decor_mut() = text.decor().clone();
+                value
+            }
+            _ => new.serialize(toml_edit::ser::ValueSerializer::new())?,
+        };
+        insert_value(table, key, value);
+    }
+    Ok(())
+}
+
+/// A value with every keymap a command switches to left out, so a keymap's bindings compare the
+/// same across keymap renames.
+fn without_modes(value: &toml::Value) -> toml::Value {
+    match value {
+        toml::Value::Table(table) => toml::Value::Table(
+            (table.iter())
+                .filter(|(key, _)| *key != "binding_mode")
+                .map(|(key, value)| (key.clone(), without_modes(value)))
+                .collect(),
+        ),
+        toml::Value::Array(items) => toml::Value::Array(items.iter().map(without_modes).collect()),
+        value => value.clone(),
+    }
+}
+
+/// Whether `text` is spelled as it reads (`value`): read raw, it is that value, so no removed
+/// name in it reads as another.
+fn reads_as_written(text: &toml_edit::Value, value: &toml::Value) -> bool {
+    let mut text = text.clone();
+    text.decor_mut().clear();
+    toml::from_str::<toml::map::Map<String, toml::Value>>(&format!("v = {text}"))
+        .is_ok_and(|read| read.get("v") == Some(value))
+}
+
 /// Pairs each new workspace rule with the old rule it keeps or edits, in order, so rules an edit
 /// leaves alone keep their own text and place. An edit changes rules in place, removes them or
 /// adds them; it never reorders them, nor moves a rule to another workspace (as on main, a rule
@@ -378,8 +526,9 @@ fn patch(
 /// unchanged rules, then the most edited rules, then the most properties the edited ones still
 /// have, then the fewest changed properties. A rule keeps its workspace when its selector is the
 /// same, or names the same workspace after that workspace's rename by the old and new `names`.
-/// Among equal pairings a rule pairs with the last old rule it can, so of equal old rules the one
-/// the edit left last keeps its text where it was.
+/// A selector naming the workspace by a name the edit's renames gave to another one names that one.
+/// Among equal pairings a rule pairs with the first old rule it can, so of equal old rules the one
+/// an edit moved or removed is the later one.
 pub(super) fn pair_rules(
     old: &[toml::Value],
     new: &[toml::Value],
@@ -402,12 +551,26 @@ pub(super) fn pair_rules(
             && (after == new_name
                 || after.and_then(toml::Value::as_integer) == i64::try_from(index).ok())
     };
+    // The workspace a selector names, by index, under `names`.
+    let index_of = |selector: Option<&toml::Value>, names: &Option<Vec<toml::Value>>| {
+        let selector = selector?;
+        selector
+            .as_integer()
+            .and_then(|index| usize::try_from(index).ok())
+            .or_else(|| names.as_ref()?.iter().position(|name| name == selector))
+    };
     let score = |old: &toml::Value, new: &toml::Value| -> Option<Score> {
+        let (before, after) = (old.get("workspace"), new.get("workspace"));
+        // A name the renames gave to another workspace selects that one now.
+        if let (Some(was), Some(is)) = (index_of(before, &names[0]), index_of(after, &names[1]))
+            && was != is
+        {
+            return None;
+        }
         if old == new {
             return Some((1, 0, 0, 0));
         }
         let (old, new) = (old.as_table()?, new.as_table()?);
-        let (before, after) = (old.get("workspace"), new.get("workspace"));
         if before != after && !renamed(before, after) {
             return None;
         }
@@ -434,12 +597,11 @@ pub(super) fn pair_rules(
     let mut matched = vec![None; new.len()];
     let (mut i, mut j) = (0, 0);
     while i < old.len() && j < new.len() {
-        if best[i][j] == best[i + 1][j] {
-            i += 1;
-        } else if score(&old[i], &new[j]).is_some_and(|s| best[i][j] == add(best[i + 1][j + 1], s))
-        {
+        if score(&old[i], &new[j]).is_some_and(|s| best[i][j] == add(best[i + 1][j + 1], s)) {
             matched[j] = Some(i);
             (i, j) = (i + 1, j + 1);
+        } else if best[i][j] == best[i + 1][j] {
+            i += 1;
         } else {
             j += 1;
         }

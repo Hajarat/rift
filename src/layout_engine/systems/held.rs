@@ -52,15 +52,29 @@ impl HeldLayoutSystem {
     /// An arrival goes after the selected window, or last with `end_of_tree`. The selection stays,
     /// as in the tiling layouts: the engine's insertion cursor chains windows arriving in a row.
     fn add_window(&mut self, layout: LayoutId, window: WindowId) {
+        self.add_window_after(layout, window, None);
+    }
+
+    /// Adds `window` after `after` when given and held here, else after the selection (with
+    /// `NextToSelection`) or last. The selection stays: only focus moves it.
+    pub(crate) fn add_window_after(
+        &mut self,
+        layout: LayoutId,
+        window: WindowId,
+        after: Option<WindowId>,
+    ) {
         if self.groups.contains_window(layout, window) {
             return;
         }
         // The tree is flat: every window is a child of the root.
-        let anchor = (self.insertion == WindowInsertionPoint::NextToSelection)
-            .then(|| self.groups.focused_leaf(layout))
-            .flatten();
+        let after = after.and_then(|wid| self.groups.tree.window.node_for(layout, wid));
+        let anchor = after.or_else(|| {
+            (self.insertion == WindowInsertionPoint::NextToSelection)
+                .then(|| self.groups.focused_leaf(layout).map(|(node, _)| node))
+                .flatten()
+        });
         let node = self.groups.tree.insert(match anchor {
-            Some((anchor, _)) => Placement::After(anchor),
+            Some(anchor) => Placement::After(anchor),
             None => Placement::Back(self.groups.root(layout)),
         });
         self.groups

@@ -606,16 +606,26 @@ impl LayoutEngine {
             _ => self.layout_settings.window_insertion_point_for(mode),
         } == WindowInsertionPoint::NextToSelection;
         if self.focused_window.is_some() && next_to_selection {
-            if let Some((cursor_space, cursor_workspace, cursor_layout, anchor)) =
-                self.insertion_cursor
-                && (cursor_space, cursor_workspace, cursor_layout) == (space, workspace, layout)
-                && system.window_participates(anchor)
-                && system.selected_window(layout) != Some(anchor)
-                && system.contains_window(layout, anchor)
-            {
-                let _ = system.focus(layout, Focus::Select(anchor));
-            }
+            let anchor = self.insertion_cursor.and_then(
+                |(cursor_space, cursor_workspace, cursor_layout, anchor)| {
+                    ((cursor_space, cursor_workspace, cursor_layout) == (space, workspace, layout)
+                        && system.window_participates(anchor)
+                        && system.contains_window(layout, anchor))
+                    .then_some(anchor)
+                },
+            );
             self.insertion_cursor = Some((space, workspace, layout, wid));
+            match system {
+                // A held layout's selection is the focus it returns to; the chain only places.
+                LayoutSystemKind::Held(held) => return held.add_window_after(layout, wid, anchor),
+                _ => {
+                    if let Some(anchor) = anchor
+                        && system.selected_window(layout) != Some(anchor)
+                    {
+                        let _ = system.focus(layout, Focus::Select(anchor));
+                    }
+                }
+            }
         }
         if let LayoutSystemKind::Bsp(bsp) = system {
             bsp.insert_with_constraints(layout, wid, &self.window_layout_constraints.windows);
@@ -634,23 +644,10 @@ impl LayoutEngine {
         order: &[WindowId],
         selected: Option<WindowId>,
     ) {
-        let sitting_out = self.sitting_out(window_store, workspace_id);
-        let workspace = &mut self.workspaces[workspace_id];
-        let layout = workspace.replace_layout_system(system);
-        for &wid in order {
-            workspace.layout_system.update(WindowChange::Add(layout, wid, None));
-            let out = sitting_out.contains(&wid) || window_store.is_temporarily_unavailable(wid);
-            workspace.layout_system.set_window_participation(wid, !out);
-        }
-        if let Some(selected) =
-            selected.filter(|wid| workspace.layout_system.window_participates(*wid))
-        {
-            let _ = workspace.layout_system.focus(layout, Focus::Select(selected)).handled;
-        }
         // Floats over the tiles keep sitting out too.
-        for wid in sitting_out.iter().filter(|wid| !order.contains(wid)) {
-            workspace.layout_system.set_window_participation(*wid, false);
-        }
+        let mut out = self.sitting_out(window_store, workspace_id);
+        out.extend(order.iter().filter(|wid| window_store.is_temporarily_unavailable(**wid)));
+        self.workspaces[workspace_id].rebuild_with(system, order, &out, selected);
     }
 
     /// A workspace's windows in its layout's order, then the rest of them (windows a stack or
@@ -747,7 +744,6 @@ impl LayoutEngine {
         }
         workspace.floating = floating;
         let space = workspace.space;
-        let mode = workspace.layout_mode;
         let layout = self.workspaces.active_layout(space, workspace_id);
         let shown = self.workspaces.active_workspace(space) == Some(workspace_id);
         self.forget_native_layout_for_workspace(workspace_id);
@@ -772,11 +768,12 @@ impl LayoutEngine {
             let held = HeldLayoutSystem::new(WindowInsertionPoint::EndOfTree).into();
             self.rebuild_layout(window_store, workspace_id, held, &order, selected);
             self.workspaces[workspace_id].apply_layout_settings(&self.layout_settings, None);
-            self.settle_floating_focus();
+            self.settle_floating_focus(window_store);
         } else {
             for &wid in &order {
                 self.floating.remove_floating(wid);
             }
+            self.tile_saved_flag_floats(workspace_id);
             // Tiled afresh, starting from the window that has focus.
             let focused = self.focused_window.filter(|wid| order.contains(wid));
             self.tile_afresh(window_store, workspace_id, &order, focused.or(selected));
@@ -1049,8 +1046,7 @@ impl LayoutEngine {
             .filter(belongs)
             .or_else(|| workspace.last_focused().filter(belongs))
             .or_else(|| {
-                // A floating workspace's held order is no tile to return to.
-                let layout = workspace.active_layout().filter(|_| !workspace.floating)?;
+                let layout = workspace.active_layout()?;
                 workspace.layout_system.selected_window(layout).filter(belongs).or_else(|| {
                     workspace
                         .layout_system
@@ -2094,6 +2090,7 @@ impl LayoutEngine {
         for deleted in deleted {
             self.forget_workspace(deleted);
         }
+        self.settle_floating_focus(window_store);
 
         if let Some(uuid) = self.space_display_map.remove(&old_space) {
             self.space_display_map.insert(new_space, uuid);
@@ -2874,7 +2871,8 @@ impl LayoutEngine {
             }
             LayoutCommand::NextWindow | LayoutCommand::PrevWindow => {
                 let forward = matches!(command, LayoutCommand::NextWindow);
-                let windows = if is_floating {
+                // A floating workspace cycles in its held order, as origin/main's floating layout.
+                let windows = if is_floating && !self.workspaces[workspace_id].floating {
                     self.active_floating_windows_in_workspace(window_store, space)
                 } else {
                     self.filter_active_workspace_windows(
@@ -4218,7 +4216,6 @@ impl LayoutEngine {
                 system.update(WindowChange::Add(layout, window, directional));
                 if target_floating_layout {
                     let _ = system.focus(layout, Focus::Select(window)).handled;
-                    self.settle_floating_focus();
                 }
             }
         }
@@ -4238,6 +4235,7 @@ impl LayoutEngine {
                 self.record_focus(windows, window);
             }
         }
+        self.settle_floating_focus(windows);
         true
     }
 
@@ -9737,5 +9735,253 @@ mod verify_11_focus_repros {
             failures.len(),
             failures.join("\n")
         );
+    }
+
+    /// Verify-12's focus and order repros (seat B), ported with their assertions, on the rig above.
+    mod verify_12_focus_repros {
+        use super::*;
+
+        /// The settings under which every workspace floats from the start, tiling in `mode` once
+        /// its flag goes off.
+        fn floating_settings(mode: LayoutMode) -> LayoutSettings {
+            LayoutSettings {
+                mode,
+                floating: true,
+                ..LayoutSettings::default()
+            }
+        }
+
+        /// A rig whose workspaces all float by configuration, never by a command.
+        fn configured_floating_rig(mode: LayoutMode) -> Rig {
+            Rig::with_settings(floating_settings(mode))
+        }
+
+        /// Whether the workspace shown on `space` floats its windows. (On origin/main a floating
+        /// layout's windows are not in the floating set, so the mode says it.)
+        fn configured_floats(rig: &Rig, space: SpaceId) -> bool {
+            format!("{:?}", rig.engine.active_layout_mode_at(space)) == "Floating"
+        }
+
+        /// A window that opens after an unfocused arrival closed again tiles, once the flag goes
+        /// off, where origin/main's floating layout had it: next to the focused window. (The tiling
+        /// layouts put it there too.)
+        #[test]
+        fn a_window_opening_after_an_unfocused_arrival_closed_tiles_where_origin_main_put_it() {
+            let left = SpaceId::new(1);
+            // Per layout: origin/main's tiles for the two scenes below.
+            let expected: [(LayoutMode, [&[u32]; 2]); 3] = [
+                (LayoutMode::Bsp, [&[1, 4, 2], &[1, 6, 4, 2, 3]]),
+                (LayoutMode::MasterStack, [&[2, 4, 1], &[3, 2, 4, 6, 1]]),
+                (LayoutMode::Scrolling, [&[1, 4, 2], &[1, 6, 4, 2, 3]]),
+            ];
+            let mut failures = Vec::new();
+            for (mode, [first, second]) in expected {
+                // Window 1 has focus; 2 and 3 open behind it; 3 closes; 4 opens with focus.
+                let mut rig = floating_rig(mode);
+                rig.open(left, 1, true);
+                rig.open(left, 2, false);
+                rig.open(left, 3, false);
+                rig.close(3);
+                rig.open(left, 4, true);
+                rig.flag(left, false);
+                let tiled = rig.order(left);
+                if tiled != first {
+                    failures.push(format!(
+                        "  {mode:?}, open 1 (focused), 2 and 3 unfocused, close 3, open 4 (focused): tiled as {tiled:?} (origin/main: {first:?})"
+                    ));
+                }
+                // The same after clicks, with the last arrival unfocused too.
+                let mut rig = floating_rig(mode);
+                rig.open(left, 1, true);
+                rig.open(left, 2, true);
+                rig.open(left, 3, true);
+                rig.focus(1);
+                rig.open(left, 4, false);
+                rig.open(left, 5, false);
+                rig.close(5);
+                rig.open(left, 6, false);
+                rig.flag(left, false);
+                let tiled = rig.order(left);
+                if tiled != second {
+                    failures.push(format!(
+                        "  {mode:?}, 1 2 3 focused, click 1, open 4 and 5 unfocused, close 5, open 6 unfocused: tiled as {tiled:?} (origin/main: {second:?})"
+                    ));
+                }
+            }
+            assert!(
+                failures.is_empty(),
+                "{} of 6 scenes tile differently from origin/main:\n{}",
+                failures.len(),
+                failures.join("\n")
+            );
+        }
+
+        /// A floating workspace whose focused window left it (moved to the other display, closed, or
+        /// sent to another workspace) returns, on a switch away and back, to the window origin/main
+        /// returned to: the one next to the window that left.
+        #[test]
+        fn a_switch_back_after_the_focused_window_left_takes_the_window_origin_main_took() {
+            let (left, right) = (SpaceId::new(1), SpaceId::new(2));
+            let mut failures = Vec::new();
+            for mode in MODES {
+                // The window that leaves, and the window origin/main focuses on the switch back.
+                for (leaves, expected) in [(2u32, 3u32), (3, 4), (4, 3)] {
+                    for how in [
+                        "move_node to the other display",
+                        "closed",
+                        "sent to workspace 2",
+                    ] {
+                        let mut rig = floating_rig(mode);
+                        rig.open(right, 9, true);
+                        for idx in 1..=4 {
+                            rig.open(left, idx, true);
+                        }
+                        rig.focus(leaves);
+                        match how {
+                            "move_node to the other display" => {
+                                let _ =
+                                    rig.command(left, LayoutCommand::MoveNode(Direction::Right));
+                                assert_eq!(rig.space_of(leaves), right, "the window crossed");
+                            }
+                            "closed" => rig.close(leaves),
+                            _ => rig.send_to(leaves, 1),
+                        }
+                        rig.switch_to(left, 1);
+                        let back = id(rig.switch_to(left, 0));
+                        if back != Some(expected) {
+                            failures.push(format!(
+                                "  {mode:?}, floating 1 2 3 4, window {leaves} focused and {how}: the switch back focuses {back:?} (origin/main: window {expected})"
+                            ));
+                        }
+                    }
+                }
+            }
+            assert!(
+                failures.is_empty(),
+                "{} of 27 scenes return to another window than origin/main:\n{}",
+                failures.len(),
+                failures.join("\n")
+            );
+        }
+
+        /// A tiled workspace nobody focused that then starts floating returns, on a switch away and
+        /// back, to its first window in every layout, as on origin/main.
+        #[test]
+        fn a_switch_back_to_a_workspace_that_started_floating_unfocused_takes_its_first_window() {
+            let (left, right) = (SpaceId::new(1), SpaceId::new(2));
+            let mut failures = Vec::new();
+            for mode in MODES {
+                let mut rig = Rig::new(mode);
+                rig.open(right, 7, true);
+                rig.open(left, 1, false);
+                rig.open(left, 2, false);
+                rig.open(left, 3, false);
+                rig.flag(left, true);
+                rig.switch_to(left, 1);
+                let back = id(rig.switch_to(left, 0));
+                if back != Some(1) {
+                    failures.push(format!(
+                        "  {mode:?}, tiles 1 2 3 never focused, flag on: the switch back focuses {back:?} (origin/main: window 1)"
+                    ));
+                }
+            }
+            assert!(
+                failures.is_empty(),
+                "{} of 3 layouts return to another window than origin/main:\n{}",
+                failures.len(),
+                failures.join("\n")
+            );
+        }
+
+        /// A workspace that floats by configuration (`settings.layout.floating`) holds, tiles and
+        /// answers commands as one floated by the command does, and as origin/main's floating layout
+        /// did. Each scene runs on both and must come out the same.
+        #[test]
+        fn a_workspace_floating_by_configuration_behaves_as_one_floated_by_the_command() {
+            let left = SpaceId::new(1);
+            type Scene = (&'static str, fn(&mut Rig) -> String);
+            let scenes: [Scene; 5] = [
+                ("open 1 2 3 (each focused), flag off", |rig| {
+                    let left = rig.left;
+                    for idx in 1..=3 {
+                        rig.open(left, idx, true);
+                    }
+                    rig.flag(left, false);
+                    format!("tiled as {:?}", rig.order(left))
+                }),
+                ("open 1 (focused), 2 and 3 unfocused, flag off", |rig| {
+                    let left = rig.left;
+                    rig.open(left, 1, true);
+                    rig.open(left, 2, false);
+                    rig.open(left, 3, false);
+                    rig.flag(left, false);
+                    format!("tiled as {:?}", rig.order(left))
+                }),
+                (
+                    "1 2 3, 1 sent away and back while 3 has focus, flag off",
+                    |rig| {
+                        let left = rig.left;
+                        for idx in 1..=3 {
+                            rig.open(left, idx, true);
+                        }
+                        rig.send_to(1, 1);
+                        rig.focus(3);
+                        rig.switch_to(left, 1);
+                        rig.send_to(1, 0);
+                        rig.switch_to(left, 0);
+                        rig.flag(left, false);
+                        format!("tiled as {:?}", rig.order(left))
+                    },
+                ),
+                ("1 2 3 (2 focused), toggle_stack", |rig| {
+                    let left = rig.left;
+                    for idx in 1..=3 {
+                        rig.open(left, idx, true);
+                    }
+                    rig.focus(2);
+                    let answer = rig.command(left, LayoutCommand::ToggleStack);
+                    format!(
+                        "focus {:?}, {} raised",
+                        id(answer.focus_window),
+                        answer.raise_windows.len()
+                    )
+                }),
+                ("1 2 3 (2 focused), toggle_orientation", |rig| {
+                    let left = rig.left;
+                    for idx in 1..=3 {
+                        rig.open(left, idx, true);
+                    }
+                    rig.focus(2);
+                    let answer = rig.command(left, LayoutCommand::ToggleOrientation);
+                    format!(
+                        "focus {:?}, {} raised",
+                        id(answer.focus_window),
+                        answer.raise_windows.len()
+                    )
+                }),
+            ];
+            let mut failures = Vec::new();
+            for mode in MODES {
+                for (what, scene) in scenes {
+                    let by_command = scene(&mut floating_rig(mode));
+                    let mut rig = configured_floating_rig(mode);
+                    rig.open(left, 9, false);
+                    assert!(rig.engine.is_window_floating(w(9)) || configured_floats(&rig, left));
+                    rig.close(9);
+                    let by_configuration = scene(&mut rig);
+                    if by_configuration != by_command {
+                        failures.push(format!(
+                            "  {mode:?}, {what}: {by_configuration} when the workspace floats by configuration, {by_command} when the command floated it"
+                        ));
+                    }
+                }
+            }
+            assert!(
+                failures.is_empty(),
+                "{} of 15 scenes differ between a workspace floating by configuration and one floated by the command:\n{}",
+                failures.len(),
+                failures.join("\n")
+            );
+        }
     }
 }

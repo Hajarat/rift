@@ -3846,4 +3846,303 @@ workspace_rules = [{ workspace = 0, layout = "floating",
             }
         }
     }
+
+    /// Settings saves around removed layout names: verify-12's checks with their assertions
+    /// as written.
+    mod verify_12_shared_repros {
+        use serde_json::json;
+
+        use super::{rename, set_workspace_display, set_workspace_layout};
+        use crate::common::config::*;
+
+        const PREFIX: &str = "[settings]\n[keys]\n[virtual_workspaces]\ndefault_workspace_count=2\nworkspace_names=['one','two']\n";
+
+        fn save(text: &str, change: impl FnOnce(&mut ConfigSource)) -> String {
+            let doc = ConfigDocument::parse(text).unwrap();
+            let mut candidate = doc.source().unwrap();
+            change(&mut candidate);
+            let request = rift_protocol::RiftRequest::ApplySettingsSource {
+                expected_revision: 0,
+                source: serde_json::to_value(&candidate).unwrap(),
+            };
+            let rift_protocol::RiftRequest::ApplySettingsSource { source, .. } =
+                serde_json::from_slice(&serde_json::to_vec(&request).unwrap()).unwrap()
+            else {
+                panic!("the request is a settings source")
+            };
+            let incoming = serde_json::from_value(source).unwrap();
+            let edited = doc
+                .edited(|s| {
+                    *s = incoming;
+                    Ok(())
+                })
+                .unwrap();
+            let saved = edited.document.to_string();
+            assert!(
+                candidate == ConfigDocument::parse(&saved).unwrap().source().unwrap(),
+                "wrong reload: {saved}"
+            );
+            saved
+        }
+
+        fn renamed(text: &str) -> toml::Value {
+            let saved = save(text, |s| s.rename_keymap("nav", "browse".into()).unwrap());
+            toml::from_str(&saved).unwrap()
+        }
+
+        /// A renamed keymap keeps the removed layout names its bindings write, beside a binding that switches to it.
+        #[test]
+        fn a_renamed_keymap_keeps_the_removed_names_in_its_own_bindings() {
+            let text = "[settings]\n[keys]\n[binding_modes.nav]\n'Alt + 1'={set_workspace_layout={mode='stack'}}\n'Alt + 2'={binding_mode='nav'}\n";
+            let raw = renamed(text);
+            let map = &raw["binding_modes"]["browse"];
+            assert_eq!(map["Alt + 2"]["binding_mode"].as_str(), Some("browse"));
+            assert_eq!(
+                map["Alt + 1"]["set_workspace_layout"]["mode"].as_str(),
+                Some("stack"),
+                "{map}"
+            );
+        }
+
+        /// A sequence nested in a binding keeps its removed layout name when another step of it names a renamed keymap.
+        #[test]
+        fn a_rename_keeps_removed_names_in_a_nested_sequence_naming_the_keymap() {
+            let text = "[settings]\n[keys]\n'Alt + 1'=[[{set_workspace_layout={mode='traditional'}},{binding_mode='nav'}]]\n[binding_modes.nav]\n";
+            let raw = renamed(text);
+            let seq = &raw["keys"]["Alt + 1"][0];
+            assert_eq!(seq[1]["binding_mode"].as_str(), Some("browse"));
+            assert_eq!(
+                seq[0]["set_workspace_layout"]["mode"].as_str(),
+                Some("traditional"),
+                "{seq}"
+            );
+        }
+
+        /// A sequence written as an array of tables keeps its removed layout name when another step names a renamed keymap.
+        #[test]
+        fn a_rename_keeps_removed_names_in_a_sequence_written_as_an_array_of_tables() {
+            let text = "[settings]\n[keys]\n[binding_modes.nav]\n[[binding_modes.stack.'Alt + 1']]\nset_workspace_layout={mode='stack'}\n[[binding_modes.stack.'Alt + 1']]\nbinding_mode='nav'\n";
+            let raw = renamed(text);
+            let seq = &raw["binding_modes"]["stack"]["Alt + 1"];
+            assert_eq!(seq[1]["binding_mode"].as_str(), Some("browse"));
+            assert_eq!(
+                seq[0]["set_workspace_layout"]["mode"].as_str(),
+                Some("stack"),
+                "{seq}"
+            );
+        }
+
+        /// Two keymaps renamed in one save keep their own removed layout names.
+        #[test]
+        #[ignore = "verify-12 blockers 1-2, two renamed keymaps whose bindings read the same: a decision for Hassan (decision 2)"]
+        fn two_renamed_keymaps_keep_their_own_removed_names() {
+            let text = "[settings]\n[keys]\n[binding_modes.nav]\n'Alt + 1'={set_workspace_layout={mode='stack'}} # nav\n[binding_modes.edit]\n'Alt + 1'={set_workspace_layout={mode='traditional'}} # edit\n";
+            let saved = save(text, |s| {
+                s.rename_keymap("nav", "browse".into()).unwrap();
+                s.rename_keymap("edit", "change".into()).unwrap();
+            });
+            let raw: toml::Value = toml::from_str(&saved).unwrap();
+            let mode = |key: &str| {
+                raw["binding_modes"][key]["Alt + 1"]["set_workspace_layout"]["mode"]
+                    .as_str()
+                    .unwrap()
+            };
+            assert_eq!(
+                (mode("browse"), mode("change")),
+                ("stack", "traditional"),
+                "{saved}"
+            );
+        }
+
+        /// A keymap written inline, in any of its spellings, keeps its removed layout names when renamed.
+        #[test]
+        fn a_renamed_inline_keymap_keeps_its_removed_names() {
+            for input in [
+                "binding_modes={nav={'Alt + 1'={set_workspace_layout=[0,'stack']}}}",
+                "[binding_modes]\nnav={'Alt + 1'={set_workspace_layout=[0,'stack']}}",
+                "binding_modes.nav.'Alt + 1'.set_workspace_layout=[0,'stack']",
+            ] {
+                let raw = renamed(&format!("{input}\n[settings]\n[keys]\n"));
+                let map = &raw["binding_modes"]["browse"];
+                let args = &map["Alt + 1"]["set_workspace_layout"];
+                assert_eq!(
+                    args.get(1).or_else(|| args.get("mode")).unwrap().as_str(),
+                    Some("stack"),
+                    "{map}"
+                );
+            }
+        }
+
+        /// A step that a save writes anew is written as it reads, not in a neighbouring step's removed name.
+        #[test]
+        fn a_new_step_does_not_take_its_neighbours_removed_name() {
+            let text = "[settings]\n[keys]\n'Alt + 1'=[{set_workspace_layout={mode='stack'}},'next_window']\n";
+            let saved = save(text, |s| {
+                let crate::actor::wm_controller::WmCommand::Sequence(steps) =
+                    s.keys.get_mut("Alt + 1").unwrap()
+                else {
+                    panic!("the binding is a sequence")
+                };
+                steps[1] =
+                    serde_json::from_value(json!({"set_workspace_layout":{"mode":"bsp"}})).unwrap();
+            });
+            let raw: toml::Value = toml::from_str(&saved).unwrap();
+            let seq = &raw["keys"]["Alt + 1"];
+            assert_eq!(seq[0]["set_workspace_layout"]["mode"].as_str(), Some("stack"));
+            assert_eq!(
+                seq[1]["set_workspace_layout"]["mode"].as_str(),
+                Some("bsp"),
+                "{saved}"
+            );
+        }
+
+        /// Moving the later of two rules that read the same to another workspace keeps the first one's text and place.
+        #[test]
+        fn moving_the_last_of_two_equal_rules_keeps_the_first_in_place() {
+            let text = format!(
+                "{PREFIX}workspace_rules=[\n  # first, stays on one\n  {{workspace=0,layout='stack'}},\n  # second, moves to two\n  {{workspace=0,layout='traditional'}},\n]\n"
+            );
+            let saved = save(&text, |s| {
+                let last = &mut s.virtual_workspaces.workspace_rules[1];
+                last.workspace = WorkspaceSelector::Index(1);
+                last.layout = Some(LayoutMode::Bsp);
+            });
+            assert!(
+                saved.contains("  # first, stays on one\n  {workspace=0,layout='stack'},"),
+                "{saved}"
+            );
+        }
+
+        /// A rule whose name the renames gave to another workspace is a new rule, written as it reads.
+        #[test]
+        fn a_rule_for_a_name_given_to_another_workspace_is_written_anew() {
+            let text = format!(
+                "{PREFIX}workspace_rules=[\n  # only on the first workspace\n  {{workspace='one',layout='stack'}},\n]\n"
+            );
+            let saved = save(&text, |s| {
+                set_workspace_layout(s, 0, None);
+                rename(s, 0, "first".into());
+                rename(s, 1, "one".into());
+                set_workspace_layout(s, 1, Some(LayoutMode::Bsp));
+            });
+            let raw: toml::Value = toml::from_str(&saved).unwrap();
+            let row = &raw["virtual_workspaces"]["workspace_rules"][0];
+            assert_eq!(row["layout"].as_str(), Some("bsp"), "{saved}");
+        }
+
+        /// A workspace rename and a rule moved to another workspace keep the untouched rule's text and place.
+        #[test]
+        fn a_rename_and_a_move_keep_the_untouched_rule_in_place() {
+            let text = format!(
+                "{PREFIX}workspace_rules=[\n  # first, stays here\n  {{workspace=0,layout='stack'}},\n  # named rule\n  {{workspace='one',layout='traditional'}},\n]\n"
+            );
+            let saved = save(&text, |s| {
+                rename(s, 0, "first".into());
+                let last = &mut s.virtual_workspaces.workspace_rules[1];
+                last.workspace = WorkspaceSelector::Index(1);
+                last.layout = Some(LayoutMode::Bsp);
+            });
+            assert!(
+                saved.contains("  # first, stays here\n  {workspace=0,layout='stack'},"),
+                "{saved}"
+            );
+        }
+
+        /// Setting a binding writes the payload whatever place and spelling held it before.
+        #[test]
+        fn a_binding_set_writes_each_place_and_spelling() {
+            let mut count = 0;
+            for name in ["stack", "traditional", "floating"] {
+                for map in ["keys", "stack", "floating", "nav.edit"] {
+                    let other = if name == "stack" {
+                        "traditional"
+                    } else {
+                        "stack"
+                    };
+                    let path = if map == "keys" {
+                        "keys".to_owned()
+                    } else {
+                        format!("binding_modes.'{map}'")
+                    };
+                    let header = if map == "keys" {
+                        "[settings]"
+                    } else {
+                        "[settings]\n[keys]"
+                    };
+                    for (original, to) in [
+                        (format!("[0,'{name}']"), json!({"mode": name, "workspace": 1})),
+                        (format!("{{mode='{name}',workspace=1}}"), json!([1, name])),
+                    ] {
+                        let first = format!("set_workspace_layout={original}");
+                        let second = format!("set_workspace_layout=[1,'{other}']");
+                        let cmd = json!({"set_workspace_layout":to});
+                        let sibling = json!({"set_workspace_layout":[1,other]});
+                        for (body, payload) in [
+                            (
+                                format!(
+                                    "[[{path}.'Alt + 1']]\n{first}\n[[{path}.'Alt + 1']]\n{second}"
+                                ),
+                                json!([cmd, sibling]),
+                            ),
+                            (
+                                format!("[{path}]\n'Alt + 1'=[[[{{{first}}},{{{second}}}]]]"),
+                                json!([[[cmd, sibling]]]),
+                            ),
+                            (
+                                format!("[{path}]\n'Alt + 1'=[{{{first}}},{{{second}}}]"),
+                                json!([cmd, sibling]),
+                            ),
+                        ] {
+                            let text = format!("{header}\n{body}\n");
+                            let mut doc = ConfigDocument::parse(&text).unwrap();
+                            let (key, payload) = if map == "keys" {
+                                ("keys", json!({"Alt + 1":payload}))
+                            } else {
+                                ("binding_modes", json!({(map):{"Alt + 1":payload}}))
+                            };
+                            doc.set(key, &payload)
+                                .unwrap_or_else(|e| panic!("rejected: {text} => {payload}: {e}"));
+                            let saved = doc.to_string();
+                            let raw: toml::Value = toml::from_str(&saved).unwrap();
+                            assert_eq!(serde_json::to_value(&raw[key]).unwrap(), payload);
+                            count += 1;
+                        }
+                    }
+                }
+            }
+            assert_eq!(count, 72);
+        }
+
+        /// Each rule edit keeps the untouched rules around it in order, with their text.
+        #[test]
+        fn edits_keep_the_untouched_neighbouring_rules_in_order() {
+            for a in ["stack", "traditional", "floating", "bsp"] {
+                for b in ["stack", "traditional", "floating", "bsp"] {
+                    for left in [
+                        format!("[0,'{a}']"),
+                        format!("{{workspace=0,layout='{a}'}}"),
+                    ] {
+                        let right = format!("{{workspace='one',layout='{b}'}}");
+                        let text = format!(
+                            "{PREFIX}workspace_rules=[\n  # first\n  {left},\n  {{workspace=1,layout='master_stack'}},\n  # third\n  {right},\n]\n"
+                        );
+                        for edit in 0..4 {
+                            let saved = save(&text, |s| match edit {
+                                0 => set_workspace_layout(s, 1, None),
+                                1 => set_workspace_display(s, 1, vec!["left".into()]),
+                                2 => rename(s, 1, "new".into()),
+                                _ => {
+                                    s.virtual_workspaces.workspace_rules[1].workspace =
+                                        WorkspaceSelector::Name("fresh".into())
+                                }
+                            });
+                            let l = saved.find(&format!("  # first\n  {left},")).unwrap();
+                            let r = saved.find(&format!("  # third\n  {right},")).unwrap();
+                            assert!(l < r, "{saved}");
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
