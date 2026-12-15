@@ -70,7 +70,7 @@ hs.alert.show("Rift mouse buttons loaded")
 --   Ctrl+Shift+] / [      grow / shrink
 --   Double-click title bar = Ctrl+Enter
 -- =====================================================================
-local RIFT = "/opt/homebrew/bin/rift-cli"
+local RIFT = os.getenv("HOME") .. "/.local/bin/rift-cli"
 local GAP = 8
 
 local function riftRun(...)

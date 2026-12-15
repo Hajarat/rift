@@ -7,7 +7,7 @@
 --   - Windows opened later (Cmd+N and so on) are left alone too.
 --   - Does nothing with one screen.
 
-local RIFT = "/opt/homebrew/bin/rift-cli"
+local RIFT = os.getenv("HOME") .. "/.local/bin/rift-cli"
 local POLL, PATIENCE, SETTLE = 0.2, 15, 1.5 -- seconds: between looks / for a first window / for its siblings
 local M = { log = {}, jobs = {}, tasks = {} } -- jobs (with their timers) live here so they aren't garbage-collected
 local W = hs.application.watcher

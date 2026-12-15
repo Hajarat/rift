@@ -1,7 +1,7 @@
 #!/bin/bash
 # Mouse-button actions for Rift, called by LinearMouse.
 # (Rift ignores synthetic key presses, so the mouse drives rift-cli directly.)
-R=/opt/homebrew/bin/rift-cli
+R="$HOME/.local/bin/rift-cli"
 echo "$(date "+%F %T") $1" >> /tmp/rift-mouse.log
 N=3   # workspaces per display
 case "$1" in

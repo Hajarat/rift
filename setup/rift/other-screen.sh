@@ -3,7 +3,7 @@
 # directions, numbers and UUIDs). With three or more screens it cycles through them.
 #   other-screen.sh send   move the focused window to the other screen and follow it
 #   other-screen.sh go     move focus to the other screen
-R=/opt/homebrew/bin/rift-cli
+R="$HOME/.local/bin/rift-cli"
 other=$($R query displays | /usr/bin/jq -r '
   (map(.is_active_context) | index(true)) as $i
   | if length < 2 or $i == null then empty else .[($i + 1) % length].uuid end')

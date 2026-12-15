@@ -5,7 +5,7 @@
 -- arrived works. Runs after open-here.lua moves a window, and on hammerspoon://rift-fit
 -- (opened by ~/.config/rift/other-screen.sh). Floating windows are never touched.
 
-local RIFT = "/opt/homebrew/bin/rift-cli"
+local RIFT = os.getenv("HOME") .. "/.local/bin/rift-cli"
 local M = { log = {}, timers = {}, tasks = {} } -- timers are kept here so they aren't garbage-collected
 
 -- Running tasks are kept in M.tasks: Hammerspoon garbage-collects unreferenced ones, and then

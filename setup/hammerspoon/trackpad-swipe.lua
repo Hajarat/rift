@@ -13,7 +13,7 @@
 
 local M = {}
 
-local RIFT = "/opt/homebrew/bin/rift-cli"
+local RIFT = os.getenv("HOME") .. "/.local/bin/rift-cli"
 local HELPER = os.getenv("HOME") .. "/.hammerspoon/trackswipe/trackswipe"
 local ACTIONS = { open = "show-all", close = "dismiss" }
 M.log = {} -- the helper's last few stderr lines, for debugging from the hs console

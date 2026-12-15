@@ -46,5 +46,5 @@ done
 [ -d "$backup" ] && echo "previous files kept in $backup"
 [ -d /Applications/Hammerspoon.app ] || echo "note: Hammerspoon is not installed"
 command -v borders > /dev/null || [ -x /opt/homebrew/bin/borders ] || echo "note: Borders is not installed"
-[ -x /opt/homebrew/bin/rift-cli ] || echo "note: the scripts expect rift-cli at /opt/homebrew/bin/rift-cli"
+[ -x "$HOME/.local/bin/rift-cli" ] || echo "note: rift-cli is missing. Take it from the same rift-fork-arm64 artifact as your Rift.app (fork-build workflow) and put it at ~/.local/bin/rift-cli"
 echo "done. Reload Hammerspoon to pick up script changes; Rift reloads its config by itself."
