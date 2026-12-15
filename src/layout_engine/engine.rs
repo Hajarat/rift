@@ -615,16 +615,14 @@ impl LayoutEngine {
                 },
             );
             self.insertion_cursor = Some((space, workspace, layout, wid));
-            match system {
-                // A held layout's selection is the focus it returns to; the chain only places.
-                LayoutSystemKind::Held(held) => return held.add_window_after(layout, wid, anchor),
-                _ => {
-                    if let Some(anchor) = anchor
-                        && system.selected_window(layout) != Some(anchor)
-                    {
-                        let _ = system.focus(layout, Focus::Select(anchor));
-                    }
-                }
+            // A held layout's selection is the focus it returns to; the chain only places.
+            if let LayoutSystemKind::Held(held) = system {
+                return held.add_window_after(layout, wid, anchor);
+            }
+            if let Some(anchor) = anchor
+                && system.selected_window(layout) != Some(anchor)
+            {
+                let _ = system.focus(layout, Focus::Select(anchor));
             }
         }
         if let LayoutSystemKind::Bsp(bsp) = system {
@@ -2871,7 +2869,7 @@ impl LayoutEngine {
             }
             LayoutCommand::NextWindow | LayoutCommand::PrevWindow => {
                 let forward = matches!(command, LayoutCommand::NextWindow);
-                // A floating workspace cycles in its held order, as origin/main's floating layout.
+                // A floating workspace cycles in its held order.
                 let windows = if is_floating && !self.workspaces[workspace_id].floating {
                     self.active_floating_windows_in_workspace(window_store, space)
                 } else {
@@ -9737,23 +9735,19 @@ mod verify_11_focus_repros {
         );
     }
 
-    /// Verify-12's focus and order repros (seat B), ported with their assertions, on the rig above.
+    /// Focus and order on workspaces floating by configuration or emptied of focus, on the rig
+    /// above.
     mod verify_12_focus_repros {
         use super::*;
 
-        /// The settings under which every workspace floats from the start, tiling in `mode` once
-        /// its flag goes off.
-        fn floating_settings(mode: LayoutMode) -> LayoutSettings {
-            LayoutSettings {
+        /// A rig whose workspaces all float by configuration from the start, never by a command,
+        /// tiling in `mode` once a flag goes off.
+        fn configured_floating_rig(mode: LayoutMode) -> Rig {
+            Rig::with_settings(LayoutSettings {
                 mode,
                 floating: true,
                 ..LayoutSettings::default()
-            }
-        }
-
-        /// A rig whose workspaces all float by configuration, never by a command.
-        fn configured_floating_rig(mode: LayoutMode) -> Rig {
-            Rig::with_settings(floating_settings(mode))
+            })
         }
 
         /// Whether the workspace shown on `space` floats its windows. (On origin/main a floating
@@ -9816,7 +9810,8 @@ mod verify_11_focus_repros {
             );
         }
 
-        /// A floating workspace whose focused window left it (moved to the other display, closed, or
+        /// A floating workspace whose focused window left it (moved to the other display, closed,
+        /// or
         /// sent to another workspace) returns, on a switch away and back, to the window origin/main
         /// returned to: the one next to the window that left.
         #[test]
@@ -9894,7 +9889,8 @@ mod verify_11_focus_repros {
         }
 
         /// A workspace that floats by configuration (`settings.layout.floating`) holds, tiles and
-        /// answers commands as one floated by the command does, and as origin/main's floating layout
+        /// answers commands as one floated by the command does, and as origin/main's floating
+        /// layout
         /// did. Each scene runs on both and must come out the same.
         #[test]
         fn a_workspace_floating_by_configuration_behaves_as_one_floated_by_the_command() {

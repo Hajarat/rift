@@ -124,7 +124,7 @@ struct SavedWindow {
     by_hand: bool,
     /// An app rule floated it.
     by_rule: bool,
-    /// The file recorded the two reasons (it was saved since round 8).
+    /// The file recorded the two reasons.
     recorded: bool,
 }
 

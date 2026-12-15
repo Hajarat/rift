@@ -167,7 +167,7 @@ fn patch(
     // as another name (stack as bsp) stay as written. It is the one removed keymap whose bindings
     // read as the added one's, its references to renamed keymaps aside; with two such, which went
     // where is not in the values, and both are written anew.
-    let mut renamed: std::collections::HashMap<String, (Item, &toml::Value)> =
+    let mut renamed: std::collections::HashMap<&str, (Item, &toml::Value)> =
         std::collections::HashMap::new();
     if path == "binding_modes" {
         let removed: Vec<_> = before.iter().filter(|(key, _)| !after.contains_key(*key)).collect();
@@ -179,7 +179,7 @@ fn patch(
                 && added.iter().filter(|(_, other)| alike(old_value, other)).count() == 1
                 && let Some(item) = table.get(old)
             {
-                renamed.insert((*key).clone(), (item.clone(), *old_value));
+                renamed.insert(key.as_str(), (item.clone(), *old_value));
             }
         }
     }
@@ -190,23 +190,12 @@ fn patch(
         if before.get(key) == after.get(key) && !names_changed {
             continue;
         }
-        if let Some((mut item, old)) = renamed.remove(key)
-            && let Some(new) = after.get(key)
-        {
-            match (&mut item, old, new) {
-                (Item::Value(text), old, new) => {
-                    let decor = text.decor().clone();
-                    *text = edit_value(text, old, new)?;
-                    *text.decor_mut() = decor;
-                }
-                (Item::Table(text), toml::Value::Table(old), toml::Value::Table(new)) => {
-                    edit_table(text, old, new)?
-                }
-                _ => item = Item::Value(new.serialize(toml_edit::ser::ValueSerializer::new())?),
-            }
+        // A renamed keymap's text goes under its new name, and is edited from its old bindings.
+        let prior = renamed.remove(key.as_str()).map(|(item, old)| {
             table.insert(key, item);
-            continue;
-        }
+            old
+        });
+        let prior = prior.or(before.get(key));
         // Supported legacy spelling must not leave two competing values behind.
         let actual = if key == "prevent_wrapping" && table.contains_key("prevent_wrapping_around") {
             "prevent_wrapping_around"
@@ -251,7 +240,7 @@ fn patch(
                 patch(
                     child,
                     (
-                        before.get(key).and_then(toml::Value::as_table).unwrap_or(&empty),
+                        prior.and_then(toml::Value::as_table).unwrap_or(&empty),
                         new_table,
                     ),
                     &if path.is_empty() {
@@ -275,10 +264,9 @@ fn patch(
                 && tables.len() == olds.len()
                 && olds.len() == news.len()
             {
-                let pairs = olds.iter().zip(news);
-                let pairs: Vec<_> =
-                    pairs.filter_map(|(o, n)| o.as_table().zip(n.as_table())).collect();
-                if pairs.len() == news.len() {
+                let pairs: Option<Vec<_>> =
+                    olds.iter().zip(news).map(|(o, n)| o.as_table().zip(n.as_table())).collect();
+                if let Some(pairs) = pairs {
                     for (text, (old, new)) in tables.iter_mut().zip(pairs) {
                         edit_table(text, old, new)?;
                     }
@@ -286,8 +274,7 @@ fn patch(
                 }
             }
             if let Some(text) = table.get(actual).and_then(Item::as_value) {
-                let mut value = edit_value(text, old, new)?;
-                *value.decor_mut() = text.decor().clone();
+                let value = edit_value(text, old, new)?;
                 insert_value(table, actual, value);
                 continue;
             }
@@ -350,10 +337,8 @@ fn patch(
                         )
                     })
                 };
-                if let Some(old_index) = source
-                    && let Some(slot) = used.get_mut(old_index)
-                {
-                    *slot = true;
+                if let Some(old_index) = source {
+                    used[old_index] = true;
                 }
                 if let Some(old_index) =
                     source.filter(|&old| old_values.unwrap()[old] == new_values[index])
@@ -438,7 +423,7 @@ fn patch(
 
 /// `text`, which read as `before`, edited to read as `after`: the parts the edit leaves alone keep
 /// their text, so a removed layout name written there stays. A part of another shape is written
-/// anew.
+/// anew, in `text`'s place (its decor).
 fn edit_value(
     text: &toml_edit::Value,
     before: &toml::Value,
@@ -453,9 +438,7 @@ fn edit_value(
             if items.len() == olds.len() && olds.len() == news.len() =>
         {
             for ((item, old), new) in items.iter_mut().zip(olds).zip(news) {
-                let decor = item.decor().clone();
                 *item = edit_value(item, old, new)?;
-                *item.decor_mut() = decor;
             }
         }
         (
@@ -463,7 +446,10 @@ fn edit_value(
             toml::Value::Table(old),
             toml::Value::Table(new),
         ) => edit_table(items, old, new)?,
-        _ => return Ok(after.serialize(toml_edit::ser::ValueSerializer::new())?),
+        _ => {
+            edited = after.serialize(toml_edit::ser::ValueSerializer::new())?;
+            *edited.decor_mut() = text.decor().clone();
+        }
     }
     Ok(edited)
 }
@@ -483,11 +469,7 @@ fn edit_table(
             continue;
         }
         let value = match (old, table.get(key).and_then(Item::as_value)) {
-            (Some(old), Some(text)) => {
-                let mut value = edit_value(text, old, new)?;
-                *value.decor_mut() = text.decor().clone();
-                value
-            }
+            (Some(old), Some(text)) => edit_value(text, old, new)?,
             _ => new.serialize(toml_edit::ser::ValueSerializer::new())?,
         };
         insert_value(table, key, value);

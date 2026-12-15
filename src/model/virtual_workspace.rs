@@ -9,8 +9,8 @@ use crate::common::collections::{HashMap, HashSet};
 #[cfg(test)]
 use crate::common::config::AppWorkspaceRule;
 use crate::common::config::{
-    LayoutMode, LayoutSettings, MAX_WORKSPACES, VirtualWorkspaceSettings, WorkspaceLayoutRule,
-    WorkspaceMode, WorkspaceSelector,
+    LayoutMode, LayoutSettings, MAX_WORKSPACES, VirtualWorkspaceSettings, WindowInsertionPoint,
+    WorkspaceLayoutRule, WorkspaceMode, WorkspaceSelector,
 };
 use crate::common::log::trace_misc;
 use crate::layout_engine::systems::{
@@ -219,7 +219,7 @@ pub enum WorkspaceError {
 /// workspace assignment is authoritative in `WindowStore`; the layout system
 /// here is only the arrangement for the windows currently projected into this
 /// workspace.
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(from = "VirtualWorkspaceWire")]
 pub struct VirtualWorkspace {
     pub name: String,
@@ -243,8 +243,8 @@ pub struct VirtualWorkspace {
 }
 
 /// A workspace as a layout file has it. A floating workspace writes a tiling layout of its
-/// windows in the place of its held one, so a build without held layouts (origin/main) reads
-/// the file, and keeps the held layout where only this build reads it.
+/// windows in the place of its held one, so a build without held layouts reads the file, and
+/// keeps the held layout in a field such a build ignores.
 #[derive(Serialize, Deserialize)]
 struct VirtualWorkspaceWire {
     name: String,
@@ -280,16 +280,11 @@ impl Serialize for VirtualWorkspace {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let (layout_system, layout_state, held) = match &self.layout_system {
             LayoutSystemKind::Held(held) => {
-                let mut tiles = VirtualWorkspace {
-                    layout_system: Self::create_layout_system(
-                        self.layout_mode,
-                        &LayoutSettings::default(),
-                    ),
-                    layout_state: self.layout_state.clone(),
-                    ..self.empty_copy()
-                };
-                let (order, out, selected) = self.held_windows();
-                tiles.rebuild_with(tiles.layout_system.clone(), &order, &out, selected);
+                let (order, out, selected) = self.layout_windows();
+                let mut tiles = self.clone();
+                let system =
+                    Self::create_layout_system(self.layout_mode, &LayoutSettings::default());
+                tiles.rebuild_with(system, &order, &out, selected);
                 let held = HeldWire {
                     layout_system: held.clone(),
                     layout_state: self.layout_state.clone(),
@@ -335,16 +330,12 @@ impl From<VirtualWorkspaceWire> for VirtualWorkspace {
             floating: wire.floating,
             layout_state,
         };
-        // A file written before held layouts (or by origin/main's floating layout's successor
-        // builds) has a floating workspace's windows in a tiling layout: it holds them in that
-        // order.
+        // A file written without held layouts has a floating workspace's windows in a tiling
+        // layout: it holds them in that order.
         if workspace.floating && !matches!(workspace.layout_system, LayoutSystemKind::Held(_)) {
-            let (order, out, selected) = workspace.held_windows();
+            let (order, out, selected) = workspace.layout_windows();
             workspace.rebuild_with(
-                systems::HeldLayoutSystem::new(
-                    crate::common::config::WindowInsertionPoint::EndOfTree,
-                )
-                .into(),
+                systems::HeldLayoutSystem::new(WindowInsertionPoint::EndOfTree).into(),
                 &order,
                 &out,
                 selected,
@@ -422,7 +413,7 @@ impl VirtualWorkspace {
     }
 
     /// The windows of the active layout in its order, those sitting out, and the selection.
-    fn held_windows(&self) -> (Vec<WindowId>, Vec<WindowId>, Option<WindowId>) {
+    fn layout_windows(&self) -> (Vec<WindowId>, Vec<WindowId>, Option<WindowId>) {
         let Some(layout) = self.active_layout() else {
             return Default::default();
         };
@@ -431,23 +422,6 @@ impl VirtualWorkspace {
             .filter(|wid| !self.layout_system.window_participates(*wid))
             .collect();
         (order, out, self.layout_system.selected_window(layout))
-    }
-
-    /// The workspace's identity and settings, with an empty layout.
-    fn empty_copy(&self) -> Self {
-        VirtualWorkspace {
-            name: self.name.clone(),
-            space: self.space,
-            preferred_display: self.preferred_display.clone(),
-            home_space: self.home_space,
-            display_manually_selected: self.display_manually_selected,
-            rule_overridden: self.rule_overridden,
-            last_focused: self.last_focused,
-            layout_system: default_layout_system_kind(),
-            layout_mode: self.layout_mode,
-            floating: self.floating,
-            layout_state: WorkspaceLayoutState::default(),
-        }
     }
 
     pub fn layout_mode(&self) -> LayoutMode { self.layout_mode }

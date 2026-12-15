@@ -276,7 +276,7 @@ impl LayoutEngine {
             }
         }
         // A floating window that sat out before the restore (minimised) sits out in the restored
-        // layout. A tile is laid out as origin/main lays it out.
+        // layout; a tile is laid out like any other.
         for window in sitting_out {
             if self.floating.is_floating(window) {
                 self.suspend_window(window_store, window);

@@ -29,8 +29,8 @@ pub(crate) struct FloatingManager {
     /// rules set it again when they apply. Saved and loaded like `by_hand`.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     by_rule: BTreeSet<WindowId>,
-    /// Set in every file saved since the reasons were: a file without it (written before round
-    /// 8) recorded no reasons, so an empty `by_hand` and `by_rule` there say nothing.
+    /// Set in every file saved with the reasons: in a file without it, an empty `by_hand` and
+    /// `by_rule` say nothing.
     #[serde(default)]
     reasons_saved: bool,
     /// When each floating window started floating: the order floating windows are listed in.
@@ -58,12 +58,12 @@ impl FloatingManager {
         windows
     }
 
-    /// Saved floating windows leave the live marker set: they exist as restoration candidates
-    /// until they match a window. Returns them, the ones floated by hand and the ones an app rule
-    /// floated.
     /// Whether the file this was loaded from recorded why its windows float.
     pub(crate) fn reasons_saved(&self) -> bool { self.reasons_saved }
 
+    /// Saved floating windows leave the live marker set: they exist as restoration candidates
+    /// until they match a window. Returns them, the ones floated by hand and the ones an app rule
+    /// floated.
     pub(crate) fn take_persisted_windows(&mut self) -> [BTreeSet<WindowId>; 3] {
         [
             std::mem::take(&mut self.floating_windows),

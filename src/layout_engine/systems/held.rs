@@ -49,12 +49,6 @@ impl HeldLayoutSystem {
         self.groups.window_slot(layout, window)
     }
 
-    /// An arrival goes after the selected window, or last with `end_of_tree`. The selection stays,
-    /// as in the tiling layouts: the engine's insertion cursor chains windows arriving in a row.
-    fn add_window(&mut self, layout: LayoutId, window: WindowId) {
-        self.add_window_after(layout, window, None);
-    }
-
     /// Adds `window` after `after` when given and held here, else after the selection (with
     /// `NextToSelection`) or last. The selection stays: only focus moves it.
     pub(crate) fn add_window_after(
@@ -144,7 +138,7 @@ impl LayoutSystem for HeldLayoutSystem {
 
     fn update(&mut self, change: WindowChange<'_>) {
         match change {
-            WindowChange::Add(layout, window, _) => self.add_window(layout, window),
+            WindowChange::Add(layout, window, _) => self.add_window_after(layout, window, None),
             WindowChange::Remove(window) | WindowChange::RemoveAndRebalance(window) => {
                 self.groups.remove_window(window);
             }

@@ -843,96 +843,6 @@ mod verify_11_actor_repros {
 
     use super::*;
 
-    /// A save over a file changed on disk is refused; after a reload, only the names the file holds
-    /// can be set again.
-    #[test]
-    fn stale_save_reload_and_unsaved_draft() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("config.toml");
-        let file = |name: &str| {
-            format!(
-                "settings=[true,0.3,60.0,'linear',false,false,false,false,'top-to-bottom','Fn',true,[],{{mode='{name}'}}]\nvirtual_workspaces=['global',true,2,true,true,false,false,false,false,['one','two'],0,false,[],[[0,'{name}'],[1,'scrolling']]]\n[keys]\n"
-            )
-        };
-        let set_mode = |name: &str| ConfigCommand::Set {
-            key: "settings.layout.mode".into(),
-            value: json!(name),
-        };
-        let set_rules = |name: &str| ConfigCommand::Set {
-            key: "virtual_workspaces.workspace_rules".into(),
-            value: json!([[0, name], [1, "master_stack"]]),
-        };
-        std::fs::write(&path, file("stack")).unwrap();
-        let mut actor = ConfigActor::load(
-            Config::read(&path).unwrap(),
-            actor::channel().0,
-            actor::channel().0,
-            path.clone(),
-        );
-        let mut before = actor.source_snapshot().unwrap();
-        before.source.settings.animate = false;
-        std::fs::write(&path, file("traditional")).unwrap();
-        assert!(
-            actor
-                .apply_source(before.revision, before.source)
-                .err()
-                .unwrap()
-                .contains("changed on disk")
-        );
-        for (now, old) in [("traditional", "stack"), ("stack", "traditional")] {
-            let snap = actor.source_snapshot().unwrap();
-            let mut wire = serde_json::to_value(snap.source).unwrap();
-            wire["settings"]["animate"] = json!(false);
-            wire["virtual_workspaces"]["workspace_rules"][1]["layout"] = json!("master_stack");
-            let request = rift_protocol::RiftRequest::ApplySettingsSource {
-                expected_revision: snap.revision,
-                source: wire,
-            };
-            let rift_protocol::RiftRequest::ApplySettingsSource { expected_revision, source } =
-                serde_json::from_slice(&serde_json::to_vec(&request).unwrap()).unwrap()
-            else {
-                panic!("the request reads back as itself")
-            };
-            let updated = actor
-                .apply_source(expected_revision, serde_json::from_value(source).unwrap())
-                .unwrap();
-            assert!(actor.source_snapshot().unwrap().source == updated.source);
-            let saved = std::fs::read_to_string(&path).unwrap();
-            let raw = toml::from_str::<toml::Value>(&saved).unwrap();
-            assert_eq!(raw["settings"]["layout"]["mode"].as_str(), Some(now));
-            assert_eq!(
-                raw["virtual_workspaces"]["workspace_rules"][0]["layout"].as_str(),
-                Some(now)
-            );
-            for edit in [set_mode(old), set_rules(old)] {
-                assert!(actor.handle_config_command(edit).is_err());
-            }
-            for edit in [
-                set_mode(now),
-                set_rules(now),
-                set_mode("bsp"),
-                set_rules("bsp"),
-            ] {
-                actor.handle_config_command(edit).unwrap();
-            }
-            for edit in [set_mode(now), set_rules(now)] {
-                assert!(actor.handle_config_command(edit).is_err());
-            }
-            assert_eq!(std::fs::read_to_string(&path).unwrap(), saved);
-            std::fs::write(&path, file(old)).unwrap();
-            actor.handle_config_command(ConfigCommand::ReloadConfig).unwrap();
-        }
-    }
-}
-
-/// A stale save, reloads and Settings saves around removed layout names: verify-12's check
-/// with its assertions as written.
-#[cfg(test)]
-mod verify_12_actor_repros {
-    use serde_json::json;
-
-    use super::*;
-
     /// A stale save is refused; after each reload a Settings save writes the removed names the file
     /// holds, and only those names can be set again.
     #[test]
@@ -981,7 +891,7 @@ mod verify_12_actor_repros {
             let rift_protocol::RiftRequest::ApplySettingsSource { expected_revision, source } =
                 serde_json::from_slice(&serde_json::to_vec(&request).unwrap()).unwrap()
             else {
-                panic!("the request is a settings source")
+                panic!("the request reads back as itself")
             };
             let updated = actor
                 .apply_source(expected_revision, serde_json::from_value(source).unwrap())
