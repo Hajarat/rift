@@ -228,7 +228,7 @@ impl LayoutEngine {
                 self.discard_saved_window(window, previous);
             }
         }
-        self.settle_floating_focus();
+        self.settle_floating_focus(window_store);
 
         let mut report = RestoreReport {
             workspaces_replaced: mappings.len(),
@@ -275,9 +275,12 @@ impl LayoutEngine {
                 self.workspaces.set_last_focused_window(space, owner, Some(live));
             }
         }
-        // A window that sat out before the restore (minimised) sits out in the restored layout.
+        // A floating window that sat out before the restore (minimised) sits out in the restored
+        // layout; a tile is laid out like any other.
         for window in sitting_out {
-            self.suspend_window(window_store, window);
+            if self.floating.is_floating(window) {
+                self.suspend_window(window_store, window);
+            }
         }
         let unmatched: Vec<_> = (self.persistence.pending.iter())
             .filter(|(_, saved)| targets.contains(&saved.workspace))

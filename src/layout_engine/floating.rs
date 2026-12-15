@@ -29,6 +29,10 @@ pub(crate) struct FloatingManager {
     /// rules set it again when they apply. Saved and loaded like `by_hand`.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     by_rule: BTreeSet<WindowId>,
+    /// Set in every file saved with the reasons: in a file without it, an empty `by_hand` and
+    /// `by_rule` say nothing.
+    #[serde(default)]
+    reasons_saved: bool,
     /// When each floating window started floating: the order floating windows are listed in.
     #[serde(skip)]
     opened: HashMap<WindowId, u64>,
@@ -53,6 +57,9 @@ impl FloatingManager {
         windows.sort_by_key(|window| self.opened.get(window).copied().unwrap_or_default());
         windows
     }
+
+    /// Whether the file this was loaded from recorded why its windows float.
+    pub(crate) fn reasons_saved(&self) -> bool { self.reasons_saved }
 
     /// Saved floating windows leave the live marker set: they exist as restoration candidates
     /// until they match a window. Returns them, the ones floated by hand and the ones an app rule
@@ -80,6 +87,7 @@ impl FloatingManager {
                 .filter(|focus| floating_windows.contains(focus)),
             by_hand: by_hand.intersection(&floating_windows).copied().collect(),
             by_rule: by_rule.intersection(&floating_windows).copied().collect(),
+            reasons_saved: true,
             floating_windows,
             ..Self::default()
         }

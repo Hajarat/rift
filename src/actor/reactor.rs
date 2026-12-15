@@ -1,3 +1,4 @@
+// Modified in the Hajarat/rift fork, December 2026: three layouts (bsp, master_stack, scrolling) and a workspace floating flag.
 // Modified in the Hajarat/rift fork, December 2026: a clean quit removes the crash guard marker.
 // Also three layouts (bsp, master_stack, scrolling) and a workspace floating flag.
 //! The Reactor's job is to maintain coherence between the system and model state.
@@ -5452,8 +5453,7 @@ impl Reactor {
                 || (self.config.settings.mouse_follows_focus
                     && (self.workspace_switch_manager.pending_workspace_switch_origin.is_some()
                         || self.assigned_space_for_window_id(window).is_some_and(|space| {
-                            self.layout_manager.layout_engine.active_layout_mode_at(space)
-                                == crate::common::config::LayoutMode::Scrolling
+                            self.layout_manager.layout_engine.active_layout_is_scrolling(space)
                         })))
             {
                 changes.focus_warp = Some(window);

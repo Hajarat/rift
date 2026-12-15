@@ -1,3 +1,4 @@
+// Modified in the Hajarat/rift fork, December 2026: three layouts (bsp, master_stack, scrolling) and a workspace floating flag.
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -795,9 +796,7 @@ pub(super) fn scrolling_bounds(
     reactor: &Reactor,
     space: SpaceId,
 ) -> Option<ScrollingDisplayBounds> {
-    if reactor.layout_manager.layout_engine.active_layout_mode_at(space)
-        != crate::common::config::LayoutMode::Scrolling
-    {
+    if !reactor.layout_manager.layout_engine.active_layout_is_scrolling(space) {
         return None;
     }
     let screen = reactor.space_state.screen_by_space(space)?;

@@ -1126,4 +1126,55 @@ mod tests {
                 < first.origin.x
         );
     }
+
+    /// A workspace floating by a rule, with layout = scrolling, holds its windows: the input actor
+    /// is told no scrolling strip is there, so trackpad gestures stay workspace navigation.
+    #[test]
+    fn a_floating_scrolling_workspace_claims_no_viewport_gestures() {
+        let mut r = test_reactor();
+        let vw = crate::common::config::VirtualWorkspaceSettings {
+            workspace_rules: vec![crate::common::config::WorkspaceLayoutRule {
+                workspace: rift_protocol::WorkspaceSelector::Index(0),
+                layout: Some(LayoutMode::Scrolling),
+                floating: Some(true),
+                display: None,
+            }],
+            ..Default::default()
+        };
+        r.config.virtual_workspaces = vw.clone();
+        r.layout_manager.layout_engine =
+            crate::layout_engine::LayoutEngine::new(&vw, &r.config.settings.layout);
+        let space = SpaceId::new(1);
+        let screen = CGRect::new(CGPoint::ZERO, CGSize::new(1000.0, 800.0));
+        r.handle_loop_event(space_state_event(vec![screen], vec![Some(space)]));
+        r.handle_test_layout_event(crate::layout_engine::LayoutEvent::SpaceExposed(
+            space,
+            screen.size,
+        ));
+        for idx in 1..=2 {
+            let wid = WindowId::new(1, idx);
+            r.insert_test_window_state(
+                wid,
+                CGRect::new(CGPoint::new(50.0, 50.0), CGSize::new(400.0, 300.0)),
+                None,
+                true,
+            );
+            r.assign_test_window_to_active_workspace(space, wid);
+            r.handle_test_layout_event(crate::layout_engine::LayoutEvent::WindowAdded(space, wid));
+        }
+        assert!(r.layout_manager.layout_engine.active_workspace_floating_at(space));
+        let (tx, mut rx) = crate::actor::channel();
+        r.channels.input_tx = Some(tx);
+        r.last_layout_modes_by_space.clear();
+        r.update_event_tap_layout_mode();
+        let crate::actor::input::Request::LayoutModesChanged(modes) = rx.try_recv().unwrap().1
+        else {
+            panic!("expected LayoutModesChanged");
+        };
+        assert_eq!(
+            modes,
+            vec![(space, LayoutMode::Bsp)],
+            "a config-floating scrolling workspace must not acquire Scrolling viewport gestures"
+        );
+    }
 }

@@ -438,6 +438,7 @@ fn same_workspace_scene(
         && a.space == b.space
         && a.display_frame == b.display_frame
         && a.layout_mode == b.layout_mode
+        && a.floating == b.floating
         && a.display_uuid == b.display_uuid
         && a.focused_window == b.focused_window
         && a.is_active == (b.is_active && (!shared || Some(b.space) == space))
@@ -532,7 +533,7 @@ impl SceneWindow {
 
 // Translate scrolling workspaces once around remembered focus; camera motion never relayouts them.
 fn workspace_offset(ws: &RuntimeWorkspaceData, info: &ScreenInfo) -> f64 {
-    if ws.layout_mode != "scrolling" {
+    if ws.layout_mode != "scrolling" || ws.floating {
         return (info.frame.size.width - ws.display_frame.size.width) / 2.;
     }
     ws.focused_window
@@ -869,7 +870,7 @@ impl DisplayOverview {
         let mut old = std::mem::take(&mut self.windows);
         // Map each workspace's real unparked geometry by a stable translation, never a layout.
         for ws in &self.workspaces {
-            let home = if ws.layout_mode == "scrolling" {
+            let home = if ws.layout_mode == "scrolling" && !ws.floating {
                 // Native viewport scrolling is a shared translation. Preserve a
                 // stable anchor while real topology/size edits move its neighbors.
                 old.iter()

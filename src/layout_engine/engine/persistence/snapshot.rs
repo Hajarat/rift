@@ -195,6 +195,7 @@ impl PersistedLayout {
     /// identity without a fingerprint has no evidence with which to match a live window, and a
     /// fingerprint without a location has nowhere to restore it to: both are dropped here.
     fn resolve_locations(&mut self, positions: FloatingPositionStore) {
+        let recorded = self.floating.reasons_saved();
         let [marked, by_hand, by_rule] = self.floating.take_persisted_windows();
         let windows = &mut self.identities.windows;
         let pending = &mut self.pending;
@@ -208,6 +209,7 @@ impl PersistedLayout {
                     frame: Some(frame),
                     by_hand: by_hand.contains(&window),
                     by_rule: by_rule.contains(&window),
+                    recorded,
                 });
             }
         }
@@ -240,6 +242,7 @@ impl PersistedLayout {
                                 frame: None,
                                 by_hand: false,
                                 by_rule: false,
+                                recorded: true,
                             });
                             return true;
                         }

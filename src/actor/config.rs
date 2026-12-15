@@ -843,10 +843,10 @@ mod verify_11_actor_repros {
 
     use super::*;
 
-    /// A save over a file changed on disk is refused; after a reload, only the names the file holds
-    /// can be set again.
+    /// A stale save is refused; after each reload a Settings save writes the removed names the file
+    /// holds, and only those names can be set again.
     #[test]
-    fn stale_save_reload_and_unsaved_draft() {
+    fn a_save_after_a_reload_keeps_the_removed_names_the_file_holds() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
         let file = |name: &str| {
