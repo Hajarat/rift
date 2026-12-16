@@ -35,14 +35,46 @@ build() { # build <name>: compiled next to the link, only when the source has ch
   echo "built $dir/$1"
 }
 
+real_path() { # real_path <absolute path>: with every link and .. followed, even if the end no longer exists
+  local rest="$1" at="" part to hops=0
+  while [ -n "$rest" ]; do
+    part="${rest%%/*}"
+    case "$rest" in */*) rest="${rest#*/}" ;; *) rest="" ;; esac
+    case "$part" in
+      '' | .) ;;
+      ..) at="${at%/*}" ;;
+      *)
+        if [ -L "$at/$part" ]; then
+          hops=$((hops + 1))
+          [ "$hops" -le 40 ] || return 1
+          to=$(readlink "$at/$part")
+          case "$to" in /*) at="" ;; esac
+          rest="$to/$rest"
+        else
+          at="$at/$part"
+        fi
+        ;;
+    esac
+  done
+  echo "$at"
+}
+
+in_this_repo() { # in_this_repo <absolute path>: compares folders, not names, so letter case and aliases don't matter
+  local at
+  at=$(real_path "$1") || return 1
+  while [ -n "$at" ]; do
+    [ "$at" -ef "$here/.." ] && return 0
+    at="${at%/*}"
+  done
+  return 1
+}
+
 for f in config.toml mouse.sh other-screen.sh; do link "rift/$f" "$HOME/.config/rift/$f"; done
-if [ -L "$HOME/.config/borders/bordersrc" ]; then
-  case "$(readlink "$HOME/.config/borders/bordersrc" 2>/dev/null || true)" in
-    "$here"/*)
-      rm -f "$HOME/.config/borders/bordersrc"
-      echo "removed old link $HOME/.config/borders/bordersrc"
-      ;;
-  esac
+# Rift draws the border itself now. Remove the old link only if it is ours.
+old="$HOME/.config/borders/bordersrc"
+if [ -L "$old" ] && in_this_repo "$old"; then
+  rm -f "$old"
+  echo "removed old link $old"
 fi
 for f in "$here"/hammerspoon/*.lua; do link "hammerspoon/${f##*/}" "$HOME/.hammerspoon/${f##*/}"; done
 for h in trackswipe miclevel; do

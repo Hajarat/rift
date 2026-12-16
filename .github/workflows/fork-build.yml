@@ -91,7 +91,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo check --locked
       # Includes the fixed-seed layout property test (fuzz target 4) and the crash guard.
-      - run: cargo nextest run --workspace --no-fail-fast -E 'not binary(settings_native)'
+      - run: cargo nextest run --workspace -E 'not binary(settings_native)'
 
   # Each fuzz target for 60 s. The nightly fuzz workflow runs them for 30 min each.
   fuzz:

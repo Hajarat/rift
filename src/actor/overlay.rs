@@ -311,7 +311,7 @@ where
             }
             // These targets describe the Spaces being left. The reactor has been invalidated, so
             // it always publishes again once the new Spaces are known.
-            Event::ActiveSpaceChanged => self.place_all(true),
+            Event::ActiveSpaceChanged => self.replace_targets(OverlayTargets::default()),
             Event::ConfigUpdated { border, gaps } => {
                 self.border = border;
                 self.gaps = gaps;
@@ -343,13 +343,20 @@ where
         let Some(active) = self.display_links.get(&display_id) else {
             return;
         };
-        let _ = &active.link;
+        active.link.acknowledge();
         let mut changed = false;
         for target in self.targets.rings.clone() {
             let Some(info) = self.window_source.read_window(target.window_server_id) else {
                 self.hide_panel(target.window_server_id);
                 continue;
             };
+            // Another display's clock must see its own rings change, or it stops too early.
+            if self
+                .display_for_bounds(info.bounds)
+                .is_some_and(|id| id != display_id && self.display_links.contains_key(&id))
+            {
+                continue;
+            }
             changed |=
                 self.place_window(&target, info, false).is_some_and(|ring| ring.frame_changed);
         }
@@ -411,7 +418,7 @@ where
             return None;
         };
 
-        if self.overview_bounds.iter().any(|b| rects_intersect(*b, info.bounds)) {
+        if self.overview_bounds.iter().any(|b| rects_intersect(*b, geometry.panel_frame)) {
             self.hide_panel(id);
             return None;
         }
@@ -457,8 +464,7 @@ where
 
         let level = info.level as NSWindowLevel;
         if reorder || !slot.panel.is_visible() || slot.ordered_level != Some(level) {
-            let ordered = slot.panel.order_below(id.as_u32() as isize, level);
-            if !ordered && false {
+            if !slot.panel.order_below(id.as_u32() as isize, level) {
                 warn!(
                     wsid = id.as_u32(),
                     "could not order overlay panel behind window; skipping ring"
@@ -481,7 +487,7 @@ where
 
     /// `None` when the target's Space is not on a screen, or the gaps leave no room for its ring.
     fn style_for_target(&self, target: &RingTarget) -> Option<RingStyle> {
-        let screen = self.screens.first()?;
+        let screen = self.screens.iter().find(|screen| screen.space == Some(target.space))?;
         if target.focused {
             Some(RingStyle {
                 width: self.border.width,
@@ -1050,7 +1056,10 @@ mod tests {
             now += FRAME;
             let window = live_win(110.0 + f64::from(step), 100.0, 500.0, 400.0);
             windows.borrow_mut().insert(wsid, window);
-            assert!(clocks.borrow_mut().refresh(1), "clock went silent at frame {step}");
+            assert!(
+                clocks.borrow_mut().refresh(1),
+                "clock went silent at frame {step}"
+            );
             core.handle_event(Event::DisplayTick(1), now);
             let frame = created.borrow()[0].borrow().frame.unwrap();
             assert_eq!(frame.origin.x, window.bounds.origin.x - 6.0);
@@ -1060,7 +1069,10 @@ mod tests {
         while clocks.borrow_mut().refresh(1) {
             now += FRAME;
             core.handle_event(Event::DisplayTick(1), now);
-            assert!(now - still_since < Duration::from_millis(200), "clock never stopped");
+            assert!(
+                now - still_since < Duration::from_millis(200),
+                "clock never stopped"
+            );
         }
         assert!(clocks.borrow().is_empty());
         assert!(now - still_since >= DISPLAY_LINK_IDLE_TIMEOUT);
@@ -1095,7 +1107,10 @@ mod tests {
         let place = |step: f64| {
             let mut windows = windows.borrow_mut();
             windows.insert(WindowServerId::new(1), live_win(100.0, 100.0, 500.0, 400.0));
-            windows.insert(WindowServerId::new(2), live_win(2000.0 + step, 100.0, 500.0, 400.0));
+            windows.insert(
+                WindowServerId::new(2),
+                live_win(2000.0 + step, 100.0, 500.0, 400.0),
+            );
         };
         place(0.0);
         core.handle_event(targets(vec![ring(1, true, 1), ring(2, false, 2)]), now);
@@ -1114,8 +1129,14 @@ mod tests {
             let frame = created.borrow()[1].borrow().frame.unwrap();
             assert_eq!(frame.origin.x, 2000.0 + f64::from(step) - 2.0);
         }
-        assert!(!clocks.borrow().contains(&1), "display 1 was still and must stop");
-        assert!(clocks.borrow().contains(&2), "display 2 was moving and must keep going");
+        assert!(
+            !clocks.borrow().contains(&1),
+            "display 1 was still and must stop"
+        );
+        assert!(
+            clocks.borrow().contains(&2),
+            "display 2 was moving and must keep going"
+        );
     }
 
     #[test]
@@ -1164,9 +1185,8 @@ mod tests {
                 .insert(WindowServerId::new(id), live_win(x, 100.0, 500.0, 400.0));
         }
         let visible = || created.borrow().iter().filter(|panel| panel.borrow().visible).count();
-        let orders = || -> usize {
-            created.borrow().iter().map(|panel| panel.borrow().order_calls).sum()
-        };
+        let orders =
+            || -> usize { created.borrow().iter().map(|panel| panel.borrow().order_calls).sum() };
         core.handle_event(targets(vec![ring(1, true, 1), ring(2, false, 2)]), t0);
         core.handle_event(wake(1, WindowWakeKind::Moved), t0);
         assert_eq!((visible(), orders()), (2, 2));
@@ -1228,7 +1248,10 @@ mod tests {
             .per_display
             .insert("display-2".into(), crate::common::config::GapOverride {
                 outer: None,
-                inner: Some(InnerGaps { horizontal: 10.0, vertical: 10.0 }),
+                inner: Some(InnerGaps {
+                    horizontal: 10.0,
+                    vertical: 10.0,
+                }),
             });
         for (id, x) in [(1, 100.0), (2, 2000.0)] {
             windows
@@ -1282,14 +1305,21 @@ mod tests {
         unorderable.borrow_mut().insert(WindowServerId::new(1));
 
         core.handle_event(targets(vec![ring(1, true, 1), ring(2, false, 1)]), t0);
-        for kind in [WindowWakeKind::Moved, WindowWakeKind::Changed, WindowWakeKind::Moved] {
+        for kind in [
+            WindowWakeKind::Moved,
+            WindowWakeKind::Changed,
+            WindowWakeKind::Moved,
+        ] {
             core.handle_event(wake(1, kind), t0);
         }
         assert_eq!(created.borrow().len(), 2, "the failed panel must not be rebuilt");
         assert!(created.borrow()[0].borrow().dropped);
         assert_eq!(created.borrow()[0].borrow().order_calls, 1);
         assert!(created.borrow()[1].borrow().visible);
-        assert!(clocks.borrow().is_empty(), "a ring that is not there needs no clock");
+        assert!(
+            clocks.borrow().is_empty(),
+            "a ring that is not there needs no clock"
+        );
 
         // Losing and regaining target status gives the window one more chance.
         unorderable.borrow_mut().clear();

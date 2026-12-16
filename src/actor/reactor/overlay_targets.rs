@@ -102,7 +102,7 @@ impl Reactor {
                 return None;
             }
             let wsid = window.info.sys_id?;
-            let space = self.best_space_for_window_id(wid).or_else(|| self.recorded_space_for_window(wid, window));
+            let space = self.recorded_space_for_window(wid, window);
             (wsid, space)
         } else if self.main_window_tracker.window_server_focus() == Some(wid) {
             // Unmanaged ordinary window resolved directly from WindowServer key focus.
@@ -437,7 +437,10 @@ mod tests {
         assert_eq!(rings(&reactor), vec![(101, true, left)]);
         assert_eq!(rings(&reactor), vec![(101, true, left)]);
         reactor.publish_overlay_targets();
-        assert!(!reactor.publish_overlay_targets(), "unchanged targets are not sent again");
+        assert!(
+            !reactor.publish_overlay_targets(),
+            "unchanged targets are not sent again"
+        );
 
         // Once recorded, the target follows the window to the other display.
         reactor.mark_test_window_visible_in_space(wsid, right);

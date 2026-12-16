@@ -323,9 +323,6 @@ impl SpacesActor {
                 self.handle_active_display_changed();
             }
             Event::ActiveSpaceChanged => {
-                if let Some(tx) = &self.overlay_tx {
-                    tx.send(crate::actor::overlay::Event::ActiveSpaceChanged);
-                }
                 self.handle_active_space_changed();
             }
             Event::ScreenRefreshRequested => {
@@ -460,8 +457,16 @@ impl SpacesActor {
         // Revoke queued geometry at the signal, before the native query settles.
         // This is presentation invalidation, not physical display churn.
         self.state.awaiting_space_switch_confirmation = true;
-        if self.topology_is_authoritative() {
+        let authoritative = self.topology_is_authoritative();
+        if authoritative {
             self.invalidate_topology();
+        }
+        // Only after the guard is revoked, so the reactor's next rings are empty or fresh, and
+        // before a sample can be forwarded below, so this never drops the fresh ones.
+        if let Some(tx) = &self.overlay_tx {
+            tx.send(crate::actor::overlay::Event::ActiveSpaceChanged);
+        }
+        if authoritative {
             self.schedule_screen_refresh_after(REFRESH_SPACE_SWITCH_DELAY_NS, 0);
             return;
         }
