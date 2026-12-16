@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use objc2::MainThreadMarker;
 use objc2_app_kit::NSWindowLevel;
 use objc2_core_foundation::CGRect;
-use tracing::{debug, instrument, warn};
+use tracing::{instrument, warn};
 
 use crate::actor;
 use crate::actor::spaces::ForwardedSpaceState;
@@ -40,10 +40,8 @@ pub struct OverlayTargets {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WindowWakeKind {
-    MovedOrResized,
-    ClosedOrHidden,
-    Unhidden,
-    Reordered,
+    Moved,
+    Changed,
 }
 
 #[derive(Debug)]
@@ -139,11 +137,30 @@ impl DisplayLinkFactory for AppKitDisplayLinkFactory {
     }
 }
 
+/// Panel-local cutout shape, independent of screen position, so pure moves reuse the path.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct LocalRingShape {
+    outer_rect: CGRect,
+    outer_radius: f64,
+    inner_rect: CGRect,
+    inner_radius: f64,
+}
+
+impl From<&RingGeometry> for LocalRingShape {
+    fn from(geometry: &RingGeometry) -> Self {
+        Self {
+            outer_rect: geometry.outer_rect,
+            outer_radius: geometry.outer_radius,
+            inner_rect: geometry.inner_rect,
+            inner_radius: geometry.inner_radius,
+        }
+    }
+}
+
 struct PanelSlot<P> {
     panel: P,
-    last_window_bounds: Option<CGRect>,
     placed_frame: Option<CGRect>,
-    placed_geometry: Option<RingGeometry>,
+    placed_shape: Option<LocalRingShape>,
     placed_style: Option<RingStyle>,
     ordered_level: Option<NSWindowLevel>,
 }
@@ -152,9 +169,8 @@ impl<P: RingPanel> PanelSlot<P> {
     fn new(panel: P) -> Self {
         Self {
             panel,
-            last_window_bounds: None,
             placed_frame: None,
-            placed_geometry: None,
+            placed_shape: None,
             placed_style: None,
             ordered_level: None,
         }
@@ -164,7 +180,6 @@ impl<P: RingPanel> PanelSlot<P> {
         if self.panel.is_visible() {
             self.panel.hide();
         }
-        self.last_window_bounds = None;
         self.placed_frame = None;
         self.ordered_level = None;
     }
@@ -178,7 +193,8 @@ struct ActiveLink<L> {
 pub(crate) struct OverlayCore<S, F, D>
 where
     F: PanelFactory,
-    D: DisplayLinkFactory, {
+    D: DisplayLinkFactory,
+{
     border: BorderSettings,
     gaps: GapSettings,
     targets: OverlayTargets,
@@ -234,7 +250,10 @@ where
                 }
                 self.place_all(true);
             }
-            Event::WindowWake { window_server_id, kind } => {
+            Event::WindowWake {
+                window_server_id,
+                kind,
+            } => {
                 if !self.border.enabled {
                     return;
                 }
@@ -245,23 +264,17 @@ where
                     .find(|t| t.window_server_id == window_server_id)
                     .cloned()
                 else {
-                    if let Some(slot) = self.panels.get_mut(&window_server_id) {
-                        slot.hide();
-                    }
                     return;
                 };
                 match kind {
-                    WindowWakeKind::MovedOrResized => {
-                        if let Some(info) = self.place_target(&target, false) {
-                            if let Some(display_id) = self.display_for_bounds(info.bounds) {
-                                self.ensure_display_link(display_id, now);
-                            }
+                    WindowWakeKind::Moved => {
+                        if let Some(info) = self.place_target(&target, false)
+                            && let Some(display_id) = self.display_for_bounds(info.bounds)
+                        {
+                            self.ensure_display_link(display_id, now);
                         }
                     }
-                    WindowWakeKind::ClosedOrHidden => {
-                        let _ = self.place_target(&target, false);
-                    }
-                    WindowWakeKind::Unhidden | WindowWakeKind::Reordered => {
+                    WindowWakeKind::Changed => {
                         let _ = self.place_target(&target, true);
                     }
                 }
@@ -314,14 +327,19 @@ where
                 let mut any_changed = false;
                 let targets = self.targets.rings.clone();
                 for target in &targets {
-                    let prev_bounds = self
+                    let prev_frame = self
                         .panels
                         .get(&target.window_server_id)
-                        .and_then(|slot| slot.last_window_bounds);
+                        .and_then(|slot| slot.placed_frame);
                     if let Some(info) = self.place_target(target, false) {
-                        let on_display =
-                            self.display_for_bounds(info.bounds).is_none_or(|id| id == display_id);
-                        if on_display && prev_bounds != Some(info.bounds) {
+                        let next_frame = self
+                            .panels
+                            .get(&target.window_server_id)
+                            .and_then(|slot| slot.placed_frame);
+                        let on_display = self
+                            .display_for_bounds(info.bounds)
+                            .is_none_or(|id| id == display_id);
+                        if on_display && prev_frame != next_frame {
                             any_changed = true;
                         }
                     }
@@ -383,10 +401,7 @@ where
             return None;
         };
 
-        let Some(appkit_frame) = self
-            .coordinate_converter
-            .convert_rect(geometry.panel_frame)
-            .filter(|r| rect_is_finite_and_positive(*r))
+        let Some(appkit_frame) = self.coordinate_converter.convert_rect(geometry.panel_frame)
         else {
             self.hide_panel(id);
             return None;
@@ -411,16 +426,15 @@ where
             return None;
         };
 
-        slot.last_window_bounds = Some(info.bounds);
-
         if slot.placed_frame != Some(appkit_frame) {
             slot.panel.set_frame(appkit_frame);
             slot.placed_frame = Some(appkit_frame);
         }
 
-        if slot.placed_geometry != Some(geometry) || slot.placed_style != Some(style) {
+        let shape = LocalRingShape::from(&geometry);
+        if slot.placed_shape != Some(shape) || slot.placed_style != Some(style) {
             slot.panel.set_ring_appearance(&geometry, &style);
-            slot.placed_geometry = Some(geometry);
+            slot.placed_shape = Some(shape);
             slot.placed_style = Some(style);
         }
 
@@ -440,13 +454,7 @@ where
     }
 
     fn style_for_target(&self, target: &RingTarget) -> Option<RingStyle> {
-        if !self.border.enabled {
-            return None;
-        }
         if target.focused {
-            if !self.border.width.is_finite() || self.border.width < BorderSettings::MIN_WIDTH {
-                return None;
-            }
             Some(RingStyle {
                 width: self.border.width,
                 start_color: self.border.start_rgba(),
@@ -486,16 +494,28 @@ where
 }
 
 fn rects_intersect(a: CGRect, b: CGRect) -> bool {
-    a.min().x < b.max().x && a.max().x > b.min().x && a.min().y < b.max().y && a.max().y > b.min().y
+    a.min().x < b.max().x
+        && a.max().x > b.min().x
+        && a.min().y < b.max().y
+        && a.max().y > b.min().y
 }
 
-fn rect_is_finite_and_positive(r: CGRect) -> bool {
-    r.origin.x.is_finite()
-        && r.origin.y.is_finite()
-        && r.size.width.is_finite()
-        && r.size.height.is_finite()
-        && r.size.width > 0.0
-        && r.size.height > 0.0
+fn can_coalesce(current: &Event, next: &Event) -> bool {
+    match (current, next) {
+        (Event::TargetsUpdated(_), Event::TargetsUpdated(_)) => true,
+        (Event::DisplayTick(a), Event::DisplayTick(b)) => a == b,
+        (
+            Event::WindowWake {
+                window_server_id: a,
+                kind: WindowWakeKind::Moved,
+            },
+            Event::WindowWake {
+                window_server_id: b,
+                kind: WindowWakeKind::Moved,
+            },
+        ) => a == b,
+        _ => false,
+    }
 }
 
 pub struct Overlay {
@@ -524,9 +544,6 @@ impl Overlay {
     }
 
     pub async fn run(mut self) {
-        if !self.core.border.enabled {
-            debug!("overlay border disabled at start; will listen for config changes");
-        }
         let mut pending = None;
         loop {
             let next = if pending.is_some() {
@@ -536,60 +553,16 @@ impl Overlay {
             };
             let Some((mut span, mut event)) = next else { break };
 
-            // Coalesce bursts of identical-kind updates while keeping config, space, and
-            // overview updates as ordering barriers.
-            match &event {
-                Event::TargetsUpdated(_) => {
-                    for _ in 0..32 {
-                        let Ok((next_span, next_event)) = self.rx.try_recv() else {
-                            break;
-                        };
-                        if matches!(next_event, Event::TargetsUpdated(_)) {
-                            (span, event) = (next_span, next_event);
-                        } else {
-                            pending = Some((next_span, next_event));
-                            break;
-                        }
-                    }
+            for _ in 0..32 {
+                let Ok((next_span, next_event)) = self.rx.try_recv() else {
+                    break;
+                };
+                if can_coalesce(&event, &next_event) {
+                    (span, event) = (next_span, next_event);
+                } else {
+                    pending = Some((next_span, next_event));
+                    break;
                 }
-                Event::DisplayTick(display) => {
-                    let display = *display;
-                    for _ in 0..32 {
-                        let Ok((next_span, next_event)) = self.rx.try_recv() else {
-                            break;
-                        };
-                        if matches!(next_event, Event::DisplayTick(d) if d == display) {
-                            (span, event) = (next_span, next_event);
-                        } else {
-                            pending = Some((next_span, next_event));
-                            break;
-                        }
-                    }
-                }
-                Event::WindowWake {
-                    window_server_id,
-                    kind: WindowWakeKind::MovedOrResized,
-                } => {
-                    let wsid = *window_server_id;
-                    for _ in 0..32 {
-                        let Ok((next_span, next_event)) = self.rx.try_recv() else {
-                            break;
-                        };
-                        if matches!(
-                            next_event,
-                            Event::WindowWake {
-                                window_server_id: next_wsid,
-                                kind: WindowWakeKind::MovedOrResized,
-                            } if next_wsid == wsid
-                        ) {
-                            (span, event) = (next_span, next_event);
-                        } else {
-                            pending = Some((next_span, next_event));
-                            break;
-                        }
-                    }
-                }
-                _ => {}
             }
 
             let _guard = span.enter();
@@ -629,6 +602,7 @@ mod tests {
         frame: Option<CGRect>,
         geometry: Option<RingGeometry>,
         style: Option<RingStyle>,
+        appearance_calls: usize,
         ordered_below: Option<(isize, NSWindowLevel)>,
         order_calls: usize,
         dropped: bool,
@@ -647,6 +621,7 @@ mod tests {
             let mut s = self.state.borrow_mut();
             s.geometry = Some(*geometry);
             s.style = Some(*style);
+            s.appearance_calls += 1;
         }
 
         fn order_below(&self, target_window_number: isize, level: NSWindowLevel) {
@@ -775,7 +750,7 @@ mod tests {
         core.handle_event(
             Event::WindowWake {
                 window_server_id: wsid,
-                kind: WindowWakeKind::ClosedOrHidden,
+                kind: WindowWakeKind::Changed,
             },
             t0 + Duration::from_millis(10),
         );
@@ -810,7 +785,7 @@ mod tests {
         core.handle_event(
             Event::WindowWake {
                 window_server_id: wsid,
-                kind: WindowWakeKind::MovedOrResized,
+                kind: WindowWakeKind::Moved,
             },
             t0 + Duration::from_millis(5),
         );
@@ -835,16 +810,19 @@ mod tests {
             }),
             t0,
         );
-        // Move event starts display link.
+        assert_eq!(created.borrow()[0].borrow().appearance_calls, 1);
+
+        // Pure move updates frame without rebuilding path/colors and starts display link.
         windows.borrow_mut().insert(wsid, live_win(120.0, 100.0, 500.0, 400.0));
         core.handle_event(
             Event::WindowWake {
                 window_server_id: wsid,
-                kind: WindowWakeKind::MovedOrResized,
+                kind: WindowWakeKind::Moved,
             },
             t0,
         );
         assert!(active_links.borrow().contains(&1));
+        assert_eq!(created.borrow()[0].borrow().appearance_calls, 1);
 
         // Width changed during animation applies immediately to the moving ring.
         let mut updated = BorderSettings::default();
@@ -857,6 +835,7 @@ mod tests {
             t0 + Duration::from_millis(16),
         );
         assert_eq!(created.borrow()[0].borrow().style.unwrap().width, 10.0);
+        assert_eq!(created.borrow()[0].borrow().appearance_calls, 2);
 
         // Display link stops after 150ms without a change.
         core.handle_event(Event::DisplayTick(1), t0 + Duration::from_millis(200));
@@ -867,7 +846,7 @@ mod tests {
         core.handle_event(
             Event::WindowWake {
                 window_server_id: wsid,
-                kind: WindowWakeKind::MovedOrResized,
+                kind: WindowWakeKind::Moved,
             },
             t0 + Duration::from_millis(210),
         );

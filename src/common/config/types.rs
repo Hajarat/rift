@@ -806,8 +806,8 @@ pub fn parse_hex_color(value: &str) -> Option<RgbaColor> {
     })
 }
 
-/// Formats normalized RGBA components as lowercase `#rrggbb` or `#rrggbbaa`.
-pub fn format_hex_color(color: RgbaColor, include_alpha: bool) -> String {
+/// Formats normalized RGBA components as lowercase `#rrggbb` or `#rrggbbaa` when translucent.
+pub fn format_hex_color(color: RgbaColor) -> String {
     let channel = |v: f64| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
     let (r, g, b, a) = (
         channel(color.r),
@@ -815,7 +815,7 @@ pub fn format_hex_color(color: RgbaColor, include_alpha: bool) -> String {
         channel(color.b),
         channel(color.a),
     );
-    if include_alpha || a < 0xff {
+    if a < 0xff {
         format!("#{r:02x}{g:02x}{b:02x}{a:02x}")
     } else {
         format!("#{r:02x}{g:02x}{b:02x}")
@@ -883,6 +883,12 @@ impl Default for BorderSettings {
     }
 }
 
+fn parse_or_default(value: &str, default: &str) -> RgbaColor {
+    parse_hex_color(value)
+        .or_else(|| parse_hex_color(default))
+        .unwrap_or(RgbaColor { r: 0.0, g: 0.0, b: 0.0, a: 1.0 })
+}
+
 fn default_border_width() -> f64 { 6.0 }
 fn default_border_start_color() -> String { "#14a9de".to_string() }
 fn default_border_end_color() -> String { "#dc41e3".to_string() }
@@ -917,32 +923,11 @@ impl BorderSettings {
         issues
     }
 
-    pub fn start_rgba(&self) -> RgbaColor {
-        parse_hex_color(&self.start_color).unwrap_or(RgbaColor {
-            r: 0x14 as f64 / 255.0,
-            g: 0xa9 as f64 / 255.0,
-            b: 0xde as f64 / 255.0,
-            a: 1.0,
-        })
-    }
+    pub fn start_rgba(&self) -> RgbaColor { parse_or_default(&self.start_color, "#14a9de") }
 
-    pub fn end_rgba(&self) -> RgbaColor {
-        parse_hex_color(&self.end_color).unwrap_or(RgbaColor {
-            r: 0xdc as f64 / 255.0,
-            g: 0x41 as f64 / 255.0,
-            b: 0xe3 as f64 / 255.0,
-            a: 1.0,
-        })
-    }
+    pub fn end_rgba(&self) -> RgbaColor { parse_or_default(&self.end_color, "#dc41e3") }
 
-    pub fn unfocused_rgba(&self) -> RgbaColor {
-        parse_hex_color(&self.unfocused_color).unwrap_or(RgbaColor {
-            r: 0x7d as f64 / 255.0,
-            g: 0x88 as f64 / 255.0,
-            b: 0x94 as f64 / 255.0,
-            a: 0x73 as f64 / 255.0,
-        })
-    }
+    pub fn unfocused_rgba(&self) -> RgbaColor { parse_or_default(&self.unfocused_color, "#7d889473") }
 
     /// Unfocused ring width from the display's effective inner gaps.
     /// Returns `None` when less than 1 point remains so rings never overlap.

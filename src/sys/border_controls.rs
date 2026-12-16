@@ -7,18 +7,19 @@ use objc2::runtime::AnyObject;
 use objc2::{DeclaredClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{NSColor, NSColorSpace, NSColorWell, NSView};
 use objc2_core_foundation::{CFRetained, CGPoint, CGRect, CGSize};
-use objc2_core_graphics::{CGColor, CGMutablePath};
 use objc2_foundation::{NSArray, NSObject};
 use objc2_quartz_core::{
     CAGradientLayer, CALayer, CAShapeLayer, CATransaction, kCAFillRuleEvenOdd,
 };
 
 use crate::common::config::{BorderSettings, GapSettings, RgbaColor};
+use crate::sys::overlay_panel::{build_ring_path, make_cg_color};
+use crate::ui::focus_border::RingGeometry;
 
 type ColorCallback = Box<dyn Fn(RgbaColor)>;
 
 struct ColorWellTargetIvars {
-    on_change: RefCell<Option<ColorCallback>>,
+    on_change: ColorCallback,
 }
 
 define_class! {
@@ -32,10 +33,7 @@ define_class! {
     impl ColorWellTarget {
         #[unsafe(method(colorChanged:))]
         fn color_changed(&self, sender: &NSColorWell) {
-            let color = ns_color_to_rgba(&sender.color());
-            if let Some(callback) = self.ivars().on_change.borrow().as_ref() {
-                callback(color);
-            }
+            (self.ivars().on_change)(ns_color_to_rgba(&sender.color()));
         }
     }
 }
@@ -47,20 +45,16 @@ pub struct ColorWellControl {
 }
 
 impl ColorWellControl {
-    pub fn new(
-        mtm: MainThreadMarker,
-        supports_alpha: bool,
-        on_change: impl Fn(RgbaColor) + 'static,
-    ) -> Self {
+    pub fn new(mtm: MainThreadMarker, on_change: impl Fn(RgbaColor) + 'static) -> Self {
         let allocated = ColorWellTarget::alloc(mtm).set_ivars(ColorWellTargetIvars {
-            on_change: RefCell::new(Some(Box::new(on_change))),
+            on_change: Box::new(on_change),
         });
         // SAFETY: `allocated` is a freshly allocated `NSObject` subclass on the main thread.
         let target: Retained<ColorWellTarget> = unsafe { msg_send![super(allocated), init] };
 
         let frame = CGRect::new(CGPoint::ZERO, CGSize::new(44.0, 24.0));
         let well = NSColorWell::initWithFrame(NSColorWell::alloc(mtm), frame);
-        well.setSupportsAlpha(supports_alpha);
+        well.setSupportsAlpha(true);
         // SAFETY: `target` is kept alive by `ColorWellControl` for the lifetime of `well`.
         unsafe { well.setTarget(Some(&target)) };
         // SAFETY: `colorChanged:` is implemented on `ColorWellTarget`.
@@ -146,40 +140,15 @@ impl BorderPreviewView {
         let win_h = (bounds.size.height - 2.0 * pad).max(40.0);
 
         let left_win = CGRect::new(CGPoint::new(pad, pad), CGSize::new(win_w, win_h));
-        let right_win =
-            CGRect::new(CGPoint::new(pad + win_w + gap, pad), CGSize::new(win_w, win_h));
+        let right_win = CGRect::new(CGPoint::new(pad + win_w + gap, pad), CGSize::new(win_w, win_h));
         let win_radius = 8.0_f64.min(win_w / 4.0).min(win_h / 4.0);
         let bar_h = 16.0_f64.min(win_h / 3.0);
 
-        // Scale the border width slightly for the miniature preview while preserving visual proportion.
         let preview_width = (border.width * 0.75).clamp(1.0, 12.0);
-        let focused_outer = CGRect::new(
-            CGPoint::new(
-                left_win.origin.x - preview_width,
-                left_win.origin.y - preview_width,
-            ),
-            CGSize::new(
-                left_win.size.width + 2.0 * preview_width,
-                left_win.size.height + 2.0 * preview_width,
-            ),
-        );
-        let focused_local_outer = CGRect::new(CGPoint::ZERO, focused_outer.size);
-        let focused_local_inner = CGRect::new(
-            CGPoint::new(preview_width + 1.0, preview_width + 1.0),
-            CGSize::new(
-                (left_win.size.width - 2.0).max(0.0),
-                (left_win.size.height - 2.0).max(0.0),
-            ),
-        );
-        let focused_path = even_odd_rounded_path(
-            focused_local_outer,
-            win_radius + preview_width,
-            focused_local_inner,
-            (win_radius - 1.0).max(0.0),
-        );
+        let focused_geom = RingGeometry::compute(left_win, preview_width, Some(win_radius));
 
-        let start = cg_color(border.start_rgba());
-        let end = cg_color(border.end_rgba());
+        let start = make_cg_color(border.start_rgba());
+        let end = make_cg_color(border.end_rgba());
         let start_ptr = CFRetained::as_ptr(&start).as_ptr().cast::<AnyObject>();
         let end_ptr = CFRetained::as_ptr(&end).as_ptr().cast::<AnyObject>();
         // SAFETY: `CGColor` is toll-free bridged to `AnyObject` and stays alive for `NSArray::from_slice`.
@@ -188,27 +157,14 @@ impl BorderPreviewView {
         let end_obj = unsafe { &*end_ptr };
         let gradient_colors = NSArray::from_slice(&[start_obj, end_obj]);
 
-        let unfocused_width = border.unfocused_width(&gaps.inner);
-        let unfocused_color = cg_color(border.unfocused_rgba());
+        let unfocused_geom = border
+            .unfocused_width(&gaps.inner)
+            .and_then(|uw| RingGeometry::compute(right_win, (uw * 0.75).clamp(1.0, 10.0), Some(win_radius)));
+        let unfocused_color = make_cg_color(border.unfocused_rgba());
 
-        let backdrop_bg = cg_color(RgbaColor {
-            r: 0.12,
-            g: 0.14,
-            b: 0.18,
-            a: 1.0,
-        });
-        let win_bg = cg_color(RgbaColor {
-            r: 0.20,
-            g: 0.23,
-            b: 0.28,
-            a: 1.0,
-        });
-        let bar_bg = cg_color(RgbaColor {
-            r: 0.26,
-            g: 0.29,
-            b: 0.35,
-            a: 1.0,
-        });
+        let backdrop_bg = make_cg_color(RgbaColor { r: 0.12, g: 0.14, b: 0.18, a: 1.0 });
+        let win_bg = make_cg_color(RgbaColor { r: 0.20, g: 0.23, b: 0.28, a: 1.0 });
+        let bar_bg = make_cg_color(RgbaColor { r: 0.26, g: 0.29, b: 0.35, a: 1.0 });
 
         CATransaction::begin();
         CATransaction::setDisableActions(true);
@@ -217,12 +173,19 @@ impl BorderPreviewView {
         layers.backdrop.setCornerRadius(10.0);
         layers.backdrop.setBackgroundColor(Some(&backdrop_bg));
 
-        layers.focused_ring.setHidden(!border.enabled);
-        layers.focused_ring.setFrame(focused_outer);
-        layers.focused_mask.setFrame(focused_local_outer);
-        layers.focused_mask.setPath(Some(focused_path.as_ref()));
-        // SAFETY: `CAGradientLayer.colors` expects an `NSArray` of `CGColor` objects.
-        unsafe { layers.focused_ring.setColors(Some(&gradient_colors)) };
+        if border.enabled
+            && let Some(geom) = focused_geom
+        {
+            let path = build_ring_path(&geom);
+            layers.focused_ring.setHidden(false);
+            layers.focused_ring.setFrame(geom.panel_frame);
+            layers.focused_mask.setFrame(geom.outer_rect);
+            layers.focused_mask.setPath(Some(path.as_ref()));
+            // SAFETY: `CAGradientLayer.colors` expects an `NSArray` of `CGColor` objects.
+            unsafe { layers.focused_ring.setColors(Some(&gradient_colors)) };
+        } else {
+            layers.focused_ring.setHidden(true);
+        }
 
         layers.focused_win.setFrame(left_win);
         layers.focused_win.setCornerRadius(win_radius);
@@ -233,31 +196,10 @@ impl BorderPreviewView {
         ));
         layers.focused_bar.setBackgroundColor(Some(&bar_bg));
 
-        if let Some(uw) = unfocused_width {
-            let scaled_uw = (uw * 0.75).clamp(1.0, 10.0);
-            let outer = CGRect::new(
-                CGPoint::new(right_win.origin.x - scaled_uw, right_win.origin.y - scaled_uw),
-                CGSize::new(
-                    right_win.size.width + 2.0 * scaled_uw,
-                    right_win.size.height + 2.0 * scaled_uw,
-                ),
-            );
-            let local_outer = CGRect::new(CGPoint::ZERO, outer.size);
-            let local_inner = CGRect::new(
-                CGPoint::new(scaled_uw + 1.0, scaled_uw + 1.0),
-                CGSize::new(
-                    (right_win.size.width - 2.0).max(0.0),
-                    (right_win.size.height - 2.0).max(0.0),
-                ),
-            );
-            let path = even_odd_rounded_path(
-                local_outer,
-                win_radius + scaled_uw,
-                local_inner,
-                (win_radius - 1.0).max(0.0),
-            );
+        if let Some(geom) = unfocused_geom {
+            let path = build_ring_path(&geom);
             layers.unfocused_ring.setHidden(false);
-            layers.unfocused_ring.setFrame(outer);
+            layers.unfocused_ring.setFrame(geom.panel_frame);
             layers.unfocused_ring.setPath(Some(path.as_ref()));
             layers.unfocused_ring.setFillColor(Some(&unfocused_color));
         } else {
@@ -336,7 +278,6 @@ impl BorderPreviewControl {
         let view: Retained<BorderPreviewView> = unsafe { msg_send![super(allocated), init] };
         view.setLayer(Some(&backdrop));
         view.setWantsLayer(true);
-        view.refresh_layers();
 
         Self { view }
     }
@@ -347,36 +288,4 @@ impl BorderPreviewControl {
     }
 
     pub fn view(&self) -> &NSView { &self.view }
-}
-
-fn cg_color(color: RgbaColor) -> CFRetained<CGColor> {
-    CGColor::new_srgb(color.r, color.g, color.b, color.a)
-}
-
-fn even_odd_rounded_path(
-    outer_rect: CGRect,
-    outer_radius: f64,
-    inner_rect: CGRect,
-    inner_radius: f64,
-) -> CFRetained<CGMutablePath> {
-    let path = CGMutablePath::new();
-    let r_out = outer_radius.clamp(
-        0.0,
-        (outer_rect.size.width / 2.0).min(outer_rect.size.height / 2.0),
-    );
-    let r_in = inner_radius.clamp(
-        0.0,
-        (inner_rect.size.width / 2.0).min(inner_rect.size.height / 2.0),
-    );
-    // SAFETY: `path` is a valid mutable `CGPath` and `outer_rect`/`r_out` are finite and clamped.
-    unsafe {
-        CGMutablePath::add_rounded_rect(Some(&path), std::ptr::null(), outer_rect, r_out, r_out)
-    };
-    if inner_rect.size.width > 0.0 && inner_rect.size.height > 0.0 {
-        // SAFETY: `path` is a valid mutable `CGPath` and `inner_rect`/`r_in` are finite and clamped.
-        unsafe {
-            CGMutablePath::add_rounded_rect(Some(&path), std::ptr::null(), inner_rect, r_in, r_in)
-        };
-    }
-    path
 }

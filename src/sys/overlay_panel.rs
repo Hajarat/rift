@@ -114,9 +114,6 @@ impl OverlayPanel {
         let colors = NSArray::from_slice(&[start_obj, end_obj]);
 
         with_disabled_actions(|| {
-            let bounds = CGRect::new(CGPoint::ZERO, geometry.outer_rect.size);
-            self.gradient_layer.setFrame(bounds);
-            self.mask_layer.setFrame(bounds);
             self.mask_layer.setPath(Some(path.as_ref()));
             // SAFETY: `CAGradientLayer.colors` expects an `NSArray` of `CGColor` objects.
             unsafe { self.gradient_layer.setColors(Some(&colors)) };
@@ -128,17 +125,6 @@ impl OverlayPanel {
         self.panel.setLevel(level);
         self.panel
             .orderWindow_relativeTo(NSWindowOrderingMode::Below, target_window_number);
-    }
-
-    /// Places the panel at `level`, ordered directly in front of `target_window_number`.
-    #[allow(
-        dead_code,
-        reason = "stage 2 glow will order panels above the focused window"
-    )]
-    pub fn order_above(&self, target_window_number: isize, level: NSWindowLevel) {
-        self.panel.setLevel(level);
-        self.panel
-            .orderWindow_relativeTo(NSWindowOrderingMode::Above, target_window_number);
     }
 
     /// Hides the panel without destroying it.
@@ -161,11 +147,11 @@ fn with_disabled_actions(f: impl FnOnce()) {
     CATransaction::commit();
 }
 
-fn make_cg_color(color: RgbaColor) -> CFRetained<CGColor> {
+pub(crate) fn make_cg_color(color: RgbaColor) -> CFRetained<CGColor> {
     CGColor::new_srgb(color.r, color.g, color.b, color.a)
 }
 
-fn build_ring_path(geometry: &RingGeometry) -> CFRetained<CGMutablePath> {
+pub(crate) fn build_ring_path(geometry: &RingGeometry) -> CFRetained<CGMutablePath> {
     let path = CGMutablePath::new();
     add_rounded_or_square(&path, geometry.outer_rect, geometry.outer_radius);
     if geometry.inner_rect.size.width > 0.0 && geometry.inner_rect.size.height > 0.0 {

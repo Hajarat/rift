@@ -338,7 +338,7 @@ Control), then choose Restart."
     let wn_actor = window_notify_actor::WindowNotify::new(
         events_tx.clone(),
         spaces_tx.clone(),
-        Some(overlay_tx.clone()),
+        overlay_tx.clone(),
         wnd_rx,
         &[
             // this event seems bugged

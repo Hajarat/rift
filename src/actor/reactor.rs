@@ -341,8 +341,6 @@ pub enum Event {
     /// topology authority arrives separately in revisioned observations.
     SystemWoke,
     #[serde(skip)]
-    SessionDidResignActive,
-    #[serde(skip)]
     SessionDidBecomeActive,
 
     #[serde(skip)]
@@ -428,7 +426,6 @@ pub struct Reactor {
     pub animation_tx: Option<AnimationSender>,
     viewport_gesture: Option<gesture::ViewportSession>,
     presentations: HashMap<SpaceId, animation::ViewportHandle>,
-    session_locked: bool,
     last_overlay_targets: Option<overlay::OverlayTargets>,
     #[cfg(test)]
     layout_calculations: Vec<SpaceId>,
@@ -559,7 +556,6 @@ impl Reactor {
             animation_tx: None,
             viewport_gesture: None,
             presentations: HashMap::default(),
-            session_locked: false,
             last_overlay_targets: None,
             #[cfg(test)]
             layout_calculations: Vec::new(),
@@ -1445,7 +1441,6 @@ impl Reactor {
                 | Event::StackFinished(..)
                 | Event::ApplicationDeactivated(_)
                 | Event::ApplicationGloballyDeactivated(_)
-                | Event::SessionDidResignActive
                 | Event::SessionDidBecomeActive
                 | Event::ActiveDisplayChanged { .. }
                 | Event::MouseMovedToEmptyDisplay(..)
@@ -1484,12 +1479,7 @@ impl Reactor {
                 changes.refresh_notifications = true;
                 return Ok(());
             }
-            Event::SessionDidResignActive => {
-                self.session_locked = true;
-                return Ok(());
-            }
             Event::SessionDidBecomeActive => {
-                self.session_locked = false;
                 self.focus_input();
                 self.suppress_auto_workspace_switch_until_input = true;
                 return Ok(());
@@ -3060,9 +3050,7 @@ impl Reactor {
             self.queue_warp(center, warp_authority);
         }
 
-        let overlay_changed = self.channels.overlay_tx.is_some()
-            && self.last_overlay_targets.as_ref() != Some(&self.compute_overlay_targets());
-        self.publish_overlay_targets();
+        let overlay_changed = self.publish_overlay_targets();
 
         if changes.refresh_notifications || overlay_changed {
             let mut ids: Vec<u32> = self

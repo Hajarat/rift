@@ -11,41 +11,22 @@ use cgs::view::NativeView;
 use objc2_app_kit::NSView;
 
 use super::{FormBuilder, Model, Page};
-use crate::common::config::{
-    BorderSettings, ConfigSchema, GapSettings, RgbaColor, format_hex_color,
-};
+use crate::common::config::{BorderSettings, ConfigSchema, format_hex_color};
 use crate::sys::border_controls::{BorderPreviewControl, ColorWellControl};
 
-struct ColorWell(ColorWellControl);
-
-impl ColorWell {
-    fn new(ui: &Ui, supports_alpha: bool, on_change: impl Fn(RgbaColor) + 'static) -> Self {
-        let control = ColorWellControl::new(ui.mtm(), supports_alpha, on_change);
-        let well = Self(control);
-        well.width(54.0);
-        well.height(22.0);
-        well
-    }
-
-    fn set_color(&self, color: RgbaColor) { self.0.set_color(color); }
-
-    fn set_enabled(&self, enabled: bool) { self.0.set_enabled(enabled); }
+impl NativeView for ColorWellControl {
+    fn ns_view(&self) -> &NSView { self.view() }
 }
 
-impl NativeView for ColorWell {
-    fn ns_view(&self) -> &NSView { self.0.view() }
+impl NativeView for BorderPreviewControl {
+    fn ns_view(&self) -> &NSView { self.view() }
 }
 
-struct BorderPreview(BorderPreviewControl);
-
-impl BorderPreview {
-    fn new(ui: &Ui) -> Self { Self(BorderPreviewControl::new(ui.mtm())) }
-
-    fn update(&self, border: &BorderSettings, gaps: &GapSettings) { self.0.update(border, gaps); }
-}
-
-impl NativeView for BorderPreview {
-    fn ns_view(&self) -> &NSView { self.0.view() }
+fn color_well(ui: &Ui, on_change: impl Fn(crate::common::config::RgbaColor) + 'static) -> Rc<ColorWellControl> {
+    let well = Rc::new(ColorWellControl::new(ui.mtm(), on_change));
+    well.width(54.0);
+    well.height(22.0);
+    well
 }
 
 fn format_points(value: f64) -> String {
@@ -56,15 +37,11 @@ fn format_points(value: f64) -> String {
     }
 }
 
-fn effective_inner_gap(gaps: &GapSettings) -> f64 {
-    gaps.inner.horizontal.min(gaps.inner.vertical).max(0.0)
-}
-
 pub(super) fn page(ui: Ui, model: &Rc<Model>) -> Page {
     let mut f = FormBuilder::new(ui, model);
     f.tooltips = true;
 
-    let preview = Rc::new(BorderPreview::new(&ui));
+    let preview = Rc::new(BorderPreviewControl::new(ui.mtm()));
     preview.height(140.0);
     preview.accessibility_label("Border preview showing focused and unfocused windows");
     f.sync_when(
@@ -86,14 +63,11 @@ pub(super) fn page(ui: Ui, model: &Rc<Model>) -> Page {
         |s| &mut s.settings.ui.border,
     );
 
-    // Width slider + number field (1 to 20 pt).
     let (slider, input, width_message) = f.numeric_controls(
         "Width",
         1.0,
         false,
-        Some(Rc::new(|_| {
-            (BorderSettings::MIN_WIDTH, BorderSettings::MAX_WIDTH)
-        })),
+        Some(Rc::new(|_| (BorderSettings::MIN_WIDTH, BorderSettings::MAX_WIDTH))),
         |s| s.settings.ui.border.width,
         |s, v| s.settings.ui.border.width = v,
     );
@@ -110,7 +84,6 @@ pub(super) fn page(ui: Ui, model: &Rc<Model>) -> Page {
         }
     }
 
-    // Colours: start_color (top-left) and end_color (bottom-right) side by side.
     let colors_message = Rc::new(ValidationMessage::new(&ui));
     let commit_start = f.assign(
         |s| s.settings.ui.border.start_color.clone(),
@@ -122,13 +95,9 @@ pub(super) fn page(ui: Ui, model: &Rc<Model>) -> Page {
         |s, value| s.settings.ui.border.end_color = value,
         Rc::downgrade(&colors_message),
     );
-    let start_well = Rc::new(ColorWell::new(&ui, true, move |rgba| {
-        commit_start(format_hex_color(rgba, false));
-    }));
+    let start_well = color_well(&ui, move |rgba| commit_start(format_hex_color(rgba)));
     start_well.accessibility_label("Top-left border colour");
-    let end_well = Rc::new(ColorWell::new(&ui, true, move |rgba| {
-        commit_end(format_hex_color(rgba, false));
-    }));
+    let end_well = color_well(&ui, move |rgba| commit_end(format_hex_color(rgba)));
     end_well.accessibility_label("Bottom-right border colour");
 
     f.sync_when(
@@ -155,7 +124,6 @@ pub(super) fn page(ui: Ui, model: &Rc<Model>) -> Page {
         section = section.row(colors_row);
     }
 
-    // Border on other windows toggle.
     section = f.fields(
         section,
         &["unfocused"],
@@ -163,16 +131,13 @@ pub(super) fn page(ui: Ui, model: &Rc<Model>) -> Page {
         |s| &mut s.settings.ui.border,
     );
 
-    // Other windows' colour well (supports alpha).
     let unfocused_message = Rc::new(ValidationMessage::new(&ui));
     let commit_unfocused = f.assign(
         |s| s.settings.ui.border.unfocused_color.clone(),
         |s, value| s.settings.ui.border.unfocused_color = value,
         Rc::downgrade(&unfocused_message),
     );
-    let unfocused_well = Rc::new(ColorWell::new(&ui, true, move |rgba| {
-        commit_unfocused(format_hex_color(rgba, true));
-    }));
+    let unfocused_well = color_well(&ui, move |rgba| commit_unfocused(format_hex_color(rgba)));
     unfocused_well.accessibility_label("Other windows’ border colour");
     f.sync_when(
         &unfocused_well,
@@ -194,7 +159,6 @@ pub(super) fn page(ui: Ui, model: &Rc<Model>) -> Page {
         section = section.row(unfocused_row);
     }
 
-    // Note below the form: warns when unfocused is on with no room, otherwise shows gap guidance.
     let note = Rc::new(Caption::new(&ui, ""));
     f.sync_when(
         &note,
@@ -203,7 +167,8 @@ pub(super) fn page(ui: Ui, model: &Rc<Model>) -> Page {
             if border.enabled && border.unfocused && border.unfocused_width(&gaps.inner).is_none() {
                 caption.set_text("Other windows’ borders need gaps wider than the border.");
             } else {
-                let n = format_points(effective_inner_gap(gaps));
+                let inner_gap = gaps.inner.horizontal.min(gaps.inner.vertical).max(0.0);
+                let n = format_points(inner_gap);
                 caption.set_text(&format!(
                     "Width below or equal to your gaps looks best. Yours are {n} pt."
                 ));

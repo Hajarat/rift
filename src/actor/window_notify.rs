@@ -102,7 +102,7 @@ pub struct WindowNotify {
 struct Dispatcher {
     events_tx: reactor::Sender,
     spaces_tx: spaces::Sender,
-    overlay_tx: Option<overlay::Sender>,
+    overlay_tx: overlay::Sender,
     focus_wake: FocusWakeSender,
 }
 
@@ -110,7 +110,7 @@ impl WindowNotify {
     pub fn new(
         events_tx: reactor::Sender,
         spaces_tx: spaces::Sender,
-        overlay_tx: Option<overlay::Sender>,
+        overlay_tx: overlay::Sender,
         requests_rx: Receiver,
         initial_events: &[CGSEventType],
     ) -> Self {
@@ -302,12 +302,10 @@ impl Dispatcher {
                     return;
                 };
                 let wsid = WindowServerId::new(window_id);
-                if let Some(tx) = overlay_tx {
-                    tx.send(overlay::Event::WindowWake {
-                        window_server_id: wsid,
-                        kind: WindowWakeKind::ClosedOrHidden,
-                    });
-                }
+                overlay_tx.send(overlay::Event::WindowWake {
+                    window_server_id: wsid,
+                    kind: WindowWakeKind::Changed,
+                });
                 events_tx.send(Event::WindowClosed(wsid));
             }
             CGSEventType::Known(KnownCGSEvent::SpaceDestroyed) => {
@@ -322,9 +320,6 @@ impl Dispatcher {
             }
             CGSEventType::Known(KnownCGSEvent::SpaceCurrentChanged) => {
                 spaces_tx.send(spaces::Event::ActiveSpaceChanged);
-                if let Some(tx) = overlay_tx {
-                    tx.send(overlay::Event::ActiveSpaceChanged);
-                }
                 focus_wake.notify();
             }
             CGSEventType::Known(KnownCGSEvent::ManagedSpaceMembershipUpdated)
@@ -356,10 +351,10 @@ impl Dispatcher {
             }
             CGSEventType::Known(KnownCGSEvent::WindowReordered) => {
                 focus_wake.notify();
-                if let (Some(tx), Some(window_id)) = (overlay_tx, evt.window_id) {
-                    tx.send(overlay::Event::WindowWake {
+                if let Some(window_id) = evt.window_id {
+                    overlay_tx.send(overlay::Event::WindowWake {
                         window_server_id: WindowServerId::new(window_id),
-                        kind: WindowWakeKind::Reordered,
+                        kind: WindowWakeKind::Changed,
                     });
                 }
             }
@@ -372,31 +367,25 @@ impl Dispatcher {
                 focus_wake.notify();
                 if let Some(window_id) = evt.window_id {
                     let wsid = WindowServerId::new(window_id);
-                    let unhidden =
-                        matches!(event, CGSEventType::Known(KnownCGSEvent::WindowUnhidden));
-                    if let Some(tx) = overlay_tx {
-                        tx.send(overlay::Event::WindowWake {
-                            window_server_id: wsid,
-                            kind: if unhidden {
-                                WindowWakeKind::Unhidden
-                            } else {
-                                WindowWakeKind::ClosedOrHidden
-                            },
-                        });
-                    }
-                    events_tx.send(if unhidden {
-                        Event::WindowServerUnhidden(wsid)
-                    } else {
-                        Event::WindowServerHidden(wsid)
+                    overlay_tx.send(overlay::Event::WindowWake {
+                        window_server_id: wsid,
+                        kind: WindowWakeKind::Changed,
                     });
+                    events_tx.send(
+                        if matches!(event, CGSEventType::Known(KnownCGSEvent::WindowUnhidden)) {
+                            Event::WindowServerUnhidden(wsid)
+                        } else {
+                            Event::WindowServerHidden(wsid)
+                        },
+                    );
                 }
             }
             CGSEventType::Known(KnownCGSEvent::WindowMoved)
             | CGSEventType::Known(KnownCGSEvent::WindowResized) => {
-                if let (Some(tx), Some(window_id)) = (overlay_tx, evt.window_id) {
-                    tx.send(overlay::Event::WindowWake {
+                if let Some(window_id) = evt.window_id {
+                    overlay_tx.send(overlay::Event::WindowWake {
                         window_server_id: WindowServerId::new(window_id),
-                        kind: WindowWakeKind::MovedOrResized,
+                        kind: WindowWakeKind::Moved,
                     });
                 }
             }
