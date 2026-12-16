@@ -121,10 +121,12 @@ impl OverlayPanel {
     }
 
     /// Places the panel at `level`, ordered directly behind `target_window_number`.
-    pub fn order_below(&self, target_window_number: isize, level: NSWindowLevel) {
+    /// AppKit reports no error, so the result is whether the panel is on screen afterwards.
+    pub fn order_below(&self, target_window_number: isize, level: NSWindowLevel) -> bool {
         self.panel.setLevel(level);
         self.panel
             .orderWindow_relativeTo(NSWindowOrderingMode::Below, target_window_number);
+        self.panel.isVisible()
     }
 
     /// Hides the panel without destroying it.

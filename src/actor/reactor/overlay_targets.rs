@@ -1,6 +1,6 @@
 //! Pure computation of overlay focus-ring targets from reactor state.
 
-use super::Reactor;
+use super::{Reactor, WindowState};
 use crate::actor::app::WindowId;
 use crate::actor::overlay::{OverlayTargets, RingTarget};
 use crate::sys::screen::SpaceId;
@@ -25,12 +25,12 @@ impl Reactor {
         let mut rings = Vec::new();
         let mut focused_wsid = None;
 
-        if let Some((wsid, display_uuid)) = self.focused_overlay_target(move_dragged) {
+        if let Some((wsid, space)) = self.focused_overlay_target(move_dragged) {
             focused_wsid = Some(wsid);
             rings.push(RingTarget {
                 window_server_id: wsid,
                 focused: true,
-                display_uuid,
+                space,
             });
         }
 
@@ -43,7 +43,6 @@ impl Reactor {
                 if !self.space_allows_overlay_rings(space) {
                     continue;
                 }
-                let display_uuid = screen.display_uuid_owned();
                 for wid in
                     self.layout_manager.layout_engine.visible_overlay_windows(&self.windows, space)
                 {
@@ -65,7 +64,7 @@ impl Reactor {
                     unfocused.push(RingTarget {
                         window_server_id: wsid,
                         focused: false,
-                        display_uuid: display_uuid.clone(),
+                        space,
                     });
                 }
             }
@@ -89,7 +88,7 @@ impl Reactor {
     fn focused_overlay_target(
         &self,
         move_dragged: Option<WindowId>,
-    ) -> Option<(WindowServerId, Option<String>)> {
+    ) -> Option<(WindowServerId, SpaceId)> {
         let wid = self.main_window()?;
         if move_dragged == Some(wid) {
             return None;
@@ -103,7 +102,7 @@ impl Reactor {
                 return None;
             }
             let wsid = window.info.sys_id?;
-            let space = self.best_space_for_window_id(wid);
+            let space = self.best_space_for_window_id(wid).or_else(|| self.recorded_space_for_window(wid, window));
             (wsid, space)
         } else if self.main_window_tracker.window_server_focus() == Some(wid) {
             // Unmanaged ordinary window resolved directly from WindowServer key focus.
@@ -119,11 +118,16 @@ impl Reactor {
         if !self.space_allows_overlay_rings(space) {
             return None;
         }
-        let display_uuid = self
-            .space_state
-            .screen_by_space(space)
-            .and_then(|screen| screen.display_uuid_owned());
-        Some((wsid, display_uuid))
+        Some((wsid, space))
+    }
+
+    /// The window's Space as the reactor last recorded it. This runs after every event, so unlike
+    /// `best_space_for_window_id` it never asks WindowServer.
+    fn recorded_space_for_window(&self, wid: WindowId, window: &WindowState) -> Option<SpaceId> {
+        self.windows
+            .native_space(wid)
+            .or_else(|| self.assigned_space_for_window_id(wid))
+            .or_else(|| self.best_space_for_frame(&window.frame_monotonic))
     }
 
     pub(super) fn publish_overlay_targets(&mut self) -> bool {
@@ -153,7 +157,9 @@ mod tests {
     use crate::actor::overlay;
     use crate::actor::reactor::testing::{Apps, make_windows, space_state_event};
     use crate::actor::reactor::{Command, Event};
-    use crate::layout_engine::{LayoutCommand, LayoutEngine, WindowDropAction, WindowDropRequest};
+    use crate::layout_engine::{
+        LayoutCommand, LayoutEngine, LayoutEvent, WindowDropAction, WindowDropRequest,
+    };
     use crate::sys::screen::ScreenInfo;
 
     fn screen(id: u32, x: f64, uuid: &str, space: Option<SpaceId>) -> ScreenInfo {
@@ -378,5 +384,109 @@ mod tests {
         // Clear authoritative window_server_focus so main_window falls back to app 2's non-standard window.
         reactor.main_window_tracker.replace_window(unmanaged, None);
         assert!(reactor.compute_overlay_targets().rings.is_empty());
+    }
+
+    fn add_tile(reactor: &mut Reactor, wid: WindowId, wsid: u32, space: SpaceId, x: f64) {
+        let frame = CGRect::new(CGPoint::new(x, 100.0), CGSize::new(300.0, 300.0));
+        reactor.add_test_window(wid, WindowServerId::new(wsid), Some(space), frame);
+        reactor.assign_test_window_to_active_workspace(space, wid);
+        reactor.handle_test_layout_event(LayoutEvent::WindowAdded(space, wid));
+    }
+
+    /// Two displays, each showing its own Space, with two tiles on the first and one on the second.
+    fn two_display_reactor() -> (Reactor, SpaceId, SpaceId) {
+        let (_, mut reactor, _) = setup_reactor();
+        let (left, right) = (SpaceId::new(1), SpaceId::new(2));
+        reactor.handle_event(space_state_event(
+            vec![
+                CGRect::new(CGPoint::ZERO, CGSize::new(1000.0, 800.0)),
+                CGRect::new(CGPoint::new(1000.0, 0.0), CGSize::new(1000.0, 800.0)),
+            ],
+            vec![Some(left), Some(right)],
+        ));
+        add_tile(&mut reactor, WindowId::new(1, 1), 101, left, 100.0);
+        add_tile(&mut reactor, WindowId::new(1, 2), 102, left, 500.0);
+        add_tile(&mut reactor, WindowId::new(1, 3), 103, right, 1100.0);
+        reactor.config.settings.ui.border.unfocused = true;
+        (reactor, left, right)
+    }
+
+    fn rings(reactor: &Reactor) -> Vec<(u32, bool, SpaceId)> {
+        reactor
+            .compute_overlay_targets()
+            .rings
+            .iter()
+            .map(|ring| (ring.window_server_id.as_u32(), ring.focused, ring.space))
+            .collect()
+    }
+
+    #[test]
+    fn targets_use_the_recorded_space_and_never_ask_window_server() {
+        use crate::sys::window_server::{set_window_spaces_override, window_space_query_count};
+
+        let (mut reactor, left, right) = two_display_reactor();
+        let (wid, wsid) = (WindowId::new(1, 1), WindowServerId::new(101));
+        reactor.config.settings.ui.border.unfocused = false;
+        reactor.handle_event(Event::ApplicationGloballyActivated(1));
+        reactor.handle_event(Event::WindowServerFocusChanged(wid, left, None));
+        assert_eq!(reactor.main_window(), Some(wid));
+
+        // WindowServer already reports the other Space, but the reactor has not recorded it.
+        set_window_spaces_override(wsid, Some(vec![right.get()]));
+        let queries = window_space_query_count();
+        assert_eq!(rings(&reactor), vec![(101, true, left)]);
+        assert_eq!(rings(&reactor), vec![(101, true, left)]);
+        reactor.publish_overlay_targets();
+        assert!(!reactor.publish_overlay_targets(), "unchanged targets are not sent again");
+
+        // Once recorded, the target follows the window to the other display.
+        reactor.mark_test_window_visible_in_space(wsid, right);
+        assert_eq!(rings(&reactor), vec![(101, true, right)]);
+        assert!(reactor.publish_overlay_targets());
+
+        // With nothing recorded, the assigned workspace decides.
+        reactor.windows.set_window_server_space(wsid, None);
+        assert_eq!(rings(&reactor), vec![(101, true, left)]);
+        let asked = window_space_query_count() - queries;
+        set_window_spaces_override(wsid, None);
+        assert_eq!(asked, 0);
+    }
+
+    #[test]
+    fn unfocused_rings_cover_the_active_workspace_of_each_visible_space() {
+        let (mut reactor, left, right) = two_display_reactor();
+        assert_eq!(rings(&reactor), vec![
+            (101, false, left),
+            (102, false, left),
+            (103, false, right)
+        ]);
+
+        // Switching workspace on one display leaves the other display's rings alone.
+        let first = reactor.test_workspace(left, 0);
+        let second = reactor.test_workspace(left, 1);
+        assert!(reactor.set_test_active_workspace(left, second));
+        assert_eq!(rings(&reactor), vec![(103, false, right)]);
+        assert!(reactor.set_test_active_workspace(left, first));
+        assert_eq!(rings(&reactor).len(), 3);
+    }
+
+    #[test]
+    fn minimised_windows_get_no_ring_until_restored() {
+        let (mut reactor, left, right) = two_display_reactor();
+        let focused = WindowId::new(1, 1);
+        reactor.handle_event(Event::ApplicationGloballyActivated(1));
+        reactor.handle_event(Event::WindowServerFocusChanged(focused, left, None));
+        let all = vec![(101, true, left), (102, false, left), (103, false, right)];
+        assert_eq!(rings(&reactor), all);
+
+        for (window, remaining) in [
+            (focused, vec![(102, false, left), (103, false, right)]),
+            (WindowId::new(1, 2), vec![(101, true, left), (103, false, right)]),
+        ] {
+            reactor.windows.window_mut(window).unwrap().info.is_minimized = true;
+            assert_eq!(rings(&reactor), remaining);
+            reactor.windows.window_mut(window).unwrap().info.is_minimized = false;
+            assert_eq!(rings(&reactor), all);
+        }
     }
 }

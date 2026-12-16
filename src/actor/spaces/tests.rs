@@ -1134,3 +1134,26 @@ fn transient_app_switch_spaces_do_not_revoke_scrolling_geometry() {
         }
     }
 }
+
+#[test]
+fn every_space_change_reaches_the_overlay_once_with_the_topology_revoked() {
+    let mut rig = Rig::new();
+    let (overlay_tx, mut overlay) = actor::channel();
+    rig.actor.overlay_tx = Some(overlay_tx);
+    let accepted = rig.tick(0, Some(sample(vec![screen(1, "laptop", 1)]))).unwrap().revision;
+
+    // The second signal arrives while the first is still settling.
+    for _ in 0..2 {
+        rig.event(Event::ActiveSpaceChanged);
+        assert!(matches!(
+            overlay.try_recv(),
+            Ok((_, crate::actor::overlay::Event::ActiveSpaceChanged))
+        ));
+        assert!(overlay.try_recv().is_err());
+        assert!(rig.actor.topology_guard().invalidated_revision() > accepted);
+    }
+    // One invalidation is enough for the reactor to publish empty targets, then fresh ones.
+    assert!(matches!(rig.notifications().as_slice(), [
+        reactor::Event::TopologyInvalidated(_)
+    ]));
+}

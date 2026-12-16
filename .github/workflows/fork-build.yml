@@ -62,6 +62,8 @@ jobs:
           components: clippy
       - uses: Swatinem/rust-cache@v2
       - run: scripts/ratchet-selftest.sh
+      # Which old JankyBorders links the setup script removes, in a throwaway home folder.
+      - run: bash tests/setup_border_links.sh
       # The base is what this change would land on: a pull request's base branch, main
       # for any other branch, and on main the commit before the push (HEAD~1 when run by
       # hand), since origin/main is then this commit.
@@ -89,7 +91,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo check --locked
       # Includes the fixed-seed layout property test (fuzz target 4) and the crash guard.
-      - run: cargo nextest run --workspace -E 'not binary(settings_native)'
+      - run: cargo nextest run --workspace --no-fail-fast -E 'not binary(settings_native)'
 
   # Each fuzz target for 60 s. The nightly fuzz workflow runs them for 30 min each.
   fuzz:
