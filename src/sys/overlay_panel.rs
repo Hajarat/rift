@@ -30,17 +30,13 @@ impl OverlayPanel {
         let initial_rect = CGRect::new(CGPoint::ZERO, CGSize::new(1.0, 1.0));
         let style = NSWindowStyleMask::Borderless | NSWindowStyleMask::NonactivatingPanel;
         let allocated = NSPanel::alloc(mtm);
-        // SAFETY: `allocated` is a freshly allocated `NSPanel` on the main thread; all arguments
-        // are valid Cocoa constants and a finite rect.
-        let panel = unsafe {
-            NSPanel::initWithContentRect_styleMask_backing_defer(
-                allocated,
-                initial_rect,
-                style,
-                NSBackingStoreType::Buffered,
-                false,
-            )
-        };
+        let panel = NSPanel::initWithContentRect_styleMask_backing_defer(
+            allocated,
+            initial_rect,
+            style,
+            NSBackingStoreType::Buffered,
+            false,
+        );
 
         panel.setOpaque(false);
         panel.setBackgroundColor(Some(&NSColor::clearColor()));
@@ -75,7 +71,9 @@ impl OverlayPanel {
         let fill_rule = unsafe { kCAFillRuleEvenOdd };
         mask_layer.setFillRule(fill_rule);
 
-        gradient_layer.setMask(Some(&mask_layer));
+        // SAFETY: `mask_layer` is a valid `CAShapeLayer` owned by `OverlayPanel` for the
+        // lifetime of `gradient_layer` and has no superlayer.
+        unsafe { gradient_layer.setMask(Some(&mask_layer)) };
         root_layer.addSublayer(&gradient_layer);
 
         // Layer-hosting view: set the layer before enabling wantsLayer so AppKit does not
@@ -128,24 +126,25 @@ impl OverlayPanel {
     /// Places the panel at `level`, ordered directly behind `target_window_number`.
     pub fn order_below(&self, target_window_number: isize, level: NSWindowLevel) {
         self.panel.setLevel(level);
-        self.panel.orderWindow_relativeTo(NSWindowOrderingMode::Below, target_window_number);
+        self.panel
+            .orderWindow_relativeTo(NSWindowOrderingMode::Below, target_window_number);
     }
 
     /// Places the panel at `level`, ordered directly in front of `target_window_number`.
-    #[allow(dead_code, reason = "stage 2 glow will order panels above the focused window")]
+    #[allow(
+        dead_code,
+        reason = "stage 2 glow will order panels above the focused window"
+    )]
     pub fn order_above(&self, target_window_number: isize, level: NSWindowLevel) {
         self.panel.setLevel(level);
-        self.panel.orderWindow_relativeTo(NSWindowOrderingMode::Above, target_window_number);
+        self.panel
+            .orderWindow_relativeTo(NSWindowOrderingMode::Above, target_window_number);
     }
 
     /// Hides the panel without destroying it.
-    pub fn hide(&self) {
-        self.panel.orderOut(None);
-    }
+    pub fn hide(&self) { self.panel.orderOut(None); }
 
-    pub fn is_visible(&self) -> bool {
-        self.panel.isVisible()
-    }
+    pub fn is_visible(&self) -> bool { self.panel.isVisible() }
 }
 
 impl Drop for OverlayPanel {

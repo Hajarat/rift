@@ -44,10 +44,8 @@ impl Reactor {
                     continue;
                 }
                 let display_uuid = screen.display_uuid_owned();
-                for wid in self
-                    .layout_manager
-                    .layout_engine
-                    .visible_overlay_windows(&self.windows, space)
+                for wid in
+                    self.layout_manager.layout_engine.visible_overlay_windows(&self.windows, space)
                 {
                     if move_dragged == Some(wid)
                         || focused_wsid.is_some_and(|(focused_wid, _)| focused_wid == wid)
@@ -112,10 +110,8 @@ impl Reactor {
         } else if self.main_window_tracker.window_server_focus() == Some(wid) {
             // Unmanaged ordinary window resolved directly from WindowServer key focus.
             let wsid = WindowServerId::from(wid);
-            let space = self
-                .main_window_tracker
-                .native_space()
-                .or_else(|| self.raw_command_space());
+            let space =
+                self.main_window_tracker.native_space().or_else(|| self.raw_command_space());
             (wsid, space)
         } else {
             return None;
@@ -217,8 +213,7 @@ mod tests {
         assert_eq!(targets.rings[0].window_server_id, w1);
         assert!(targets.rings[0].focused);
         assert!(targets.rings[1..].iter().all(|r| !r.focused));
-        let unfocused_ids: Vec<_> =
-            targets.rings[1..].iter().map(|r| r.window_server_id).collect();
+        let unfocused_ids: Vec<_> = targets.rings[1..].iter().map(|r| r.window_server_id).collect();
         assert!(unfocused_ids.contains(&w2) && unfocused_ids.contains(&w3));
 
         // Stack w1 with its neighbor so one window is hidden inside the stack.
@@ -261,15 +256,11 @@ mod tests {
         assert_eq!(reactor.compute_overlay_targets().rings.len(), 1);
 
         // True fullscreen hides rings on that Space.
-        reactor.handle_event(Event::Command(Command::Layout(
-            LayoutCommand::ToggleFullscreen,
-        )));
+        reactor.handle_event(Event::Command(Command::Layout(LayoutCommand::ToggleFullscreen)));
         assert!(reactor.compute_overlay_targets().rings.is_empty());
 
         // Exit fullscreen restores rings.
-        reactor.handle_event(Event::Command(Command::Layout(
-            LayoutCommand::ToggleFullscreen,
-        )));
+        reactor.handle_event(Event::Command(Command::Layout(LayoutCommand::ToggleFullscreen)));
         assert_eq!(reactor.compute_overlay_targets().rings.len(), 1);
 
         // Native fullscreen Space hides rings on that Space.

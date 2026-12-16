@@ -27,37 +27,25 @@ impl ColorWell {
         well
     }
 
-    fn set_color(&self, color: RgbaColor) {
-        self.0.set_color(color);
-    }
+    fn set_color(&self, color: RgbaColor) { self.0.set_color(color); }
 
-    fn set_enabled(&self, enabled: bool) {
-        self.0.set_enabled(enabled);
-    }
+    fn set_enabled(&self, enabled: bool) { self.0.set_enabled(enabled); }
 }
 
 impl NativeView for ColorWell {
-    fn ns_view(&self) -> &NSView {
-        self.0.view()
-    }
+    fn ns_view(&self) -> &NSView { self.0.view() }
 }
 
 struct BorderPreview(BorderPreviewControl);
 
 impl BorderPreview {
-    fn new(ui: &Ui) -> Self {
-        Self(BorderPreviewControl::new(ui.mtm()))
-    }
+    fn new(ui: &Ui) -> Self { Self(BorderPreviewControl::new(ui.mtm())) }
 
-    fn update(&self, border: &BorderSettings, gaps: &GapSettings) {
-        self.0.update(border, gaps);
-    }
+    fn update(&self, border: &BorderSettings, gaps: &GapSettings) { self.0.update(border, gaps); }
 }
 
 impl NativeView for BorderPreview {
-    fn ns_view(&self) -> &NSView {
-        self.0.view()
-    }
+    fn ns_view(&self) -> &NSView { self.0.view() }
 }
 
 fn format_points(value: f64) -> String {
@@ -103,7 +91,9 @@ pub(super) fn page(ui: Ui, model: &Rc<Model>) -> Page {
         "Width",
         1.0,
         false,
-        Some(Rc::new(|_| (BorderSettings::MIN_WIDTH, BorderSettings::MAX_WIDTH))),
+        Some(Rc::new(|_| {
+            (BorderSettings::MIN_WIDTH, BorderSettings::MAX_WIDTH)
+        })),
         |s| s.settings.ui.border.width,
         |s, v| s.settings.ui.border.width = v,
     );
@@ -210,10 +200,7 @@ pub(super) fn page(ui: Ui, model: &Rc<Model>) -> Page {
         &note,
         |s| (s.settings.ui.border.clone(), s.settings.layout.gaps.clone()),
         |caption, (border, gaps)| {
-            if border.enabled
-                && border.unfocused
-                && border.unfocused_width(&gaps.inner).is_none()
-            {
+            if border.enabled && border.unfocused && border.unfocused_width(&gaps.inner).is_none() {
                 caption.set_text("Other windows’ borders need gaps wider than the border.");
             } else {
                 let n = format_points(effective_inner_gap(gaps));

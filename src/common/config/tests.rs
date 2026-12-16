@@ -2354,7 +2354,16 @@ fn border_color_parsing_and_validation() {
             a: 0x73 as f64 / 255.0,
         })
     );
-    for invalid in ["blue", "14a9de", "#123", "#12345", "#1234567", "#123456789", "#gggggg", ""] {
+    for invalid in [
+        "blue",
+        "14a9de",
+        "#123",
+        "#12345",
+        "#1234567",
+        "#123456789",
+        "#gggggg",
+        "",
+    ] {
         assert!(parse_hex_color(invalid).is_none(), "{invalid}");
     }
 
@@ -2395,7 +2404,10 @@ fn border_width_validation_and_unfocused_width() {
     assert_eq!(border.unfocused_width(&gaps(8.0)), Some(2.0));
     assert_eq!(border.unfocused_width(&gaps(20.0)), Some(6.0));
     assert_eq!(
-        border.unfocused_width(&InnerGaps { horizontal: 6.5, vertical: 10.0 }),
+        border.unfocused_width(&InnerGaps {
+            horizontal: 6.5,
+            vertical: 10.0
+        }),
         None
     );
 

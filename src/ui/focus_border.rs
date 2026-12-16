@@ -34,26 +34,21 @@ impl RingGeometry {
     /// Computes the panel frame and even-odd cutout geometry for a window.
     ///
     /// Returns `None` if `window_bounds` or `width` is non-finite or non-positive.
-    pub fn compute(
-        window_bounds: CGRect,
-        width: f64,
-        corner_radius: Option<f64>,
-    ) -> Option<Self> {
+    pub fn compute(window_bounds: CGRect, width: f64, corner_radius: Option<f64>) -> Option<Self> {
         if !rect_is_valid(window_bounds) || !width.is_finite() || width <= 0.0 {
             return None;
         }
         let panel_frame = CGRect::new(
-            CGPoint::new(
-                window_bounds.origin.x - width,
-                window_bounds.origin.y - width,
-            ),
+            CGPoint::new(window_bounds.origin.x - width, window_bounds.origin.y - width),
             CGSize::new(
                 window_bounds.size.width + 2.0 * width,
                 window_bounds.size.height + 2.0 * width,
             ),
         );
         let outer_rect = CGRect::new(CGPoint::ZERO, panel_frame.size);
-        let inset = HOLE_INSET.min(window_bounds.size.width / 2.0).min(window_bounds.size.height / 2.0);
+        let inset = HOLE_INSET
+            .min(window_bounds.size.width / 2.0)
+            .min(window_bounds.size.height / 2.0);
         let inner_rect = CGRect::new(
             CGPoint::new(width + inset, width + inset),
             CGSize::new(
@@ -116,18 +111,25 @@ mod tests {
 
         // R = 0 gives square corners.
         let square = RingGeometry::compute(win, width, Some(0.0)).unwrap();
-        assert_eq!(square.panel_frame, CGRect::new(CGPoint::new(94.0, 194.0), CGSize::new(812.0, 612.0)));
-        assert_eq!(square.outer_rect, CGRect::new(CGPoint::ZERO, CGSize::new(812.0, 612.0)));
-        assert_eq!(square.inner_rect, CGRect::new(CGPoint::new(8.0, 8.0), CGSize::new(796.0, 596.0)));
+        assert_eq!(
+            square.panel_frame,
+            CGRect::new(CGPoint::new(94.0, 194.0), CGSize::new(812.0, 612.0))
+        );
+        assert_eq!(
+            square.outer_rect,
+            CGRect::new(CGPoint::ZERO, CGSize::new(812.0, 612.0))
+        );
+        assert_eq!(
+            square.inner_rect,
+            CGRect::new(CGPoint::new(8.0, 8.0), CGSize::new(796.0, 596.0))
+        );
         assert_eq!(square.outer_radius, 0.0);
         assert_eq!(square.inner_radius, 0.0);
 
         // Known radii 12, 16, 26: outer = R + width, inner = R - 2.
-        for (r, expected_outer, expected_inner) in [
-            (12.0, 18.0, 10.0),
-            (16.0, 22.0, 14.0),
-            (26.0, 32.0, 24.0),
-        ] {
+        for (r, expected_outer, expected_inner) in
+            [(12.0, 18.0, 10.0), (16.0, 22.0, 14.0), (26.0, 32.0, 24.0)]
+        {
             let geom = RingGeometry::compute(win, width, Some(r)).unwrap();
             assert_eq!(geom.outer_radius, expected_outer, "R={r}");
             assert_eq!(geom.inner_radius, expected_inner, "R={r}");
@@ -137,7 +139,10 @@ mod tests {
         let unknown = RingGeometry::compute(win, width, None).unwrap();
         assert_eq!(unknown.outer_radius, 22.0);
         assert_eq!(unknown.inner_radius, 26.0);
-        assert_eq!(unknown.inner_rect, CGRect::new(CGPoint::new(8.0, 8.0), CGSize::new(796.0, 596.0)));
+        assert_eq!(
+            unknown.inner_rect,
+            CGRect::new(CGPoint::new(8.0, 8.0), CGSize::new(796.0, 596.0))
+        );
     }
 
     #[test]
@@ -148,7 +153,10 @@ mod tests {
         assert_eq!(geom.inner_radius, 3.0);
         assert_eq!(geom.outer_radius, 11.0);
 
-        assert!(RingGeometry::compute(CGRect::new(CGPoint::ZERO, CGSize::new(0.0, 100.0)), 6.0, None).is_none());
+        assert!(
+            RingGeometry::compute(CGRect::new(CGPoint::ZERO, CGSize::new(0.0, 100.0)), 6.0, None)
+                .is_none()
+        );
         assert!(RingGeometry::compute(sample_window(), 0.0, None).is_none());
         assert!(RingGeometry::compute(sample_window(), f64::NAN, None).is_none());
     }

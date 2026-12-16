@@ -3471,9 +3471,10 @@ impl LayoutEngine {
         windows: &WindowStore,
         space: SpaceId,
     ) -> bool {
-        let tiled = self.workspaces.active_layout_for_space(space).is_some_and(|(ws_id, layout)| {
-            self.workspaces[ws_id].layout_system.has_any_screen_fullscreen_node(layout)
-        });
+        let tiled =
+            self.workspaces.active_layout_for_space(space).is_some_and(|(ws_id, layout)| {
+                self.workspaces[ws_id].layout_system.has_any_screen_fullscreen_node(layout)
+            });
         if tiled {
             return true;
         }
@@ -3497,9 +3498,7 @@ impl LayoutEngine {
             .workspaces
             .active_layout_for_space(space)
             .map(|(ws_id, layout)| {
-                self.workspaces[ws_id]
-                    .layout_system
-                    .windows(layout, WindowQuery::Visible)
+                self.workspaces[ws_id].layout_system.windows(layout, WindowQuery::Visible)
             })
             .unwrap_or_default();
         for wid in active_windows {

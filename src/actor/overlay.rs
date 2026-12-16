@@ -89,9 +89,7 @@ pub(crate) trait RingPanel {
 }
 
 impl RingPanel for OverlayPanel {
-    fn set_frame(&self, appkit_frame: CGRect) {
-        OverlayPanel::set_frame(self, appkit_frame);
-    }
+    fn set_frame(&self, appkit_frame: CGRect) { OverlayPanel::set_frame(self, appkit_frame); }
 
     fn set_ring_appearance(&self, geometry: &RingGeometry, style: &RingStyle) {
         OverlayPanel::set_ring_appearance(self, geometry, style);
@@ -101,13 +99,9 @@ impl RingPanel for OverlayPanel {
         OverlayPanel::order_below(self, target_window_number, level);
     }
 
-    fn hide(&self) {
-        OverlayPanel::hide(self);
-    }
+    fn hide(&self) { OverlayPanel::hide(self); }
 
-    fn is_visible(&self) -> bool {
-        OverlayPanel::is_visible(self)
-    }
+    fn is_visible(&self) -> bool { OverlayPanel::is_visible(self) }
 }
 
 pub(crate) trait PanelFactory {
@@ -122,9 +116,7 @@ struct AppKitPanelFactory {
 impl PanelFactory for AppKitPanelFactory {
     type Panel = OverlayPanel;
 
-    fn create(&mut self) -> Option<Self::Panel> {
-        OverlayPanel::new(self.mtm)
-    }
+    fn create(&mut self) -> Option<Self::Panel> { OverlayPanel::new(self.mtm) }
 }
 
 pub(crate) trait DisplayLinkFactory {
@@ -186,8 +178,7 @@ struct ActiveLink<L> {
 pub(crate) struct OverlayCore<S, F, D>
 where
     F: PanelFactory,
-    D: DisplayLinkFactory,
-{
+    D: DisplayLinkFactory, {
     border: BorderSettings,
     gaps: GapSettings,
     targets: OverlayTargets,
@@ -243,10 +234,7 @@ where
                 }
                 self.place_all(true);
             }
-            Event::WindowWake {
-                window_server_id,
-                kind,
-            } => {
+            Event::WindowWake { window_server_id, kind } => {
                 if !self.border.enabled {
                     return;
                 }
@@ -331,9 +319,8 @@ where
                         .get(&target.window_server_id)
                         .and_then(|slot| slot.last_window_bounds);
                     if let Some(info) = self.place_target(target, false) {
-                        let on_display = self
-                            .display_for_bounds(info.bounds)
-                            .is_none_or(|id| id == display_id);
+                        let on_display =
+                            self.display_for_bounds(info.bounds).is_none_or(|id| id == display_id);
                         if on_display && prev_bounds != Some(info.bounds) {
                             any_changed = true;
                         }
@@ -410,7 +397,10 @@ where
                 return None;
             }
             let Some(panel) = self.panel_factory.create() else {
-                warn!(wsid = id.as_u32(), "could not create overlay panel for window; skipping ring");
+                warn!(
+                    wsid = id.as_u32(),
+                    "could not create overlay panel for window; skipping ring"
+                );
                 self.failed_windows.insert(id);
                 return None;
             };
@@ -490,15 +480,13 @@ where
             return;
         }
         let link = self.link_factory.start(display_id);
-        self.display_links.insert(display_id, ActiveLink { _link: link, last_change: now });
+        self.display_links
+            .insert(display_id, ActiveLink { _link: link, last_change: now });
     }
 }
 
 fn rects_intersect(a: CGRect, b: CGRect) -> bool {
-    a.min().x < b.max().x
-        && a.max().x > b.min().x
-        && a.min().y < b.max().y
-        && a.max().y > b.min().y
+    a.min().x < b.max().x && a.max().x > b.min().x && a.min().y < b.max().y && a.max().y > b.min().y
 }
 
 fn rect_is_finite_and_positive(r: CGRect) -> bool {
@@ -610,9 +598,7 @@ impl Overlay {
     }
 
     #[instrument(name = "overlay::handle_event", skip_all)]
-    fn handle_event(&mut self, event: Event) {
-        self.core.handle_event(event, Instant::now());
-    }
+    fn handle_event(&mut self, event: Event) { self.core.handle_event(event, Instant::now()); }
 }
 
 #[cfg(test)]
@@ -670,19 +656,13 @@ mod tests {
             s.order_calls += 1;
         }
 
-        fn hide(&self) {
-            self.state.borrow_mut().visible = false;
-        }
+        fn hide(&self) { self.state.borrow_mut().visible = false; }
 
-        fn is_visible(&self) -> bool {
-            self.state.borrow().visible
-        }
+        fn is_visible(&self) -> bool { self.state.borrow().visible }
     }
 
     impl Drop for FakePanel {
-        fn drop(&mut self) {
-            self.state.borrow_mut().dropped = true;
-        }
+        fn drop(&mut self) { self.state.borrow_mut().dropped = true; }
     }
 
     #[derive(Default)]
@@ -706,9 +686,7 @@ mod tests {
     }
 
     impl Drop for FakeLink {
-        fn drop(&mut self) {
-            self.active.borrow_mut().remove(&self.display_id);
-        }
+        fn drop(&mut self) { self.active.borrow_mut().remove(&self.display_id); }
     }
 
     #[derive(Default)]

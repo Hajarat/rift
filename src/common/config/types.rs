@@ -835,11 +835,21 @@ pub struct BorderSettings {
     pub width: f64,
     /// Top-left gradient colour as #rrggbb or #rrggbbaa.
     #[serde(default = "default_border_start_color")]
-    #[setting(label = "Colours", custom, enabled_by = "enabled", aliases = "color gradient start")]
+    #[setting(
+        label = "Colours",
+        custom,
+        enabled_by = "enabled",
+        aliases = "color gradient start"
+    )]
     pub start_color: String,
     /// Bottom-right gradient colour as #rrggbb or #rrggbbaa.
     #[serde(default = "default_border_end_color")]
-    #[setting(label = "End colour", custom, enabled_by = "enabled", aliases = "color gradient end")]
+    #[setting(
+        label = "End colour",
+        custom,
+        enabled_by = "enabled",
+        aliases = "color gradient end"
+    )]
     pub end_color: String,
     /// Draw a subtle border around other visible managed windows.
     #[serde(default)]
@@ -879,9 +889,9 @@ fn default_border_end_color() -> String { "#dc41e3".to_string() }
 fn default_border_unfocused_color() -> String { "#7d889473".to_string() }
 
 impl BorderSettings {
-    pub const MIN_WIDTH: f64 = 1.0;
     pub const MAX_WIDTH: f64 = 20.0;
     pub const MIN_UNFOCUSED_WIDTH: f64 = 1.0;
+    pub const MIN_WIDTH: f64 = 1.0;
 
     pub fn validate(&self) -> Vec<String> {
         let mut issues = Vec::new();
