@@ -154,7 +154,7 @@ mod tests {
     use crate::actor::overlay;
     use crate::actor::reactor::testing::{Apps, make_windows, space_state_event};
     use crate::actor::reactor::{Command, Event};
-    use crate::layout_engine::{Direction, LayoutCommand, LayoutEngine, LayoutEvent};
+    use crate::layout_engine::{LayoutCommand, LayoutEngine, WindowDropAction, WindowDropRequest};
     use crate::sys::screen::ScreenInfo;
 
     fn screen(id: u32, x: f64, uuid: &str, space: Option<SpaceId>) -> ScreenInfo {
@@ -216,9 +216,13 @@ mod tests {
         let unfocused_ids: Vec<_> = targets.rings[1..].iter().map(|r| r.window_server_id).collect();
         assert!(unfocused_ids.contains(&w2) && unfocused_ids.contains(&w3));
 
-        // Stack w2 with its sibling w3 under the right split so one window is hidden in the stack.
-        reactor.handle_test_layout_event(LayoutEvent::WindowFocused(space, WindowId::new(1, 2)));
-        reactor.handle_test_layout_command(LayoutCommand::JoinWindow(Direction::Down));
+        // Stack w3 onto w2 so one window is hidden inside the stack.
+        assert!(reactor.layout_manager.layout_engine.apply_window_drop(WindowDropRequest {
+            source: WindowId::new(1, 3),
+            target: WindowId::new(1, 2),
+            space,
+            action: WindowDropAction::Stack,
+        }));
         apps.simulate_until_quiet(&mut reactor);
         let targets = reactor.compute_overlay_targets();
         assert_eq!(
