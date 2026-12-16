@@ -919,10 +919,7 @@ mod tests {
             now += FRAME;
             let window = live_win(110.0 + f64::from(step), 100.0, 500.0, 400.0);
             windows.borrow_mut().insert(wsid, window);
-            assert!(
-                clocks.borrow().refresh(1),
-                "clock went silent at frame {step}"
-            );
+            assert!(clocks.borrow().refresh(1), "clock went silent at frame {step}");
             core.handle_event(Event::DisplayTick(1), now);
             let frame = created.borrow()[0].borrow().frame.unwrap();
             assert_eq!(frame.origin.x, window.bounds.origin.x - 6.0);
@@ -1124,7 +1121,10 @@ mod tests {
                 .borrow_mut()
                 .insert(WindowServerId::new(id), live_win(x, 100.0, 500.0, 400.0));
         }
-        core.handle_event(targets(vec![ring(1, false, 1), ring(2, false, 2)]), Instant::now());
+        core.handle_event(
+            targets(vec![ring(1, false, 1), ring(2, false, 2)]),
+            Instant::now(),
+        );
         let widths: Vec<f64> =
             created.borrow().iter().map(|p| p.borrow().style.unwrap().width).collect();
         assert_eq!(widths, [2.0, 4.0]);
