@@ -16,6 +16,7 @@ mod gesture;
 mod main_window;
 mod managers;
 mod native_tabs;
+mod overlay_targets;
 mod parking_occluders;
 mod query;
 mod replay;
@@ -60,7 +61,7 @@ use crate::actor::drag::{DragKind, ModifierDrag};
 use crate::actor::reactor::events::window_discovery;
 use crate::actor::spaces::ForwardedSpaceState;
 use crate::actor::wm_controller::WmEvent;
-use crate::actor::{self, menu_bar, stack_line};
+use crate::actor::{self, menu_bar, overlay, stack_line};
 use crate::common::collections::{HashMap, HashSet};
 use crate::common::config::{Config, LayoutMode, MouseAction};
 pub(crate) use crate::layout_engine::WorkspaceDropRequest as OverviewDrop;
@@ -340,6 +341,8 @@ pub enum Event {
     /// topology authority arrives separately in revisioned observations.
     SystemWoke,
     #[serde(skip)]
+    SessionDidResignActive,
+    #[serde(skip)]
     SessionDidBecomeActive,
 
     #[serde(skip)]
@@ -425,6 +428,8 @@ pub struct Reactor {
     pub animation_tx: Option<AnimationSender>,
     viewport_gesture: Option<gesture::ViewportSession>,
     presentations: HashMap<SpaceId, animation::ViewportHandle>,
+    session_locked: bool,
+    last_overlay_targets: Option<overlay::OverlayTargets>,
     #[cfg(test)]
     layout_calculations: Vec<SpaceId>,
     #[cfg(test)]
@@ -442,6 +447,7 @@ impl Reactor {
         broadcast_tx: BroadcastSender,
         menu_tx: menu_bar::Sender,
         stack_line_tx: stack_line::Sender,
+        overlay_tx: overlay::Sender,
         window_notify: Option<(crate::actor::window_notify::Sender, WindowTxStore)>,
         one_space: bool,
         native_motion_active: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -462,6 +468,7 @@ impl Reactor {
         reactor.channels.input_tx = Some(input_tx);
         reactor.menu_tx = Some(menu_tx);
         reactor.channels.stack_line_tx = Some(stack_line_tx);
+        reactor.channels.overlay_tx = Some(overlay_tx);
         reactor.channels.events_tx = Some(events_tx_clone.clone());
         let query_handle = ReactorQueryHandle::new(events_tx_clone.clone());
         thread::Builder::new()
@@ -522,6 +529,7 @@ impl Reactor {
             channels: managers::Channels {
                 input_tx: None,
                 stack_line_tx: None,
+                overlay_tx: None,
                 event_broadcaster: broadcast_tx,
                 wm_sender: None,
                 events_tx: None,
@@ -551,6 +559,8 @@ impl Reactor {
             animation_tx: None,
             viewport_gesture: None,
             presentations: HashMap::default(),
+            session_locked: false,
+            last_overlay_targets: None,
             #[cfg(test)]
             layout_calculations: Vec::new(),
             #[cfg(test)]
@@ -1435,6 +1445,7 @@ impl Reactor {
                 | Event::StackFinished(..)
                 | Event::ApplicationDeactivated(_)
                 | Event::ApplicationGloballyDeactivated(_)
+                | Event::SessionDidResignActive
                 | Event::SessionDidBecomeActive
                 | Event::ActiveDisplayChanged { .. }
                 | Event::MouseMovedToEmptyDisplay(..)
@@ -1473,7 +1484,12 @@ impl Reactor {
                 changes.refresh_notifications = true;
                 return Ok(());
             }
+            Event::SessionDidResignActive => {
+                self.session_locked = true;
+                return Ok(());
+            }
             Event::SessionDidBecomeActive => {
+                self.session_locked = false;
                 self.focus_input();
                 self.suppress_auto_workspace_switch_until_input = true;
                 return Ok(());
@@ -2852,6 +2868,14 @@ impl Reactor {
         {
             warn!(%error, "failed to update stack line config");
         }
+        if let Some(tx) = &self.channels.overlay_tx
+            && let Err(error) = tx.try_send(overlay::Event::ConfigUpdated {
+                border: config.settings.ui.border.clone(),
+                gaps: config.settings.layout.gaps.clone(),
+            })
+        {
+            warn!(%error, "failed to update overlay config");
+        }
         let (menu, wm) = (&self.menu_tx, &self.channels.wm_sender);
         if menu.is_none() && wm.is_none() {
             return;
@@ -3036,11 +3060,20 @@ impl Reactor {
             self.queue_warp(center, warp_authority);
         }
 
-        if changes.refresh_notifications {
+        let overlay_changed = self.channels.overlay_tx.is_some()
+            && self.last_overlay_targets.as_ref() != Some(&self.compute_overlay_targets());
+        self.publish_overlay_targets();
+
+        if changes.refresh_notifications || overlay_changed {
             let mut ids: Vec<u32> = self
                 .windows
                 .iter_tracked_window_server_ids()
                 .chain(self.transient_focus.windows.keys().copied())
+                .chain(
+                    self.last_overlay_targets
+                        .iter()
+                        .flat_map(|targets| targets.rings.iter().map(|r| r.window_server_id)),
+                )
                 .map(|wsid| wsid.as_u32())
                 .collect();
             ids.sort_unstable();

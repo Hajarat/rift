@@ -1,3 +1,4 @@
+// Modified in the Hajarat/rift fork, December 2026: notify reactor on session lock and overlay on active space changes.
 //! Authoritative native display/space state for Rift.
 //!
 //! This actor is the only place that should translate macOS display, space, and
@@ -219,12 +220,18 @@ pub struct SpacesActor {
     receiver: Receiver,
     reactor_tx: reactor::Sender,
     wm_tx: wm_controller::Sender,
+    overlay_tx: Option<crate::actor::overlay::Sender>,
     state: AuthorityState,
 }
 
 impl SpacesActor {
     pub fn new(reactor_tx: reactor::Sender, wm_tx: wm_controller::Sender) -> (Self, Sender) {
         Self::new_with_state(reactor_tx, wm_tx, AuthorityState::runtime())
+    }
+
+    pub fn with_overlay(mut self, overlay_tx: crate::actor::overlay::Sender) -> Self {
+        self.overlay_tx = Some(overlay_tx);
+        self
     }
 
     fn new_with_state(
@@ -239,6 +246,7 @@ impl SpacesActor {
                 receiver,
                 reactor_tx,
                 wm_tx,
+                overlay_tx: None,
                 state,
             },
             sender,
@@ -291,6 +299,7 @@ impl SpacesActor {
                     return;
                 }
                 self.state.session_inactive = true;
+                self.reactor_tx.send(reactor::Event::SessionDidResignActive);
                 self.invalidate_topology();
                 self.state.recovering_membership = false;
             }
@@ -315,6 +324,9 @@ impl SpacesActor {
                 self.handle_active_display_changed();
             }
             Event::ActiveSpaceChanged => {
+                if let Some(tx) = &self.overlay_tx {
+                    tx.send(crate::actor::overlay::Event::ActiveSpaceChanged);
+                }
                 self.handle_active_space_changed();
             }
             Event::ScreenRefreshRequested => {

@@ -782,6 +782,13 @@ impl GroupLayouts {
         })
     }
 
+    pub(super) fn has_any_screen_fullscreen_node(&self, layout: LayoutId) -> bool {
+        self.root(layout).traverse_preorder(self.map()).any(|node| {
+            self.map()[node].layout.is_fullscreen
+                && (self.inactive.is_empty() || self.find_best_focus_target(node).is_some())
+        })
+    }
+
     pub(super) fn parent_of_selection_is_stacked(&self, layout: LayoutId) -> bool {
         self.stacked_selection_container(layout).is_some()
     }

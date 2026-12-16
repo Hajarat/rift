@@ -7,6 +7,7 @@ use objc2_core_graphics::CGError;
 pub mod accessibility;
 pub mod app;
 pub mod axuielement;
+pub mod border_controls;
 pub mod carbon;
 #[cfg(feature = "custom-event-loop")]
 mod cocoa;
@@ -24,6 +25,7 @@ pub mod hotkey;
 pub mod installed_apps;
 pub mod mach;
 pub mod observer;
+pub mod overlay_panel;
 pub mod power;
 pub mod private_api;
 pub mod process;

@@ -1,3 +1,4 @@
+// Modified in the Hajarat/rift fork, December 2026: forward space state updates to the overlay actor.
 //! The WM Controller handles major events like enabling and disabling the
 //! window manager on certain spaces and launching app threads. It also
 //! controls hotkey registration.
@@ -202,6 +203,7 @@ pub struct WmController {
     events_tx: reactor::Sender,
     input_tx: input::Sender,
     stack_line_tx: Option<crate::actor::stack_line::Sender>,
+    overlay_tx: Option<crate::actor::overlay::Sender>,
     mission_control_tx: Option<mission_control::Sender>,
     window_tx_store: Option<WindowTxStore>,
     receiver: Receiver,
@@ -289,6 +291,7 @@ impl WmController {
         events_tx: reactor::Sender,
         input_tx: input::Sender,
         stack_line_tx: crate::actor::stack_line::Sender,
+        overlay_tx: crate::actor::overlay::Sender,
         mission_control_tx: Option<crate::actor::mission_control::Sender>,
         window_tx_store: Option<WindowTxStore>,
     ) -> (Self, actor::Sender<WmEvent>) {
@@ -299,6 +302,7 @@ impl WmController {
             events_tx,
             input_tx,
             stack_line_tx: Some(stack_line_tx),
+            overlay_tx: Some(overlay_tx),
             mission_control_tx,
             window_tx_store,
             receiver,
@@ -355,6 +359,12 @@ impl WmController {
                     .send(input::Request::SpaceStateUpdated(space_state.clone(), converter));
                 if let Some(tx) = &self.stack_line_tx {
                     _ = tx.try_send(crate::actor::stack_line::Event::SpaceStateUpdated(
+                        converter,
+                        space_state.clone(),
+                    ));
+                }
+                if let Some(tx) = &self.overlay_tx {
+                    _ = tx.try_send(crate::actor::overlay::Event::SpaceStateUpdated(
                         converter,
                         space_state,
                     ));

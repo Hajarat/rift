@@ -1,3 +1,4 @@
+// Modified in the Hajarat/rift fork, December 2026: send overview bounds to the overlay actor.
 use objc2_core_foundation::CGPoint;
 use objc2_core_graphics::{
     CGEventFlags, CGPreflightScreenCaptureAccess, CGRequestScreenCaptureAccess,
@@ -225,6 +226,7 @@ pub struct MissionControlActor {
     mtm: MainThreadMarker,
     input_tx: super::input::Sender,
     stack_line_tx: super::stack_line::Sender,
+    overlay_tx: super::overlay::Sender,
 }
 
 impl MissionControlActor {
@@ -237,6 +239,7 @@ impl MissionControlActor {
         mtm: MainThreadMarker,
         input_tx: super::input::Sender,
         stack_line_tx: super::stack_line::Sender,
+        overlay_tx: super::overlay::Sender,
     ) -> Self {
         if settings.enabled && settings.window_previews && CGPreflightScreenCaptureAccess() {
             let _ = cgs::compositor::preview::PreviewCompositor::prepare();
@@ -258,6 +261,7 @@ impl MissionControlActor {
             mtm,
             input_tx,
             stack_line_tx,
+            overlay_tx,
         }
     }
 
@@ -308,6 +312,7 @@ impl MissionControlActor {
         self.input_tx
             .send(super::input::Request::SetMissionControlActive(false, Vec::new()));
         self.stack_line_tx.send(super::stack_line::Event::OverviewBounds(Vec::new()));
+        self.overlay_tx.send(super::overlay::Event::OverviewBounds(Vec::new()));
     }
 
     fn handle(&mut self, event: Event) {
@@ -333,6 +338,8 @@ impl MissionControlActor {
                     session.refresh(&displays, &workspaces, moved, &mut self.backgrounds);
                     self.stack_line_tx
                         .send(super::stack_line::Event::OverviewBounds(session.input_bounds()));
+                    self.overlay_tx
+                        .send(super::overlay::Event::OverviewBounds(session.input_bounds()));
                     self.input_tx.send(super::input::Request::SetMissionControlActive(
                         !session.is_empty(),
                         session.input_bounds(),
@@ -431,6 +438,9 @@ impl MissionControlActor {
                         self.session.as_ref().map_or_else(Vec::new, OverviewSession::input_bounds),
                     ));
                     self.stack_line_tx.send(super::stack_line::Event::OverviewBounds(
+                        self.session.as_ref().map_or_else(Vec::new, OverviewSession::input_bounds),
+                    ));
+                    self.overlay_tx.send(super::overlay::Event::OverviewBounds(
                         self.session.as_ref().map_or_else(Vec::new, OverviewSession::input_bounds),
                     ));
                 }

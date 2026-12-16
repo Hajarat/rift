@@ -340,6 +340,9 @@ pub trait LayoutSystem: Serialize + for<'de> Deserialize<'de> {
 
     fn has_any_fullscreen_node(&self, layout: LayoutId) -> bool;
 
+    /// True only for `toggle_fullscreen` (screen-filling), excluding `toggle_fullscreen_within_gaps`.
+    fn has_any_screen_fullscreen_node(&self, layout: LayoutId) -> bool;
+
     fn parent_of_selection_is_stacked(&self, _layout: LayoutId) -> bool { false }
 
     fn windows(&self, layout: LayoutId, query: WindowQuery) -> Vec<WindowId>;

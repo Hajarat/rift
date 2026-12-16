@@ -246,6 +246,18 @@ show_fullscreen_indicator = false
 # .ron files in this folder appear under Layout Files in the menu bar
 layout_folder = "~/.config/rift/layouts"
 
+[settings.ui.border]
+# focus ring drawn behind the focused window (defaults to on)
+enabled = true
+# border thickness outside the window edge, in points (1 to 20)
+width = 6.0
+# top-left and bottom-right gradient colours (#rrggbb or #rrggbbaa)
+start_color = "#14a9de"
+end_color = "#dc41e3"
+# subtle ring on other visible managed windows
+unfocused = false
+unfocused_color = "#7d889473"
+
 [settings.ui.stack_line]
 # native tabs beside stacked windows (defaults to on)
 enabled = true

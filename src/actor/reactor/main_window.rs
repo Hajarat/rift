@@ -1,3 +1,4 @@
+// Modified in the Hajarat/rift fork, December 2026: expose native_space for overlay targeting.
 use std::time::Instant;
 
 use super::Event;
@@ -139,6 +140,8 @@ impl MainWindowTracker {
     }
 
     pub fn window_server_focus(&self) -> Option<WindowId> { self.window_server_focus }
+
+    pub fn native_space(&self) -> Option<SpaceId> { self.native_space }
 
     pub fn is_globally_frontmost(&self, pid: pid_t) -> bool { self.global_frontmost == Some(pid) }
 

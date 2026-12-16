@@ -3464,6 +3464,52 @@ impl LayoutEngine {
         self.workspaces[ws_id].layout_system.has_any_fullscreen_node(layout_id)
     }
 
+    /// True when the active workspace on `space` has a `toggle_fullscreen` window
+    /// (excluding `toggle_fullscreen_within_gaps`).
+    pub(crate) fn active_workspace_has_screen_fullscreen(
+        &self,
+        windows: &WindowStore,
+        space: SpaceId,
+    ) -> bool {
+        let tiled = self.workspaces.active_layout_for_space(space).is_some_and(|(ws_id, layout)| {
+            self.workspaces[ws_id].layout_system.has_any_screen_fullscreen_node(layout)
+        });
+        if tiled {
+            return true;
+        }
+        self.workspaces
+            .windows_in_active_workspace(windows, space)
+            .into_iter()
+            .any(|wid| self.floating.fullscreen_kind(wid) == Some(FloatingFullscreenKind::Full))
+    }
+
+    /// Visible managed windows in the active workspace of `space` (in a stack, only the selected window).
+    pub(crate) fn visible_overlay_windows(
+        &self,
+        windows: &WindowStore,
+        space: SpaceId,
+    ) -> Vec<WindowId> {
+        let active_windows = self.workspaces.windows_in_active_workspace(windows, space);
+        if self.active_workspace_floating_at(space) {
+            return active_windows;
+        }
+        let mut visible = self
+            .workspaces
+            .active_layout_for_space(space)
+            .map(|(ws_id, layout)| {
+                self.workspaces[ws_id]
+                    .layout_system
+                    .windows(layout, WindowQuery::Visible)
+            })
+            .unwrap_or_default();
+        for wid in active_windows {
+            if self.floating.is_floating(wid) && !visible.contains(&wid) {
+                visible.push(wid);
+            }
+        }
+        visible
+    }
+
     pub fn workspace_has_fullscreen(
         &self,
         space: SpaceId,

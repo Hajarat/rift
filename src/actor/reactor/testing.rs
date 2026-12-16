@@ -23,6 +23,7 @@ impl Reactor {
         let mut config = Config::default();
         config.settings.default_disable = false;
         config.settings.animate = false;
+        config.settings.layout.gaps = crate::common::config::GapSettings::default();
         let record = Record::new_for_test(tempfile::NamedTempFile::new().unwrap());
         let (broadcast_tx, _) = actor::channel();
         Reactor::new(config, layout, record, broadcast_tx, None, false)

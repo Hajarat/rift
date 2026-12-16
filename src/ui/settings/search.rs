@@ -247,6 +247,13 @@ const MANUAL: &[(Category, Option<LayoutMode>, &str, &str, &str)] = &[
         "stackline indicator color position thickness interaction",
     ),
     (
+        Border,
+        None,
+        "Border",
+        "Border",
+        "border focus ring outline color gradient width unfocused",
+    ),
+    (
         Advanced,
         None,
         "Advanced",
@@ -371,6 +378,7 @@ fn catalog() -> &'static [Entry] {
             aliases: "hotkeys keybindings".into(),
         }));
         append::<StackLineSettings>(&mut out, "", StackTabs, None, "Stack Tabs");
+        append::<BorderSettings>(&mut out, "", Border, None, "Border");
         append::<LayoutSettings>(&mut out, "", Layouts, None, "Layouts");
         append::<BaseLayoutSettings>(&mut out, "", Layouts, None, "Layouts › Shared settings");
         for (title, layout) in super::pages::layouts() {

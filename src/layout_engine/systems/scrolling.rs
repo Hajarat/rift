@@ -1,3 +1,4 @@
+// Modified in the Hajarat/rift fork, December 2026: distinguish screen fullscreen from fullscreen within gaps.
 //! A strip of persistent columns in world coordinates, translated by one camera.
 //! View targets follow niri's fit/center and gesture snap semantics. Ordinary layout
 //! animation remains in the reactor; touchpad release belongs to the camera.
@@ -1975,6 +1976,15 @@ impl LayoutSystem for ScrollingLayoutSystem {
         self.layouts
             .get(layout)
             .is_some_and(|s| s.arrangement.fullscreen.keys().any(|w| !self.inactive.contains(w)))
+    }
+
+    fn has_any_screen_fullscreen_node(&self, layout: LayoutId) -> bool {
+        self.layouts.get(layout).is_some_and(|s| {
+            s.arrangement
+                .fullscreen
+                .iter()
+                .any(|(w, mode)| *mode == FullscreenMode::Screen && !self.inactive.contains(w))
+        })
     }
 
     fn parent_of_selection_is_stacked(&self, layout: LayoutId) -> bool {

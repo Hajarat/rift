@@ -125,6 +125,8 @@ impl LayoutSystem for HeldLayoutSystem {
 
     fn has_any_fullscreen_node(&self, _layout: LayoutId) -> bool { false }
 
+    fn has_any_screen_fullscreen_node(&self, _layout: LayoutId) -> bool { false }
+
     fn windows(&self, layout: LayoutId, query: WindowQuery) -> Vec<WindowId> {
         self.groups.windows(layout, query)
     }

@@ -15,6 +15,7 @@ use rift_wm::actor::menu_bar::Menu;
 use rift_wm::actor::mission_control::MissionControlActor;
 use rift_wm::actor::mission_control_observer::NativeMissionControl;
 use rift_wm::actor::notification_center::NotificationCenter;
+use rift_wm::actor::overlay::Overlay;
 use rift_wm::actor::process::ProcessActor;
 use rift_wm::actor::reactor::{self, Reactor};
 use rift_wm::actor::spaces::SpacesActor;
@@ -250,6 +251,7 @@ Control), then choose Restart."
     let (input_tx, input_rx) = rift_wm::actor::channel();
     let (menu_tx, menu_rx) = rift_wm::actor::channel();
     let (stack_line_tx, stack_line_rx) = rift_wm::actor::channel();
+    let (overlay_tx, overlay_rx) = rift_wm::actor::channel();
     let (wnd_tx, wnd_rx) = rift_wm::actor::channel();
     let window_tx_store = WindowTxStore::new();
     let native_motion_active: std::sync::Arc<std::sync::atomic::AtomicBool> = Default::default();
@@ -261,6 +263,7 @@ Control), then choose Restart."
         broadcast_tx.clone(),
         menu_tx.clone(),
         stack_line_tx.clone(),
+        overlay_tx.clone(),
         Some((wnd_tx.clone(), window_tx_store.clone())),
         opt.one,
         native_motion_active.clone(),
@@ -319,12 +322,14 @@ Control), then choose Restart."
         events_tx.clone(),
         input_tx.clone(),
         stack_line_tx.clone(),
+        overlay_tx.clone(),
         mc_tx.clone(),
         Some(window_tx_store.clone()),
     );
 
     let (spaces_actor, spaces_tx) =
         SpacesActor::new(events_tx.clone(), wm_controller_sender.clone());
+    let spaces_actor = spaces_actor.with_overlay(overlay_tx.clone());
     events_tx.send(reactor::Event::RegisterSenders {
         wm: wm_controller_sender.clone(),
         spaces: spaces_tx.clone(),
@@ -333,6 +338,7 @@ Control), then choose Restart."
     let wn_actor = window_notify_actor::WindowNotify::new(
         events_tx.clone(),
         spaces_tx.clone(),
+        Some(overlay_tx.clone()),
         wnd_rx,
         &[
             // this event seems bugged
@@ -353,10 +359,9 @@ Control), then choose Restart."
             CGSEventType::Known(KnownCGSEvent::WindowManagerGlobalFrontConnectionChanged),
             CGSEventType::Known(KnownCGSEvent::SpaceCreated),
             CGSEventType::Known(KnownCGSEvent::SpaceDestroyed),
-            //CGSEventType::Known(KnownCGSEvent::WindowMoved),
-            //CGSEventType::Known(KnownCGSEvent::WindowResized),
+            CGSEventType::Known(KnownCGSEvent::WindowMoved),
+            CGSEventType::Known(KnownCGSEvent::WindowResized),
         ],
-        Some(window_tx_store.clone()),
     );
 
     let notification_center =
@@ -380,6 +385,14 @@ Control), then choose Restart."
         events_tx.clone(),
         CoordinateConverter::default(),
     );
+    let overlay = Overlay::new(
+        config.settings.ui.border.clone(),
+        config.settings.layout.gaps.clone(),
+        overlay_rx,
+        overlay_tx.clone(),
+        mtm,
+        CoordinateConverter::default(),
+    );
 
     let mission_control = mc_channel.map(|(tx, rx)| {
         MissionControlActor::new(
@@ -391,6 +404,7 @@ Control), then choose Restart."
             mtm,
             input_tx.clone(),
             stack_line_tx.clone(),
+            overlay_tx.clone(),
         )
     });
     let mission_control_native = NativeMissionControl::new(events_tx.clone(), mc_native_rx);
@@ -439,6 +453,7 @@ Control), then choose Restart."
             supervise("spaces", spaces_actor.run()),
             supervise("menu", menu.run()),
             supervise("stack_line", stack_line.run()),
+            supervise("overlay", overlay.run()),
             supervise("window_notify", wn_actor.run()),
             supervise("mc_native", mission_control_native.run()),
             async move {

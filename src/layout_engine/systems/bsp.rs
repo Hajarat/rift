@@ -864,6 +864,17 @@ impl BspLayoutSystem {
         }
     }
 
+    fn has_screen_fullscreen_in_subtree(&self, node: NodeId) -> bool {
+        match self.kind(node) {
+            NodeKind::Leaf { fullscreen, .. } => {
+                self.participating_window(node).is_some() && *fullscreen
+            }
+            NodeKind::Split { .. } => {
+                self.child_iter(node).any(|child| self.has_screen_fullscreen_in_subtree(child))
+            }
+        }
+    }
+
     // Return the number of tiles sharing the parent's axis; perpendicular splits count as one.
     fn rebalance_node(&mut self, node: NodeId, parent_axis: Orientation) -> usize {
         let NodeKind::Split {
@@ -1527,6 +1538,14 @@ impl LayoutSystem for BspLayoutSystem {
     fn has_any_fullscreen_node(&self, layout: LayoutId) -> bool {
         if let Some(state) = self.layouts.get(layout).copied() {
             self.has_fullscreen_in_subtree(state.root)
+        } else {
+            false
+        }
+    }
+
+    fn has_any_screen_fullscreen_node(&self, layout: LayoutId) -> bool {
+        if let Some(state) = self.layouts.get(layout).copied() {
+            self.has_screen_fullscreen_in_subtree(state.root)
         } else {
             false
         }

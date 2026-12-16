@@ -13,7 +13,7 @@ use crate::actor;
 use crate::actor::app::{WindowId, WindowInventoryToken, pid_t};
 use crate::actor::reactor::Reactor;
 use crate::actor::reactor::animation::AnimationManager;
-use crate::actor::{input, stack_line, wm_controller};
+use crate::actor::{input, overlay, stack_line, wm_controller};
 use crate::common::collections::{HashMap, HashSet};
 use crate::common::config::DragDropSettings;
 use crate::layout_engine::LayoutEngine;
@@ -144,6 +144,7 @@ impl WorkspaceSwitchManager {
 pub(super) struct Channels {
     pub input_tx: Option<input::Sender>,
     pub stack_line_tx: Option<stack_line::Sender>,
+    pub overlay_tx: Option<overlay::Sender>,
     pub event_broadcaster: BroadcastSender,
     pub wm_sender: Option<wm_controller::Sender>,
     pub events_tx: Option<actor::Sender<Event>>,

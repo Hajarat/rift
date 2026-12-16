@@ -34,6 +34,7 @@ use crate::common::config::{ConfigSchema, ConfigSource};
 use crate::sys::screen::ScreenInfo;
 
 mod applications;
+mod border;
 mod commands;
 mod editors;
 mod interface;
@@ -74,6 +75,7 @@ pub(super) enum Category {
     MenuBar,
     Overview,
     StackTabs,
+    Border,
     Advanced,
     About,
     Licenses,
@@ -83,7 +85,7 @@ impl Category {
 
     fn title(self) -> &'static str { CATEGORIES[self.index()].1 }
 }
-pub(super) const CATEGORIES: [(Category, &str, &str); 12] = [
+pub(super) const CATEGORIES: [(Category, &str, &str); 13] = [
     (Category::General, "General", "gearshape"),
     (Category::Layouts, "Layouts", "rectangle.split.2x2"),
     (Category::Workspaces, "Workspaces", "square.grid.2x2"),
@@ -93,6 +95,7 @@ pub(super) const CATEGORIES: [(Category, &str, &str); 12] = [
     (Category::MenuBar, "Menu Bar", "menubar.rectangle"),
     (Category::Overview, "Overview", "rectangle.3.group"),
     (Category::StackTabs, "Stack Tabs", "square.stack.3d.up"),
+    (Category::Border, "Border", "square.dashed"),
     (Category::Advanced, "Advanced", "slider.horizontal.3"),
     (Category::About, "About", "info.circle"),
     (Category::Licenses, "Licenses", "doc.text"),

@@ -60,6 +60,7 @@ pub(super) fn build(ui: Ui, model: &Rc<Model>, id: Category) -> Page {
         Category::MenuBar => super::interface::menu_bar(ui, model),
         Category::Overview => super::interface::overview(ui, model),
         Category::StackTabs => super::interface::stack_tabs(ui, model),
+        Category::Border => super::border::page(ui, model),
         Category::About => FormBuilder::new(ui, model).finish(about(ui)),
         Category::Licenses => FormBuilder::new(ui, model).finish(super::licenses::page(ui)),
         Category::Advanced => advanced(ui, model),

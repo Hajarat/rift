@@ -770,11 +770,180 @@ pub enum HorizontalMouseWarp {
 #[serde(deny_unknown_fields)]
 pub struct UiSettings {
     #[serde(default)]
+    pub border: BorderSettings,
+    #[serde(default)]
     pub menu_bar: MenuBarSettings,
     #[serde(default)]
     pub stack_line: StackLineSettings,
     #[serde(default)]
     pub mission_control: MissionControlSettings,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RgbaColor {
+    pub r: f64,
+    pub g: f64,
+    pub b: f64,
+    pub a: f64,
+}
+
+/// Parses `#rrggbb` or `#rrggbbaa` into normalized RGBA components in `0.0..=1.0`.
+pub fn parse_hex_color(value: &str) -> Option<RgbaColor> {
+    let hex = value.strip_prefix('#')?;
+    if !matches!(hex.len(), 6 | 8) || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let byte = |offset: usize| u8::from_str_radix(&hex[offset..offset + 2], 16).ok();
+    let r = byte(0)?;
+    let g = byte(2)?;
+    let b = byte(4)?;
+    let a = if hex.len() == 8 { byte(6)? } else { 0xff };
+    Some(RgbaColor {
+        r: f64::from(r) / 255.0,
+        g: f64::from(g) / 255.0,
+        b: f64::from(b) / 255.0,
+        a: f64::from(a) / 255.0,
+    })
+}
+
+/// Formats normalized RGBA components as lowercase `#rrggbb` or `#rrggbbaa`.
+pub fn format_hex_color(color: RgbaColor, include_alpha: bool) -> String {
+    let channel = |v: f64| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+    let (r, g, b, a) = (
+        channel(color.r),
+        channel(color.g),
+        channel(color.b),
+        channel(color.a),
+    );
+    if include_alpha || a < 0xff {
+        format!("#{r:02x}{g:02x}{b:02x}{a:02x}")
+    } else {
+        format!("#{r:02x}{g:02x}{b:02x}")
+    }
+}
+
+#[derive(Serialize, Deserialize, Debug, PartialEq, Clone, ConfigSchema)]
+#[serde(deny_unknown_fields)]
+pub struct BorderSettings {
+    /// Draw a focus border around the focused window.
+    #[serde(default = "yes")]
+    #[setting(label = "Show border", aliases = "focus ring outline frame")]
+    pub enabled: bool,
+    /// Border thickness outside the window edge, in points (1 to 20).
+    #[serde(default = "default_border_width")]
+    #[setting(label = "Width", custom, enabled_by = "enabled")]
+    pub width: f64,
+    /// Top-left gradient colour as #rrggbb or #rrggbbaa.
+    #[serde(default = "default_border_start_color")]
+    #[setting(label = "Colours", custom, enabled_by = "enabled", aliases = "color gradient start")]
+    pub start_color: String,
+    /// Bottom-right gradient colour as #rrggbb or #rrggbbaa.
+    #[serde(default = "default_border_end_color")]
+    #[setting(label = "End colour", custom, enabled_by = "enabled", aliases = "color gradient end")]
+    pub end_color: String,
+    /// Draw a subtle border around other visible managed windows.
+    #[serde(default)]
+    #[setting(
+        label = "Border on other windows",
+        enabled_by = "enabled",
+        aliases = "unfocused inactive windows"
+    )]
+    pub unfocused: bool,
+    /// Colour for unfocused window borders as #rrggbb or #rrggbbaa.
+    #[serde(default = "default_border_unfocused_color")]
+    #[setting(
+        label = "Other windows’ colour",
+        custom,
+        enabled_by = "enabled",
+        aliases = "unfocused inactive color"
+    )]
+    pub unfocused_color: String,
+}
+
+impl Default for BorderSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            width: default_border_width(),
+            start_color: default_border_start_color(),
+            end_color: default_border_end_color(),
+            unfocused: false,
+            unfocused_color: default_border_unfocused_color(),
+        }
+    }
+}
+
+fn default_border_width() -> f64 { 6.0 }
+fn default_border_start_color() -> String { "#14a9de".to_string() }
+fn default_border_end_color() -> String { "#dc41e3".to_string() }
+fn default_border_unfocused_color() -> String { "#7d889473".to_string() }
+
+impl BorderSettings {
+    pub const MIN_WIDTH: f64 = 1.0;
+    pub const MAX_WIDTH: f64 = 20.0;
+    pub const MIN_UNFOCUSED_WIDTH: f64 = 1.0;
+
+    pub fn validate(&self) -> Vec<String> {
+        let mut issues = Vec::new();
+        if !self.width.is_finite() || !(Self::MIN_WIDTH..=Self::MAX_WIDTH).contains(&self.width) {
+            issues.push(format!(
+                "ui.border.width must be between {} and {}, got {}",
+                Self::MIN_WIDTH,
+                Self::MAX_WIDTH,
+                self.width
+            ));
+        }
+        for (key, value, example) in [
+            ("start_color", &self.start_color, "#14a9de"),
+            ("end_color", &self.end_color, "#dc41e3"),
+            ("unfocused_color", &self.unfocused_color, "#7d889473"),
+        ] {
+            if parse_hex_color(value).is_none() {
+                issues.push(format!(
+                    "ui.border.{key} must look like {example}, got \"{value}\""
+                ));
+            }
+        }
+        issues
+    }
+
+    pub fn start_rgba(&self) -> RgbaColor {
+        parse_hex_color(&self.start_color).unwrap_or(RgbaColor {
+            r: 0x14 as f64 / 255.0,
+            g: 0xa9 as f64 / 255.0,
+            b: 0xde as f64 / 255.0,
+            a: 1.0,
+        })
+    }
+
+    pub fn end_rgba(&self) -> RgbaColor {
+        parse_hex_color(&self.end_color).unwrap_or(RgbaColor {
+            r: 0xdc as f64 / 255.0,
+            g: 0x41 as f64 / 255.0,
+            b: 0xe3 as f64 / 255.0,
+            a: 1.0,
+        })
+    }
+
+    pub fn unfocused_rgba(&self) -> RgbaColor {
+        parse_hex_color(&self.unfocused_color).unwrap_or(RgbaColor {
+            r: 0x7d as f64 / 255.0,
+            g: 0x88 as f64 / 255.0,
+            b: 0x94 as f64 / 255.0,
+            a: 0x73 as f64 / 255.0,
+        })
+    }
+
+    /// Unfocused ring width from the display's effective inner gaps.
+    /// Returns `None` when less than 1 point remains so rings never overlap.
+    pub fn unfocused_width(&self, inner: &InnerGaps) -> Option<f64> {
+        if !self.enabled || !self.unfocused || !self.width.is_finite() {
+            return None;
+        }
+        let min_gap = inner.horizontal.min(inner.vertical);
+        let remaining = self.width.min(min_gap - self.width);
+        (remaining.is_finite() && remaining >= Self::MIN_UNFOCUSED_WIDTH).then_some(remaining)
+    }
 }
 
 #[derive(Serialize, Deserialize, Debug, PartialEq, Clone, ConfigSchema)]
@@ -1770,6 +1939,7 @@ impl Settings {
         }
 
         issues.extend(self.layout.validate());
+        issues.extend(self.ui.border.validate());
         issues.extend(self.ui.stack_line.validate());
 
         if !(0.10..=0.45).contains(&self.drag_drop.drop_zone_fraction) {

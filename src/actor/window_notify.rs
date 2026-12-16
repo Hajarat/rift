@@ -1,21 +1,19 @@
-use std::num::NonZeroU32;
+// Modified in the Hajarat/rift fork, December 2026: route WindowMoved/WindowResized and window wakes to the overlay actor.
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use tracing::{debug, trace, warn};
 
+use super::overlay::{self, WindowWakeKind};
 use super::reactor::focus::FocusAuthority;
 use super::reactor::{self, Event};
 use super::spaces;
-use crate::actor::app::WindowId;
-use crate::actor::reactor::Requested;
 use crate::common::collections::{HashMap, HashSet};
-use crate::model::tx_store::WindowTxStore;
 use crate::sys::screen::SpaceId;
 use crate::sys::skylight::{CGSEventType, KnownCGSEvent};
+use crate::sys::window_notify;
 use crate::sys::window_notify::EventData;
-use crate::sys::window_server::{self, WindowIterator, WindowServerId};
-use crate::sys::{event, window_notify};
+use crate::sys::window_server::{self, WindowServerId};
 
 #[derive(Default)]
 pub struct Ignored {
@@ -104,7 +102,7 @@ pub struct WindowNotify {
 struct Dispatcher {
     events_tx: reactor::Sender,
     spaces_tx: spaces::Sender,
-    tx_store: Option<WindowTxStore>,
+    overlay_tx: Option<overlay::Sender>,
     focus_wake: FocusWakeSender,
 }
 
@@ -112,9 +110,9 @@ impl WindowNotify {
     pub fn new(
         events_tx: reactor::Sender,
         spaces_tx: spaces::Sender,
+        overlay_tx: Option<overlay::Sender>,
         requests_rx: Receiver,
         initial_events: &[CGSEventType],
-        tx_store: Option<WindowTxStore>,
     ) -> Self {
         let (focus_wake_tx, focus_wake_rx) = mpsc::sync_channel(1);
         let focus_wake = FocusWakeSender { wake: focus_wake_tx };
@@ -123,7 +121,7 @@ impl WindowNotify {
         Dispatcher {
             events_tx,
             spaces_tx,
-            tx_store,
+            overlay_tx,
             focus_wake: focus_wake.clone(),
         }
         .spawn();
@@ -292,7 +290,7 @@ impl Dispatcher {
         let Self {
             events_tx,
             spaces_tx,
-            tx_store,
+            overlay_tx,
             focus_wake,
         } = self;
         let event = evt.event_type;
@@ -303,7 +301,14 @@ impl Dispatcher {
                 let Some(window_id) = evt.window_id else {
                     return;
                 };
-                events_tx.send(Event::WindowClosed(WindowServerId::new(window_id)));
+                let wsid = WindowServerId::new(window_id);
+                if let Some(tx) = overlay_tx {
+                    tx.send(overlay::Event::WindowWake {
+                        window_server_id: wsid,
+                        kind: WindowWakeKind::ClosedOrHidden,
+                    });
+                }
+                events_tx.send(Event::WindowClosed(wsid));
             }
             CGSEventType::Known(KnownCGSEvent::SpaceDestroyed) => {
                 if let Some(space_id) = evt.space_id {
@@ -317,6 +322,9 @@ impl Dispatcher {
             }
             CGSEventType::Known(KnownCGSEvent::SpaceCurrentChanged) => {
                 spaces_tx.send(spaces::Event::ActiveSpaceChanged);
+                if let Some(tx) = overlay_tx {
+                    tx.send(overlay::Event::ActiveSpaceChanged);
+                }
                 focus_wake.notify();
             }
             CGSEventType::Known(KnownCGSEvent::ManagedSpaceMembershipUpdated)
@@ -346,9 +354,16 @@ impl Dispatcher {
                     SpaceId::new(space_id),
                 ));
             }
-            CGSEventType::Known(
-                KnownCGSEvent::WindowReordered | KnownCGSEvent::WorkspaceDidChange,
-            )
+            CGSEventType::Known(KnownCGSEvent::WindowReordered) => {
+                focus_wake.notify();
+                if let (Some(tx), Some(window_id)) = (overlay_tx, evt.window_id) {
+                    tx.send(overlay::Event::WindowWake {
+                        window_server_id: WindowServerId::new(window_id),
+                        kind: WindowWakeKind::Reordered,
+                    });
+                }
+            }
+            CGSEventType::Known(KnownCGSEvent::WorkspaceDidChange)
             | CGSEventType::Known(KnownCGSEvent::WindowManagerSpaceFrontConnectionChanged)
             | CGSEventType::Known(KnownCGSEvent::WindowManagerGlobalFrontConnectionChanged) => {
                 focus_wake.notify()
@@ -357,43 +372,33 @@ impl Dispatcher {
                 focus_wake.notify();
                 if let Some(window_id) = evt.window_id {
                     let wsid = WindowServerId::new(window_id);
-                    events_tx.send(
-                        if matches!(event, CGSEventType::Known(KnownCGSEvent::WindowUnhidden)) {
-                            Event::WindowServerUnhidden(wsid)
-                        } else {
-                            Event::WindowServerHidden(wsid)
-                        },
-                    );
+                    let unhidden =
+                        matches!(event, CGSEventType::Known(KnownCGSEvent::WindowUnhidden));
+                    if let Some(tx) = overlay_tx {
+                        tx.send(overlay::Event::WindowWake {
+                            window_server_id: wsid,
+                            kind: if unhidden {
+                                WindowWakeKind::Unhidden
+                            } else {
+                                WindowWakeKind::ClosedOrHidden
+                            },
+                        });
+                    }
+                    events_tx.send(if unhidden {
+                        Event::WindowServerUnhidden(wsid)
+                    } else {
+                        Event::WindowServerHidden(wsid)
+                    });
                 }
             }
             CGSEventType::Known(KnownCGSEvent::WindowMoved)
             | CGSEventType::Known(KnownCGSEvent::WindowResized) => {
-                // TODO: suppress move/resize while Mission Control is active
-                let mouse_state = event::get_mouse_state();
-                let Some(window_id) = evt.window_id else {
-                    return;
-                };
-                let wsid = WindowServerId::new(window_id);
-                if let Some(query) = WindowIterator::new(&[wsid]) {
-                    if query.advance().is_none() {
-                        return;
-                    }
-                    let bounds = query.bounds();
-                    let pid = query.pid();
-                    if let Some(idx) = NonZeroU32::new(window_id) {
-                        let last_seen = tx_store
-                            .as_ref()
-                            .and_then(|store| store.get(&wsid))
-                            .map(|record| record.txid);
-                        events_tx.send(Event::WindowFrameChanged(
-                            WindowId { idx, pid },
-                            bounds,
-                            last_seen,
-                            Requested(false),
-                            mouse_state,
-                        ));
-                    }
-                };
+                if let (Some(tx), Some(window_id)) = (overlay_tx, evt.window_id) {
+                    tx.send(overlay::Event::WindowWake {
+                        window_server_id: WindowServerId::new(window_id),
+                        kind: WindowWakeKind::MovedOrResized,
+                    });
+                }
             }
             _ => {}
         }

@@ -2312,3 +2312,115 @@ mod removed_layouts_everywhere {
         }
     }
 }
+
+#[test]
+fn border_defaults_match_shipped_default_toml() {
+    let shipped = Config::default();
+    assert_eq!(shipped.settings.ui.border, BorderSettings::default());
+    assert!(shipped.validate().is_empty(), "{:?}", shipped.validate());
+    // Shipped default gaps are 8; struct defaults for omitted keys stay 0.
+    assert_eq!(shipped.settings.layout.gaps.outer.top, 8.0);
+    assert_eq!(shipped.settings.layout.gaps.outer.left, 8.0);
+    assert_eq!(shipped.settings.layout.gaps.outer.bottom, 8.0);
+    assert_eq!(shipped.settings.layout.gaps.outer.right, 8.0);
+    assert_eq!(shipped.settings.layout.gaps.inner.horizontal, 8.0);
+    assert_eq!(shipped.settings.layout.gaps.inner.vertical, 8.0);
+
+    let minimal = Config::parse("[keys]\n[settings]").unwrap();
+    assert_eq!(minimal.settings.ui.border, BorderSettings::default());
+    assert!(minimal.settings.ui.border.enabled);
+    assert_eq!(minimal.settings.layout.gaps, GapSettings::default());
+    assert_eq!(minimal.settings.layout.gaps.outer.top, 0.0);
+    assert_eq!(minimal.settings.layout.gaps.inner.horizontal, 0.0);
+}
+
+#[test]
+fn border_color_parsing_and_validation() {
+    assert_eq!(
+        parse_hex_color("#14a9de"),
+        Some(RgbaColor {
+            r: 0x14 as f64 / 255.0,
+            g: 0xa9 as f64 / 255.0,
+            b: 0xde as f64 / 255.0,
+            a: 1.0,
+        })
+    );
+    assert_eq!(
+        parse_hex_color("#7D889473"),
+        Some(RgbaColor {
+            r: 0x7d as f64 / 255.0,
+            g: 0x88 as f64 / 255.0,
+            b: 0x94 as f64 / 255.0,
+            a: 0x73 as f64 / 255.0,
+        })
+    );
+    for invalid in ["blue", "14a9de", "#123", "#12345", "#1234567", "#123456789", "#gggggg", ""] {
+        assert!(parse_hex_color(invalid).is_none(), "{invalid}");
+    }
+
+    let mut border = BorderSettings::default();
+    border.start_color = "blue".to_string();
+    border.end_color = "#123".to_string();
+    border.unfocused_color = "not-a-color".to_string();
+    let issues = border.validate();
+    assert_eq!(issues.len(), 3, "{issues:?}");
+    assert!(issues[0].contains("ui.border.start_color") && issues[0].contains("blue"));
+    assert!(issues[1].contains("ui.border.end_color") && issues[1].contains("#123"));
+    assert!(issues[2].contains("ui.border.unfocused_color") && issues[2].contains("not-a-color"));
+}
+
+#[test]
+fn border_width_validation_and_unfocused_width() {
+    for invalid in [0.0, 0.5, -1.0, 20.5, f64::NAN, f64::INFINITY] {
+        let mut border = BorderSettings::default();
+        border.width = invalid;
+        let issues = border.validate();
+        assert_eq!(issues.len(), 1, "width={invalid}: {issues:?}");
+        assert!(issues[0].contains("ui.border.width"), "{issues:?}");
+    }
+    for valid in [1.0, 6.0, 20.0] {
+        let mut border = BorderSettings::default();
+        border.width = valid;
+        assert!(border.validate().is_empty(), "width={valid}");
+    }
+
+    let mut border = BorderSettings {
+        enabled: true,
+        width: 6.0,
+        unfocused: true,
+        ..BorderSettings::default()
+    };
+    let gaps = |g| InnerGaps { horizontal: g, vertical: g };
+    assert_eq!(border.unfocused_width(&gaps(0.0)), None);
+    assert_eq!(border.unfocused_width(&gaps(8.0)), Some(2.0));
+    assert_eq!(border.unfocused_width(&gaps(20.0)), Some(6.0));
+    assert_eq!(
+        border.unfocused_width(&InnerGaps { horizontal: 6.5, vertical: 10.0 }),
+        None
+    );
+
+    border.width = 4.0;
+    assert_eq!(border.unfocused_width(&gaps(8.0)), Some(4.0));
+
+    border.unfocused = false;
+    assert_eq!(border.unfocused_width(&gaps(20.0)), None);
+}
+
+#[test]
+fn border_config_round_trip() {
+    let mut doc = ConfigDocument::default();
+    doc.update(|source| {
+        source.settings.ui.border.width = 4.0;
+        source.settings.ui.border.start_color = "#112233".to_string();
+        source.settings.ui.border.end_color = "#44556677".to_string();
+        source.settings.ui.border.unfocused = true;
+        source.settings.ui.border.unfocused_color = "#8899aa80".to_string();
+    })
+    .unwrap();
+    let parsed = Config::parse_validated(&doc.to_string()).unwrap();
+    assert_eq!(parsed.settings.ui.border.width, 4.0);
+    assert_eq!(parsed.settings.ui.border.start_color, "#112233");
+    assert_eq!(parsed.settings.ui.border.end_color, "#44556677");
+    assert!(parsed.settings.ui.border.unfocused);
+    assert_eq!(parsed.settings.ui.border.unfocused_color, "#8899aa80");
+}

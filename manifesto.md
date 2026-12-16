@@ -1,3 +1,4 @@
+<!-- Modified in the Hajarat/rift fork, December 2026: focus borders are built into the app. -->
 ## values
 rift has a few core values that it strives to uphold:
 - performance:
@@ -7,7 +8,7 @@ i want rift to be easy to use and configure. this means that there should be min
 - stability:
 breaking changes must be avoided as much as possible. any breaking change must be a semver major release and a migration path (automatic hopefully) should be provided.
 - simplicity:
-as rift has grown, it has inevitably taken on more features and complexity. however, rift's goal is not to be a catch all and rather just a wheels attached, performant solution to window manager/tiling on macos. this means ui components like borders will never be a builtin part of rift and will always be another installation. scope should be kept to a minimum.
+as rift has grown, it has inevitably taken on more features and complexity. however, rift's goal is not to be a catch all and rather just a wheels attached, performant solution to window manager/tiling on macos. scope should be kept to a minimum.
 
 ## non values
 - use native macos spaces:

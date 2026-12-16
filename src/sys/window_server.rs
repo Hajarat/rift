@@ -545,6 +545,36 @@ pub fn window_ordered_in(id: WindowServerId) -> Option<bool> {
 
 pub fn window_is_ordered_in(id: WindowServerId) -> bool { window_ordered_in(id).unwrap_or(false) }
 
+/// Live WindowServer properties read by the overlay right before placing a ring.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LiveWindowInfo {
+    pub bounds: CGRect,
+    pub level: i32,
+    pub alpha: f32,
+    pub ordered_in: bool,
+    /// Window corner radius when macOS exposes it; `None` selects fallback corners.
+    pub corner_radius: Option<f64>,
+}
+
+/// Reads the window's live WindowServer frame, level, opacity, and ordered-in state.
+/// Returns `None` if WindowServer no longer knows the window.
+pub fn live_window_info(id: WindowServerId) -> Option<LiveWindowInfo> {
+    let query = WindowIterator::new(&[id])?;
+    query.advance()?;
+    if query.window_id() != id.as_u32() {
+        return None;
+    }
+    Some(LiveWindowInfo {
+        bounds: query.bounds(),
+        level: query.level(),
+        alpha: query.alpha(),
+        ordered_in: window_is_ordered_in(id),
+        // SLSWindowIteratorGetCornerRadii's return type is unsettled; use fallback corners
+        // until hardware probe output confirms it.
+        corner_radius: None,
+    })
+}
+
 /// WindowServer's front-to-back order, including parked windows.
 /// Used only when rebuilding a spatial inventory, never during camera motion.
 pub(crate) fn stacking_order() -> Vec<WindowServerId> {

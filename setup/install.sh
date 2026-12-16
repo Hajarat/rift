@@ -1,5 +1,5 @@
 #!/bin/bash
-# Links this folder's files to where Rift, Hammerspoon and Borders look for them, and builds
+# Links this folder's files to where Rift and Hammerspoon look for them, and builds
 # the two Swift helpers. Safe to run again. Anything in the way is moved to a backup folder.
 # It does not install or restart any app.
 set -euo pipefail
@@ -36,7 +36,14 @@ build() { # build <name>: compiled next to the link, only when the source has ch
 }
 
 for f in config.toml mouse.sh other-screen.sh; do link "rift/$f" "$HOME/.config/rift/$f"; done
-link borders/bordersrc "$HOME/.config/borders/bordersrc"
+if [ -L "$HOME/.config/borders/bordersrc" ]; then
+  case "$(readlink "$HOME/.config/borders/bordersrc" 2>/dev/null || true)" in
+    "$here"/*)
+      rm -f "$HOME/.config/borders/bordersrc"
+      echo "removed old link $HOME/.config/borders/bordersrc"
+      ;;
+  esac
+fi
 for f in "$here"/hammerspoon/*.lua; do link "hammerspoon/${f##*/}" "$HOME/.hammerspoon/${f##*/}"; done
 for h in trackswipe miclevel; do
   link "hammerspoon/$h/$h.swift" "$HOME/.hammerspoon/$h/$h.swift"
@@ -45,6 +52,5 @@ done
 
 [ -d "$backup" ] && echo "previous files kept in $backup"
 [ -d /Applications/Hammerspoon.app ] || echo "note: Hammerspoon is not installed"
-command -v borders > /dev/null || [ -x /opt/homebrew/bin/borders ] || echo "note: Borders is not installed"
 [ -x "$HOME/.local/bin/rift-cli" ] || echo "note: rift-cli is missing. Take it from the same rift-fork-arm64 artifact as your Rift.app (fork-build workflow) and put it at ~/.local/bin/rift-cli"
 echo "done. Reload Hammerspoon to pick up script changes; Rift reloads its config by itself."

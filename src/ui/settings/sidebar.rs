@@ -28,9 +28,10 @@ impl SettingsSidebar {
                     Category::Workspaces => SettingsBadge::Violet,
                     Category::Rules => SettingsBadge::Brown,
                     Category::Keyboard | Category::Mouse => SettingsBadge::Slate,
-                    Category::MenuBar | Category::Overview | Category::StackTabs => {
-                        SettingsBadge::Teal
-                    }
+                    Category::MenuBar
+                    | Category::Overview
+                    | Category::StackTabs
+                    | Category::Border => SettingsBadge::Teal,
                 },
                 starts_group: matches!(
                     id,

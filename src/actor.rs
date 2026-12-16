@@ -1,3 +1,4 @@
+// Modified in the Hajarat/rift fork, December 2026: overlay actor module.
 use tokio::sync::mpsc::error::SendError;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tracing::Span;
@@ -12,6 +13,7 @@ pub mod menu_bar;
 pub mod mission_control;
 pub mod mission_control_observer;
 pub mod notification_center;
+pub mod overlay;
 pub mod process;
 pub mod reactor;
 pub mod spaces;

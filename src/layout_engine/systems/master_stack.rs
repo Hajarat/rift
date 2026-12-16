@@ -1,3 +1,4 @@
+// Modified in the Hajarat/rift fork, December 2026: distinguish screen fullscreen from fullscreen within gaps.
 use std::borrow::Cow;
 
 use nix::libc::pid_t;
@@ -501,6 +502,10 @@ impl LayoutSystem for MasterStackLayoutSystem {
 
     fn has_any_fullscreen_node(&self, layout: LayoutId) -> bool {
         self.tiles.has_any_fullscreen_node(layout)
+    }
+
+    fn has_any_screen_fullscreen_node(&self, layout: LayoutId) -> bool {
+        self.tiles.has_any_screen_fullscreen_node(layout)
     }
 
     fn remove_layout(&mut self, layout: LayoutId) { self.tiles.remove_layout(layout); }
