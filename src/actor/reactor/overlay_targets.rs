@@ -154,7 +154,7 @@ mod tests {
     use crate::actor::overlay;
     use crate::actor::reactor::testing::{Apps, make_windows, space_state_event};
     use crate::actor::reactor::{Command, Event};
-    use crate::layout_engine::{Direction, LayoutCommand, LayoutEngine};
+    use crate::layout_engine::{Direction, LayoutCommand, LayoutEngine, LayoutEvent};
     use crate::sys::screen::ScreenInfo;
 
     fn screen(id: u32, x: f64, uuid: &str, space: Option<SpaceId>) -> ScreenInfo {
@@ -217,9 +217,9 @@ mod tests {
         assert!(unfocused_ids.contains(&w2) && unfocused_ids.contains(&w3));
 
         // Stack w1 with its right neighbor so one window is hidden inside the stack.
-        reactor.handle_event(Event::Command(Command::Layout(LayoutCommand::JoinWindow(
-            Direction::Right,
-        ))));
+        reactor.handle_test_layout_event(LayoutEvent::WindowFocused(space, WindowId::new(1, 1)));
+        reactor.handle_test_layout_command(LayoutCommand::JoinWindow(Direction::Right));
+        apps.simulate_until_quiet(&mut reactor);
         let targets = reactor.compute_overlay_targets();
         assert_eq!(
             targets.rings.len(),
