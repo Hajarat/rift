@@ -153,8 +153,8 @@ mod tests {
     use crate::actor::drag::{DragKind, DragScene, DragSource};
     use crate::actor::overlay;
     use crate::actor::reactor::testing::{Apps, make_windows, space_state_event};
-    use crate::actor::reactor::{Command, Event, LayoutCommand};
-    use crate::layout_engine::LayoutEngine;
+    use crate::actor::reactor::{Command, Event};
+    use crate::layout_engine::{LayoutCommand, LayoutEngine};
     use crate::sys::screen::ScreenInfo;
 
     fn screen(id: u32, x: f64, uuid: &str, space: Option<SpaceId>) -> ScreenInfo {
@@ -277,7 +277,7 @@ mod tests {
         state.authoritative = true;
         state.membership_complete = true;
         state.screens = vec![screen(1, 0.0, "uuid-1", Some(space))];
-        state.active_spaces = vec![space];
+        state.active_spaces.insert(space);
         reactor.handle_event(Event::SpaceStateChanged(state));
         reactor.handle_event(Event::ApplicationGloballyActivated(1));
         reactor.handle_events(apps.make_app_with_opts(
@@ -303,11 +303,14 @@ mod tests {
 
         // Move drag hides the dragged window's ring; resize drag keeps it.
         let wid = WindowId::new(1, 1);
+        let frame = CGRect::new(CGPoint::ZERO, CGSize::new(500.0, 400.0));
         let source = DragSource {
             window: wid,
-            space,
-            frame: CGRect::new(CGPoint::ZERO, CGSize::new(500.0, 400.0)),
-            floating: false,
+            origin_frame: frame,
+            last_frame: frame,
+            origin_space: Some(space),
+            current_space: Some(space),
+            tiled: true,
         };
         reactor.drag_manager.actor.begin_native(source, DragScene::default());
         assert_eq!(reactor.drag_manager.actor.kind(), Some(DragKind::NativeMove));
