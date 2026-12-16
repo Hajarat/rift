@@ -29,6 +29,11 @@ check() {
   elif [ -f "$rc" ]; then
     actual=file
   fi
+  if [ ! "$HOME/.config/rift/config.toml" -ef "$setup/rift/config.toml" ]; then
+    echo "$name: config link does not resolve to this checkout" >&2
+    ls -l "$HOME/.config/rift/config.toml" >&2
+    failed=1
+  fi
   echo "$name: expected $expected, got $actual"
   if [ "$expected" != "$actual" ]; then failed=1; fi
   [ -f "$other" ]
@@ -105,7 +110,6 @@ check newline-alias-back-to-checkout removed "$installer"
 ln -s "$setup/install.sh" "$fixture/elsewhere/setup/run"
 ln -s "$other" "$rc"
 check script-symlink link "$fixture/elsewhere/setup/run"
-[ "$HOME/.config/rift/config.toml" -ef "$setup/rift/config.toml" ] || failed=1
 
 # A missing component followed by .. has no physical parent to verify.
 ln -s "$setup/missing/../bordersrc" "$rc"
@@ -116,5 +120,4 @@ config="$HOME/.config/rift/config.toml"
 rm "$config"
 ln -s "$setup/rift/config.toml"$'\n' "$config"
 check config-link-with-newline removed
-[ "$config" -ef "$setup/rift/config.toml" ] || failed=1
 exit "$failed"

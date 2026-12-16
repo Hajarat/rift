@@ -10,7 +10,9 @@ backup="$HOME/.local/state/rift-setup/backup-$(date +%Y%m%d-%H%M%S)"
 link() { # link <file in setup/> <where the app looks>
   local from="$here/$1" to="$2"
   [ -f "$from" ] || { echo "missing $from" >&2; exit 1; }
-  if [ -L "$to" ] && [ "$(readlink "$to" && printf .)" = "$from"$'\n.' ]; then return; fi
+  if [ -L "$to" ] && perl -e 'exit((readlink($ARGV[0]) // "") eq $ARGV[1] ? 0 : 1)' -- "$to" "$from"; then
+    return
+  fi
   mkdir -p "$(dirname "$to")"
   if [ -e "$to" ] || [ -L "$to" ]; then
     mkdir -p "$backup/$(dirname "$1")"
