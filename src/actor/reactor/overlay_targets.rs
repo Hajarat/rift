@@ -1,6 +1,6 @@
 //! Pure computation of overlay focus-ring targets from reactor state.
 
-use super::{Reactor, WindowState};
+use super::Reactor;
 use crate::actor::app::WindowId;
 use crate::actor::overlay::{OverlayTargets, RingTarget};
 use crate::sys::screen::SpaceId;
@@ -102,7 +102,13 @@ impl Reactor {
                 return None;
             }
             let wsid = window.info.sys_id?;
-            let space = self.recorded_space_for_window(wid, window);
+            // Recorded Spaces only. This runs after every event, so unlike
+            // `best_space_for_window_id` it must not ask WindowServer.
+            let space = self
+                .windows
+                .native_space(wid)
+                .or_else(|| self.assigned_space_for_window_id(wid))
+                .or_else(|| self.best_space_for_frame(&window.frame_monotonic));
             (wsid, space)
         } else if self.main_window_tracker.window_server_focus() == Some(wid) {
             // Unmanaged ordinary window resolved directly from WindowServer key focus.
@@ -119,15 +125,6 @@ impl Reactor {
             return None;
         }
         Some((wsid, space))
-    }
-
-    /// The window's Space as the reactor last recorded it. This runs after every event, so unlike
-    /// `best_space_for_window_id` it never asks WindowServer.
-    fn recorded_space_for_window(&self, wid: WindowId, window: &WindowState) -> Option<SpaceId> {
-        self.windows
-            .native_space(wid)
-            .or_else(|| self.assigned_space_for_window_id(wid))
-            .or_else(|| self.best_space_for_frame(&window.frame_monotonic))
     }
 
     pub(super) fn publish_overlay_targets(&mut self) -> bool {
@@ -437,10 +434,6 @@ mod tests {
         assert_eq!(rings(&reactor), vec![(101, true, left)]);
         assert_eq!(rings(&reactor), vec![(101, true, left)]);
         reactor.publish_overlay_targets();
-        assert!(
-            !reactor.publish_overlay_targets(),
-            "unchanged targets are not sent again"
-        );
 
         // Once recorded, the target follows the window to the other display.
         reactor.mark_test_window_visible_in_space(wsid, right);

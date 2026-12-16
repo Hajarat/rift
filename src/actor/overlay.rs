@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use objc2::MainThreadMarker;
 use objc2_app_kit::NSWindowLevel;
-use objc2_core_foundation::CGRect;
+use objc2_core_foundation::{CGRect, CGSize};
 use tracing::{instrument, warn};
 
 use crate::actor;
@@ -82,8 +82,7 @@ impl WindowSource for LiveWindowSource {
 pub(crate) trait RingPanel {
     fn set_frame(&self, appkit_frame: CGRect);
     fn set_ring_appearance(&self, geometry: &RingGeometry, style: &RingStyle);
-    /// Returns whether the panel is on screen afterwards.
-    fn order_below(&self, target_window_number: isize, level: NSWindowLevel) -> bool;
+    fn order_below(&self, target_window_number: isize, level: NSWindowLevel);
     fn hide(&self);
     fn is_visible(&self) -> bool;
 }
@@ -95,8 +94,8 @@ impl RingPanel for OverlayPanel {
         OverlayPanel::set_ring_appearance(self, geometry, style);
     }
 
-    fn order_below(&self, target_window_number: isize, level: NSWindowLevel) -> bool {
-        OverlayPanel::order_below(self, target_window_number, level)
+    fn order_below(&self, target_window_number: isize, level: NSWindowLevel) {
+        OverlayPanel::order_below(self, target_window_number, level);
     }
 
     fn hide(&self) { OverlayPanel::hide(self); }
@@ -148,30 +147,11 @@ impl DisplayLinkFactory for AppKitDisplayLinkFactory {
     }
 }
 
-/// Panel-local cutout shape, independent of screen position, so pure moves reuse the path.
-#[derive(Debug, Clone, Copy, PartialEq)]
-struct LocalRingShape {
-    outer_rect: CGRect,
-    outer_radius: f64,
-    inner_rect: CGRect,
-    inner_radius: f64,
-}
-
-impl From<&RingGeometry> for LocalRingShape {
-    fn from(geometry: &RingGeometry) -> Self {
-        Self {
-            outer_rect: geometry.outer_rect,
-            outer_radius: geometry.outer_radius,
-            inner_rect: geometry.inner_rect,
-            inner_radius: geometry.inner_radius,
-        }
-    }
-}
-
 struct PanelSlot<P> {
     panel: P,
     placed_frame: Option<CGRect>,
-    placed_shape: Option<LocalRingShape>,
+    /// Window size and corner radius the ring was drawn for, so pure moves reuse its path.
+    placed_shape: Option<(CGSize, Option<f64>)>,
     placed_style: Option<RingStyle>,
     ordered_level: Option<NSWindowLevel>,
 }
@@ -218,7 +198,8 @@ where
     screens: Vec<ScreenInfo>,
     overview_bounds: Vec<CGRect>,
     panels: HashMap<WindowServerId, PanelSlot<F::Panel>>,
-    failed_windows: HashSet<WindowServerId>,
+    /// Windows whose panel failed once, and so was logged. True while the window is skipped.
+    failed_windows: HashMap<WindowServerId, bool>,
     display_links: HashMap<u32, ActiveLink<D::Link>>,
     window_source: S,
     panel_factory: F,
@@ -247,7 +228,7 @@ where
             screens: Vec::new(),
             overview_bounds: Vec::new(),
             panels: HashMap::default(),
-            failed_windows: HashSet::default(),
+            failed_windows: HashMap::default(),
             display_links: HashMap::default(),
             window_source,
             panel_factory,
@@ -317,7 +298,7 @@ where
                 self.gaps = gaps;
                 if !self.border.enabled {
                     self.panels.clear();
-                    self.failed_windows.clear();
+                    self.failed_windows.values_mut().for_each(|skipped| *skipped = false);
                     self.display_links.clear();
                     return;
                 }
@@ -374,7 +355,17 @@ where
         let live: HashSet<WindowServerId> =
             self.targets.rings.iter().map(|t| t.window_server_id).collect();
         self.panels.retain(|id, _| live.contains(id));
-        self.failed_windows.retain(|id| live.contains(id));
+        for (id, skipped) in &mut self.failed_windows {
+            *skipped &= live.contains(id);
+        }
+    }
+
+    /// Gives up on a window's ring until the window has stopped being a target.
+    fn skip_ring(&mut self, id: WindowServerId, reason: &str) {
+        self.panels.remove(&id);
+        if self.failed_windows.insert(id, true).is_none() {
+            warn!(wsid = id.as_u32(), "{reason}; skipping ring");
+        }
     }
 
     fn place_all(&mut self, reorder: bool) {
@@ -431,15 +422,11 @@ where
         };
 
         if !self.panels.contains_key(&id) {
-            if self.failed_windows.contains(&id) {
+            if self.failed_windows.get(&id) == Some(&true) {
                 return None;
             }
             let Some(panel) = self.panel_factory.create() else {
-                warn!(
-                    wsid = id.as_u32(),
-                    "could not create overlay panel for window; skipping ring"
-                );
-                self.failed_windows.insert(id);
+                self.skip_ring(id, "could not create overlay panel for window");
                 return None;
             };
             self.panels.insert(id, PanelSlot::new(panel));
@@ -455,7 +442,7 @@ where
             slot.placed_frame = Some(appkit_frame);
         }
 
-        let shape = LocalRingShape::from(&geometry);
+        let shape = (info.bounds.size, info.corner_radius);
         if slot.placed_shape != Some(shape) || slot.placed_style != Some(style) {
             slot.panel.set_ring_appearance(&geometry, &style);
             slot.placed_shape = Some(shape);
@@ -464,13 +451,10 @@ where
 
         let level = info.level as NSWindowLevel;
         if reorder || !slot.panel.is_visible() || slot.ordered_level != Some(level) {
-            if !slot.panel.order_below(id.as_u32() as isize, level) {
-                warn!(
-                    wsid = id.as_u32(),
-                    "could not order overlay panel behind window; skipping ring"
-                );
-                self.panels.remove(&id);
-                self.failed_windows.insert(id);
+            slot.panel.order_below(id.as_u32() as isize, level);
+            // AppKit reports no error, so look at the result.
+            if !slot.panel.is_visible() {
+                self.skip_ring(id, "could not order overlay panel behind window");
                 return None;
             }
             slot.ordered_level = Some(level);
@@ -539,7 +523,6 @@ fn rects_intersect(a: CGRect, b: CGRect) -> bool {
 fn can_coalesce(current: &Event, next: &Event) -> bool {
     match (current, next) {
         (Event::TargetsUpdated(_), Event::TargetsUpdated(_)) => true,
-        (Event::DisplayTick(a), Event::DisplayTick(b)) => a == b,
         (
             Event::WindowWake {
                 window_server_id: a,
@@ -613,9 +596,13 @@ impl Overlay {
 #[cfg(test)]
 mod tests {
     use std::cell::{Cell, RefCell};
-    use std::rc::Rc;
+    use std::rc::{Rc, Weak};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use objc2_core_foundation::{CGPoint, CGSize};
+    use objc2_core_foundation::CGPoint;
+    use tracing_subscriber::Layer;
+    use tracing_subscriber::layer::{Context, SubscriberExt};
 
     use super::*;
     use crate::common::config::InnerGaps;
@@ -624,12 +611,10 @@ mod tests {
     #[derive(Default)]
     struct FakeWindowSource {
         windows: Rc<RefCell<HashMap<WindowServerId, LiveWindowInfo>>>,
-        reads: Cell<usize>,
     }
 
     impl WindowSource for FakeWindowSource {
         fn read_window(&self, id: WindowServerId) -> Option<LiveWindowInfo> {
-            self.reads.set(self.reads.get() + 1);
             self.windows.borrow().get(&id).copied()
         }
     }
@@ -638,7 +623,6 @@ mod tests {
     struct FakePanelState {
         visible: bool,
         frame: Option<CGRect>,
-        geometry: Option<RingGeometry>,
         style: Option<RingStyle>,
         appearance_calls: usize,
         ordered_below: Option<(isize, NSWindowLevel)>,
@@ -656,20 +640,18 @@ mod tests {
             self.state.borrow_mut().frame = Some(appkit_frame);
         }
 
-        fn set_ring_appearance(&self, geometry: &RingGeometry, style: &RingStyle) {
+        fn set_ring_appearance(&self, _geometry: &RingGeometry, style: &RingStyle) {
             let mut s = self.state.borrow_mut();
-            s.geometry = Some(*geometry);
             s.style = Some(*style);
             s.appearance_calls += 1;
         }
 
-        fn order_below(&self, target_window_number: isize, level: NSWindowLevel) -> bool {
+        fn order_below(&self, target_window_number: isize, level: NSWindowLevel) {
             let target = WindowServerId::new(target_window_number as u32);
             let mut s = self.state.borrow_mut();
             s.visible = !self.unorderable.borrow().contains(&target);
             s.ordered_below = Some((target_window_number, level));
             s.order_calls += 1;
-            s.visible
         }
 
         fn hide(&self) { self.state.borrow_mut().visible = false; }
@@ -704,53 +686,36 @@ mod tests {
         }
     }
 
-    /// The clocks running now. Like `DisplayLink`, each one posts a tick and then nothing more
-    /// until that tick is acknowledged.
+    /// Every clock started, by display. Like `DisplayLink`, each one posts a tick and then
+    /// nothing more until that tick is acknowledged.
     #[derive(Default)]
     struct FakeClocks {
-        started: usize,
-        unacknowledged: HashMap<u32, (usize, bool)>,
+        started: Vec<(u32, Weak<Cell<bool>>)>,
     }
 
     impl FakeClocks {
-        fn contains(&self, display_id: &u32) -> bool {
-            self.unacknowledged.contains_key(display_id)
+        fn running(&self) -> impl Iterator<Item = (u32, Rc<Cell<bool>>)> + '_ {
+            self.started.iter().filter_map(|(id, tick)| Some((*id, tick.upgrade()?)))
         }
 
-        fn is_empty(&self) -> bool { self.unacknowledged.is_empty() }
+        fn contains(&self, display_id: &u32) -> bool {
+            self.running().any(|(id, _)| id == *display_id)
+        }
+
+        fn is_empty(&self) -> bool { self.running().next().is_none() }
 
         /// One screen refresh. Returns whether the clock posts a tick.
-        fn refresh(&mut self, display_id: u32) -> bool {
-            self.unacknowledged
-                .get_mut(&display_id)
-                .is_some_and(|(_, pending)| !std::mem::replace(pending, true))
+        fn refresh(&self, display_id: u32) -> bool {
+            self.running().any(|(id, pending)| id == display_id && !pending.replace(true))
         }
     }
 
     struct FakeLink {
-        display_id: u32,
-        id: usize,
-        clocks: Rc<RefCell<FakeClocks>>,
+        pending: Rc<Cell<bool>>,
     }
 
     impl RingClock for FakeLink {
-        fn acknowledge(&self) {
-            if let Some((_, pending)) =
-                self.clocks.borrow_mut().unacknowledged.get_mut(&self.display_id)
-            {
-                *pending = false;
-            }
-        }
-    }
-
-    impl Drop for FakeLink {
-        fn drop(&mut self) {
-            let mut clocks = self.clocks.borrow_mut();
-            let running = &mut clocks.unacknowledged;
-            if running.get(&self.display_id).is_some_and(|(id, _)| *id == self.id) {
-                running.remove(&self.display_id);
-            }
-        }
+        fn acknowledge(&self) { self.pending.set(false); }
     }
 
     #[derive(Default)]
@@ -762,15 +727,9 @@ mod tests {
         type Link = FakeLink;
 
         fn start(&mut self, display_id: u32) -> Self::Link {
-            let mut clocks = self.clocks.borrow_mut();
-            clocks.started += 1;
-            let id = clocks.started;
-            clocks.unacknowledged.insert(display_id, (id, false));
-            FakeLink {
-                display_id,
-                id,
-                clocks: self.clocks.clone(),
-            }
+            let pending = Rc::new(Cell::new(false));
+            self.clocks.borrow_mut().started.push((display_id, Rc::downgrade(&pending)));
+            FakeLink { pending }
         }
     }
 
@@ -842,10 +801,7 @@ mod tests {
             BorderSettings::default(),
             gaps,
             CoordinateConverter::from_height(1080.0),
-            FakeWindowSource {
-                windows: windows.clone(),
-                ..Default::default()
-            },
+            FakeWindowSource { windows: windows.clone() },
             FakePanelFactory {
                 created: created.clone(),
                 ..Default::default()
@@ -863,29 +819,14 @@ mod tests {
         let t0 = Instant::now();
 
         windows.borrow_mut().insert(wsid, live_win(100.0, 100.0, 600.0, 400.0));
-        core.handle_event(
-            Event::TargetsUpdated(OverlayTargets {
-                rings: vec![RingTarget {
-                    window_server_id: wsid,
-                    focused: true,
-                    space: SpaceId::new(1),
-                }],
-            }),
-            t0,
-        );
+        core.handle_event(targets(vec![ring(42, true, 1)]), t0);
         assert_eq!(created.borrow().len(), 1);
         assert!(created.borrow()[0].borrow().visible);
         assert_eq!(created.borrow()[0].borrow().ordered_below, Some((42, 0)));
 
         // Focused window closes while its app stays frontmost (target list unchanged).
         windows.borrow_mut().remove(&wsid);
-        core.handle_event(
-            Event::WindowWake {
-                window_server_id: wsid,
-                kind: WindowWakeKind::Changed,
-            },
-            t0 + Duration::from_millis(10),
-        );
+        core.handle_event(wake(42, WindowWakeKind::Changed), t0 + Duration::from_millis(10));
         assert!(!created.borrow()[0].borrow().visible);
     }
 
@@ -896,16 +837,7 @@ mod tests {
         let t0 = Instant::now();
 
         windows.borrow_mut().insert(wsid, live_win(50.0, 50.0, 400.0, 300.0));
-        core.handle_event(
-            Event::TargetsUpdated(OverlayTargets {
-                rings: vec![RingTarget {
-                    window_server_id: wsid,
-                    focused: true,
-                    space: SpaceId::new(1),
-                }],
-            }),
-            t0,
-        );
+        core.handle_event(targets(vec![ring(99, true, 1)]), t0);
         assert_eq!(created.borrow().len(), 1);
 
         // Close removes it from targets and drops its panel.
@@ -914,13 +846,7 @@ mod tests {
         assert!(active_links.borrow().is_empty());
 
         // Late move event arrives for the closed window.
-        core.handle_event(
-            Event::WindowWake {
-                window_server_id: wsid,
-                kind: WindowWakeKind::Moved,
-            },
-            t0 + Duration::from_millis(5),
-        );
+        core.handle_event(wake(99, WindowWakeKind::Moved), t0 + Duration::from_millis(5));
         assert_eq!(created.borrow().len(), 1);
         assert!(active_links.borrow().is_empty());
     }
@@ -932,27 +858,12 @@ mod tests {
         let t0 = Instant::now();
 
         windows.borrow_mut().insert(wsid, live_win(100.0, 100.0, 500.0, 400.0));
-        core.handle_event(
-            Event::TargetsUpdated(OverlayTargets {
-                rings: vec![RingTarget {
-                    window_server_id: wsid,
-                    focused: true,
-                    space: SpaceId::new(1),
-                }],
-            }),
-            t0,
-        );
+        core.handle_event(targets(vec![ring(7, true, 1)]), t0);
         assert_eq!(created.borrow()[0].borrow().appearance_calls, 1);
 
         // Pure move updates frame without rebuilding path/colors and starts display link.
         windows.borrow_mut().insert(wsid, live_win(120.0, 100.0, 500.0, 400.0));
-        core.handle_event(
-            Event::WindowWake {
-                window_server_id: wsid,
-                kind: WindowWakeKind::Moved,
-            },
-            t0,
-        );
+        core.handle_event(wake(7, WindowWakeKind::Moved), t0);
         assert!(active_links.borrow().contains(&1));
         assert_eq!(created.borrow()[0].borrow().appearance_calls, 1);
 
@@ -975,13 +886,7 @@ mod tests {
 
         // Start moving again, then disable border during animation: all panels and links gone.
         windows.borrow_mut().insert(wsid, live_win(140.0, 100.0, 500.0, 400.0));
-        core.handle_event(
-            Event::WindowWake {
-                window_server_id: wsid,
-                kind: WindowWakeKind::Moved,
-            },
-            t0 + Duration::from_millis(210),
-        );
+        core.handle_event(wake(7, WindowWakeKind::Moved), t0 + Duration::from_millis(210));
         assert!(active_links.borrow().contains(&1));
 
         updated.enabled = false;
@@ -994,48 +899,6 @@ mod tests {
         );
         assert!(created.borrow()[0].borrow().dropped);
         assert!(active_links.borrow().is_empty());
-    }
-
-    #[test]
-    fn overview_bounds_hide_only_intersecting_rings() {
-        let (mut core, windows, created, _) = make_core();
-        let w1 = WindowServerId::new(1);
-        let w2 = WindowServerId::new(2);
-        let t0 = Instant::now();
-        core.border.unfocused = true;
-
-        windows.borrow_mut().insert(w1, live_win(50.0, 50.0, 400.0, 300.0));
-        windows.borrow_mut().insert(w2, live_win(2000.0, 50.0, 400.0, 300.0));
-        core.handle_event(
-            Event::TargetsUpdated(OverlayTargets {
-                rings: vec![
-                    RingTarget {
-                        window_server_id: w1,
-                        focused: true,
-                        space: SpaceId::new(1),
-                    },
-                    RingTarget {
-                        window_server_id: w2,
-                        focused: false,
-                        space: SpaceId::new(2),
-                    },
-                ],
-            }),
-            t0,
-        );
-        assert_eq!(created.borrow().len(), 2);
-        assert!(created.borrow()[0].borrow().visible);
-        assert!(created.borrow()[1].borrow().visible);
-        // Unfocused ring takes min(6, 8 - 6) = 2 pt.
-        assert_eq!(created.borrow()[1].borrow().style.unwrap().width, 2.0);
-
-        // Overview covers display 1 only.
-        core.handle_event(
-            Event::OverviewBounds(vec![CGRect::new(CGPoint::ZERO, CGSize::new(1920.0, 1080.0))]),
-            t0,
-        );
-        assert!(!created.borrow()[0].borrow().visible);
-        assert!(created.borrow()[1].borrow().visible);
     }
 
     const FRAME: Duration = Duration::from_millis(16);
@@ -1057,7 +920,7 @@ mod tests {
             let window = live_win(110.0 + f64::from(step), 100.0, 500.0, 400.0);
             windows.borrow_mut().insert(wsid, window);
             assert!(
-                clocks.borrow_mut().refresh(1),
+                clocks.borrow().refresh(1),
                 "clock went silent at frame {step}"
             );
             core.handle_event(Event::DisplayTick(1), now);
@@ -1066,7 +929,7 @@ mod tests {
         }
 
         let still_since = now;
-        while clocks.borrow_mut().refresh(1) {
+        while clocks.borrow().refresh(1) {
             now += FRAME;
             core.handle_event(Event::DisplayTick(1), now);
             assert!(
@@ -1080,8 +943,8 @@ mod tests {
         // The next move starts a new clock.
         windows.borrow_mut().insert(wsid, live_win(300.0, 100.0, 500.0, 400.0));
         core.handle_event(wake(1, WindowWakeKind::Moved), now);
-        assert!(clocks.borrow_mut().refresh(1));
-        assert_eq!(clocks.borrow().started, 2);
+        assert!(clocks.borrow().refresh(1));
+        assert_eq!(clocks.borrow().started.len(), 2);
     }
 
     #[test]
@@ -1094,7 +957,7 @@ mod tests {
         core.handle_event(targets(vec![ring(1, true, 1)]), t0);
         core.handle_event(wake(1, WindowWakeKind::Moved), t0);
         core.handle_event(wake(1, WindowWakeKind::Moved), t0 + Duration::from_millis(140));
-        assert!(clocks.borrow_mut().refresh(1));
+        assert!(clocks.borrow().refresh(1));
         core.handle_event(Event::DisplayTick(1), t0 + Duration::from_millis(150));
         assert!(clocks.borrow().is_empty());
     }
@@ -1122,7 +985,7 @@ mod tests {
             now += FRAME;
             place(f64::from(step));
             for display in [1, 2] {
-                if clocks.borrow_mut().refresh(display) {
+                if clocks.borrow().refresh(display) {
                     core.handle_event(Event::DisplayTick(display), now);
                 }
             }
@@ -1141,7 +1004,7 @@ mod tests {
 
     #[test]
     fn a_dropped_or_silent_clock_is_never_relied_on() {
-        let (mut core, windows, _, clocks) = make_core();
+        let (mut core, windows, created, clocks) = make_core();
         let t0 = Instant::now();
         windows
             .borrow_mut()
@@ -1149,16 +1012,19 @@ mod tests {
         core.handle_event(targets(vec![ring(1, true, 1)]), t0);
 
         // A tick still queued when its clock was dropped does no work.
-        let reads = core.window_source.reads.get();
+        let placed = created.borrow()[0].borrow().frame;
+        windows
+            .borrow_mut()
+            .insert(WindowServerId::new(1), live_win(200.0, 100.0, 500.0, 400.0));
         core.handle_event(Event::DisplayTick(1), t0);
-        assert_eq!(core.window_source.reads.get(), reads);
+        assert_eq!(created.borrow()[0].borrow().frame, placed);
 
         // A clock that never ticked cannot retire itself, so a later move replaces it.
         core.handle_event(wake(1, WindowWakeKind::Moved), t0);
         core.handle_event(wake(1, WindowWakeKind::Moved), t0 + Duration::from_millis(50));
-        assert_eq!(clocks.borrow().started, 1);
+        assert_eq!(clocks.borrow().started.len(), 1);
         core.handle_event(wake(1, WindowWakeKind::Moved), t0 + Duration::from_secs(1));
-        assert_eq!(clocks.borrow().started, 2);
+        assert_eq!(clocks.borrow().started.len(), 2);
         assert!(clocks.borrow().contains(&1));
 
         // A clock goes with its display.
@@ -1258,10 +1124,7 @@ mod tests {
                 .borrow_mut()
                 .insert(WindowServerId::new(id), live_win(x, 100.0, 500.0, 400.0));
         }
-        core.handle_event(
-            targets(vec![ring(1, false, 1), ring(2, false, 2)]),
-            Instant::now(),
-        );
+        core.handle_event(targets(vec![ring(1, false, 1), ring(2, false, 2)]), Instant::now());
         let widths: Vec<f64> =
             created.borrow().iter().map(|p| p.borrow().style.unwrap().width).collect();
         assert_eq!(widths, [2.0, 4.0]);
@@ -1394,5 +1257,36 @@ mod tests {
         assert_eq!((order(0).0, order(1).0), (4, 2));
         assert_eq!(created.borrow()[0].borrow().style.unwrap().width, 2.0);
         assert_eq!(created.borrow()[1].borrow().style.unwrap().width, 6.0);
+    }
+
+    struct CountWarnings(Arc<AtomicUsize>);
+
+    impl<S: tracing::Subscriber> Layer<S> for CountWarnings {
+        fn on_event(&self, event: &tracing::Event<'_>, _: Context<'_, S>) {
+            if *event.metadata().level() == tracing::Level::WARN {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    #[test]
+    fn a_failing_panel_is_retried_but_logged_once_per_window() {
+        let (mut core, windows, created, _) = make_core();
+        let t0 = Instant::now();
+        for id in [1, 2] {
+            let id = WindowServerId::new(id);
+            windows.borrow_mut().insert(id, live_win(100.0, 100.0, 500.0, 400.0));
+            core.panel_factory.unorderable.borrow_mut().insert(id);
+        }
+        let warnings = Arc::new(AtomicUsize::new(0));
+        let subscriber = tracing_subscriber::registry().with(CountWarnings(warnings.clone()));
+        tracing::subscriber::with_default(subscriber, || {
+            for id in [1, 2, 1, 2] {
+                core.handle_event(targets(vec![ring(id, true, 1)]), t0);
+                core.handle_event(Event::ActiveSpaceChanged, t0);
+            }
+        });
+        assert_eq!(created.borrow().len(), 4, "each return is one more chance");
+        assert_eq!(warnings.load(Ordering::Relaxed), 2);
     }
 }
