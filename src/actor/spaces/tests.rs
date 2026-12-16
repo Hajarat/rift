@@ -1,3 +1,4 @@
+// Modified in the Hajarat/rift fork, December 2026: cover overlay Space changes.
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 
 use super::*;

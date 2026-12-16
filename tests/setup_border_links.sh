@@ -23,7 +23,7 @@ printf 'independent config\n' > "$other"
 failed=0
 check() {
   local name="$1" expected="$2" actual=removed
-  bash "$setup/install.sh" > /dev/null
+  bash "${3:-$setup/install.sh}" > /dev/null
   if [ -L "$rc" ]; then
     actual=link
   elif [ -f "$rc" ]; then
@@ -65,4 +65,56 @@ ln -s "$fixture/checkout-two/setup/borders/bordersrc" "$rc"
 check similarly-named-checkout link
 ln -s bordersrc "$rc"
 check link-to-itself link
+
+# A custom HOME can itself be an alias, as can the path used to invoke setup.
+ln -s home "$fixture/custom home"
+export HOME="$fixture/custom home"
+rc="$HOME/.config/borders/bordersrc"
+ln -s ../../../alias/setup/borders/bordersrc "$rc"
+check aliased-home-and-checkout removed "$fixture/alias/setup/install.sh"
+ln -s ../../../elsewhere/bordersrc "$rc"
+[ "$rc" -ef "$other" ]
+check aliased-home-external link "$fixture/alias/setup/install.sh"
+
+# A symlink target may end in a newline. This directory is a sibling, not the checkout.
+separate="$fixture/checkout"$'\n'
+mkdir "$separate"
+cp "$other" "$separate/bordersrc"
+ln -s "$separate" "$fixture/dotfiles"
+ln -s "$fixture/dotfiles/bordersrc" "$rc"
+[ "$rc" -ef "$separate/bordersrc" ]
+check external-directory-with-trailing-newline link
+
+# The kernel follows the alias before resolving .., even with a second setup next door.
+cp -R setup "$fixture/elsewhere/"
+ln -s "$setup" "$fixture/elsewhere/current"
+installer="$fixture/elsewhere/current/../setup/install.sh"
+[ "$installer" -ef "$setup/install.sh" ]
+[ ! "$installer" -ef "$fixture/elsewhere/setup/install.sh" ]
+ln -s "$other" "$rc"
+[ "$rc" -ef "$other" ]
+check external-link-via-aliased-installer link "$installer"
+# A newline on the final component is significant too, in either direction.
+ln -s "$separate" "$rc"
+check newline-on-final-target link
+ln -s "$setup/borders/bordersrc" "$separate/legacy"
+ln -s "$fixture/dotfiles/legacy" "$rc"
+check newline-alias-back-to-checkout removed "$installer"
+
+# A link to the script itself must not make its parent the checkout.
+ln -s "$setup/install.sh" "$fixture/elsewhere/setup/run"
+ln -s "$other" "$rc"
+check script-symlink link "$fixture/elsewhere/setup/run"
+[ "$HOME/.config/rift/config.toml" -ef "$setup/rift/config.toml" ] || failed=1
+
+# A missing component followed by .. has no physical parent to verify.
+ln -s "$setup/missing/../bordersrc" "$rc"
+check ambiguous-parent link
+
+# The installer must not mistake a different config link for the current one either.
+config="$HOME/.config/rift/config.toml"
+rm "$config"
+ln -s "$setup/rift/config.toml"$'\n' "$config"
+check config-link-with-newline removed
+[ "$config" -ef "$setup/rift/config.toml" ] || failed=1
 exit "$failed"
