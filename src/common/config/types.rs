@@ -927,7 +927,9 @@ impl BorderSettings {
 
     pub fn end_rgba(&self) -> RgbaColor { parse_or_default(&self.end_color, "#dc41e3") }
 
-    pub fn unfocused_rgba(&self) -> RgbaColor { parse_or_default(&self.unfocused_color, "#7d889473") }
+    pub fn unfocused_rgba(&self) -> RgbaColor {
+        parse_or_default(&self.unfocused_color, "#7d889473")
+    }
 
     /// Unfocused ring width from the display's effective inner gaps.
     /// Returns `None` when less than 1 point remains so rings never overlap.

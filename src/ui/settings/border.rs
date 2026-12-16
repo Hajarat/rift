@@ -14,16 +14,23 @@ use super::{FormBuilder, Model, Page};
 use crate::common::config::{BorderSettings, ConfigSchema, format_hex_color};
 use crate::sys::border_controls::{BorderPreviewControl, ColorWellControl};
 
-impl NativeView for ColorWellControl {
-    fn ns_view(&self) -> &NSView { self.view() }
+struct ColorWell(ColorWellControl);
+
+impl NativeView for ColorWell {
+    fn ns_view(&self) -> &NSView { self.0.view() }
 }
 
-impl NativeView for BorderPreviewControl {
-    fn ns_view(&self) -> &NSView { self.view() }
+struct BorderPreview(BorderPreviewControl);
+
+impl NativeView for BorderPreview {
+    fn ns_view(&self) -> &NSView { self.0.view() }
 }
 
-fn color_well(ui: &Ui, on_change: impl Fn(crate::common::config::RgbaColor) + 'static) -> Rc<ColorWellControl> {
-    let well = Rc::new(ColorWellControl::new(ui.mtm(), on_change));
+fn color_well(
+    ui: &Ui,
+    on_change: impl Fn(crate::common::config::RgbaColor) + 'static,
+) -> Rc<ColorWell> {
+    let well = Rc::new(ColorWell(ColorWellControl::new(ui.mtm(), on_change)));
     well.width(54.0);
     well.height(22.0);
     well
@@ -41,18 +48,18 @@ pub(super) fn page(ui: Ui, model: &Rc<Model>) -> Page {
     let mut f = FormBuilder::new(ui, model);
     f.tooltips = true;
 
-    let preview = Rc::new(BorderPreviewControl::new(ui.mtm()));
+    let preview = Rc::new(BorderPreview(BorderPreviewControl::new(ui.mtm())));
     preview.height(140.0);
     preview.accessibility_label("Border preview showing focused and unfocused windows");
     f.sync_when(
         &preview,
         |s| (s.settings.ui.border.clone(), s.settings.layout.gaps.clone()),
-        |view, (border, gaps)| view.update(border, gaps),
+        |view, (border, gaps)| view.0.update(border, gaps),
     );
     let weak_preview = Rc::downgrade(&preview);
     f.live_preview = Some(Rc::new(move |source| {
         if let Some(preview) = weak_preview.upgrade() {
-            preview.update(&source.settings.ui.border, &source.settings.layout.gaps);
+            preview.0.update(&source.settings.ui.border, &source.settings.layout.gaps);
         }
     }));
 
@@ -67,7 +74,9 @@ pub(super) fn page(ui: Ui, model: &Rc<Model>) -> Page {
         "Width",
         1.0,
         false,
-        Some(Rc::new(|_| (BorderSettings::MIN_WIDTH, BorderSettings::MAX_WIDTH))),
+        Some(Rc::new(|_| {
+            (BorderSettings::MIN_WIDTH, BorderSettings::MAX_WIDTH)
+        })),
         |s| s.settings.ui.border.width,
         |s, v| s.settings.ui.border.width = v,
     );
@@ -104,16 +113,16 @@ pub(super) fn page(ui: Ui, model: &Rc<Model>) -> Page {
         &start_well,
         |s| (s.settings.ui.border.enabled, s.settings.ui.border.start_rgba()),
         |well, (enabled, color)| {
-            well.set_enabled(*enabled);
-            well.set_color(*color);
+            well.0.set_enabled(*enabled);
+            well.0.set_color(*color);
         },
     );
     f.sync_when(
         &end_well,
         |s| (s.settings.ui.border.enabled, s.settings.ui.border.end_rgba()),
         |well, (enabled, color)| {
-            well.set_enabled(*enabled);
-            well.set_color(*color);
+            well.0.set_enabled(*enabled);
+            well.0.set_color(*color);
         },
     );
     let colors_control = HStack::new(&ui).spacing(10.0).push(start_well).push(end_well);
@@ -148,8 +157,8 @@ pub(super) fn page(ui: Ui, model: &Rc<Model>) -> Page {
             )
         },
         |well, (enabled, color)| {
-            well.set_enabled(*enabled);
-            well.set_color(*color);
+            well.0.set_enabled(*enabled);
+            well.0.set_color(*color);
         },
     );
     let unfocused_row = f.row("Other windows’ colour", unfocused_well, unfocused_message);

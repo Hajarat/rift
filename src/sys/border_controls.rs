@@ -46,9 +46,8 @@ pub struct ColorWellControl {
 
 impl ColorWellControl {
     pub fn new(mtm: MainThreadMarker, on_change: impl Fn(RgbaColor) + 'static) -> Self {
-        let allocated = ColorWellTarget::alloc(mtm).set_ivars(ColorWellTargetIvars {
-            on_change: Box::new(on_change),
-        });
+        let allocated = ColorWellTarget::alloc(mtm)
+            .set_ivars(ColorWellTargetIvars { on_change: Box::new(on_change) });
         // SAFETY: `allocated` is a freshly allocated `NSObject` subclass on the main thread.
         let target: Retained<ColorWellTarget> = unsafe { msg_send![super(allocated), init] };
 
@@ -140,7 +139,8 @@ impl BorderPreviewView {
         let win_h = (bounds.size.height - 2.0 * pad).max(40.0);
 
         let left_win = CGRect::new(CGPoint::new(pad, pad), CGSize::new(win_w, win_h));
-        let right_win = CGRect::new(CGPoint::new(pad + win_w + gap, pad), CGSize::new(win_w, win_h));
+        let right_win =
+            CGRect::new(CGPoint::new(pad + win_w + gap, pad), CGSize::new(win_w, win_h));
         let win_radius = 8.0_f64.min(win_w / 4.0).min(win_h / 4.0);
         let bar_h = 16.0_f64.min(win_h / 3.0);
 
@@ -157,14 +157,29 @@ impl BorderPreviewView {
         let end_obj = unsafe { &*end_ptr };
         let gradient_colors = NSArray::from_slice(&[start_obj, end_obj]);
 
-        let unfocused_geom = border
-            .unfocused_width(&gaps.inner)
-            .and_then(|uw| RingGeometry::compute(right_win, (uw * 0.75).clamp(1.0, 10.0), Some(win_radius)));
+        let unfocused_geom = border.unfocused_width(&gaps.inner).and_then(|uw| {
+            RingGeometry::compute(right_win, (uw * 0.75).clamp(1.0, 10.0), Some(win_radius))
+        });
         let unfocused_color = make_cg_color(border.unfocused_rgba());
 
-        let backdrop_bg = make_cg_color(RgbaColor { r: 0.12, g: 0.14, b: 0.18, a: 1.0 });
-        let win_bg = make_cg_color(RgbaColor { r: 0.20, g: 0.23, b: 0.28, a: 1.0 });
-        let bar_bg = make_cg_color(RgbaColor { r: 0.26, g: 0.29, b: 0.35, a: 1.0 });
+        let backdrop_bg = make_cg_color(RgbaColor {
+            r: 0.12,
+            g: 0.14,
+            b: 0.18,
+            a: 1.0,
+        });
+        let win_bg = make_cg_color(RgbaColor {
+            r: 0.20,
+            g: 0.23,
+            b: 0.28,
+            a: 1.0,
+        });
+        let bar_bg = make_cg_color(RgbaColor {
+            r: 0.26,
+            g: 0.29,
+            b: 0.35,
+            a: 1.0,
+        });
 
         CATransaction::begin();
         CATransaction::setDisableActions(true);

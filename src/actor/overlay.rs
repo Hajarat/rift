@@ -193,8 +193,7 @@ struct ActiveLink<L> {
 pub(crate) struct OverlayCore<S, F, D>
 where
     F: PanelFactory,
-    D: DisplayLinkFactory,
-{
+    D: DisplayLinkFactory, {
     border: BorderSettings,
     gaps: GapSettings,
     targets: OverlayTargets,
@@ -250,10 +249,7 @@ where
                 }
                 self.place_all(true);
             }
-            Event::WindowWake {
-                window_server_id,
-                kind,
-            } => {
+            Event::WindowWake { window_server_id, kind } => {
                 if !self.border.enabled {
                     return;
                 }
@@ -336,9 +332,8 @@ where
                             .panels
                             .get(&target.window_server_id)
                             .and_then(|slot| slot.placed_frame);
-                        let on_display = self
-                            .display_for_bounds(info.bounds)
-                            .is_none_or(|id| id == display_id);
+                        let on_display =
+                            self.display_for_bounds(info.bounds).is_none_or(|id| id == display_id);
                         if on_display && prev_frame != next_frame {
                             any_changed = true;
                         }
@@ -494,10 +489,7 @@ where
 }
 
 fn rects_intersect(a: CGRect, b: CGRect) -> bool {
-    a.min().x < b.max().x
-        && a.max().x > b.min().x
-        && a.min().y < b.max().y
-        && a.max().y > b.min().y
+    a.min().x < b.max().x && a.max().x > b.min().x && a.min().y < b.max().y && a.max().y > b.min().y
 }
 
 fn can_coalesce(current: &Event, next: &Event) -> bool {

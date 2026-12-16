@@ -107,7 +107,10 @@ impl Reactor {
             (wsid, space)
         } else if self.main_window_tracker.window_server_focus() == Some(wid) {
             // Unmanaged ordinary window resolved directly from WindowServer key focus.
-            (WindowServerId::from(wid), self.main_window_tracker.native_space())
+            (
+                WindowServerId::from(wid),
+                self.main_window_tracker.native_space(),
+            )
         } else {
             return None;
         };
