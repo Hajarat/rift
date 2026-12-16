@@ -216,9 +216,9 @@ mod tests {
         let unfocused_ids: Vec<_> = targets.rings[1..].iter().map(|r| r.window_server_id).collect();
         assert!(unfocused_ids.contains(&w2) && unfocused_ids.contains(&w3));
 
-        // Stack w1 with its right neighbor so one window is hidden inside the stack.
-        reactor.handle_test_layout_event(LayoutEvent::WindowFocused(space, WindowId::new(1, 1)));
-        reactor.handle_test_layout_command(LayoutCommand::JoinWindow(Direction::Right));
+        // Stack w2 with its sibling w3 under the right split so one window is hidden in the stack.
+        reactor.handle_test_layout_event(LayoutEvent::WindowFocused(space, WindowId::new(1, 2)));
+        reactor.handle_test_layout_command(LayoutCommand::JoinWindow(Direction::Down));
         apps.simulate_until_quiet(&mut reactor);
         let targets = reactor.compute_overlay_targets();
         assert_eq!(
