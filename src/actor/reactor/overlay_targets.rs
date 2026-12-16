@@ -10,7 +10,11 @@ impl Reactor {
     /// Computes the desired overlay rings from the current reactor state.
     pub(crate) fn compute_overlay_targets(&self) -> OverlayTargets {
         let border = &self.config.settings.ui.border;
-        if !border.enabled || self.is_mission_control_active() || self.session_locked {
+        if !border.enabled
+            || self.is_mission_control_active()
+            || self.session_locked
+            || self.refreshes_blocked()
+        {
             return OverlayTargets::default();
         }
 
@@ -217,12 +221,14 @@ mod tests {
         assert!(unfocused_ids.contains(&w2) && unfocused_ids.contains(&w3));
 
         // Stack w3 onto w2 so one window is hidden inside the stack.
-        assert!(reactor.layout_manager.layout_engine.apply_window_drop(WindowDropRequest {
-            source: WindowId::new(1, 3),
-            target: WindowId::new(1, 2),
-            space,
-            action: WindowDropAction::Stack,
-        }));
+        assert!(
+            reactor.layout_manager.layout_engine.apply_window_drop(WindowDropRequest {
+                source: WindowId::new(1, 3),
+                target: WindowId::new(1, 2),
+                space,
+                action: WindowDropAction::Stack,
+            })
+        );
         apps.simulate_until_quiet(&mut reactor);
         let targets = reactor.compute_overlay_targets();
         assert_eq!(

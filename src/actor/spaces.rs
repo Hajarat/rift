@@ -299,7 +299,6 @@ impl SpacesActor {
                     return;
                 }
                 self.state.session_inactive = true;
-                self.reactor_tx.send(reactor::Event::SessionDidResignActive);
                 self.invalidate_topology();
                 self.state.recovering_membership = false;
             }
