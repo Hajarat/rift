@@ -696,7 +696,8 @@ mod tests {
 
     struct NoView;
     impl NativeView for NoView {
-        fn ns_view(&self) -> &NSView { unreachable!("nothing is drawn") }
+        /// Nothing here draws, so nothing asks for the view.
+        fn ns_view(&self) -> &NSView { std::process::abort() }
     }
 
     /// A page that shows `access` the way the Dictation Glow page shows the microphone
