@@ -226,9 +226,9 @@ mod tests {
         // Exact digital silence teaches nothing and reads as quiet.
         assert_eq!(cal.level(-120.0), 0.0);
         assert_eq!(cal, MicCalibration::default());
-        // (dB − floor − 5) / (peak − floor − 8) with floor −60, peak −32: −41 dB is the middle.
+        // (dB − floor − 5) / (peak − floor − 8) with floor −60, peak −32: −45 dB is the middle.
         let mut fresh = MicCalibration::default();
-        let middle = fresh.level(-41.0);
+        let middle = fresh.level(-45.0);
         assert!((middle - 0.5).abs() < 0.01, "{middle}");
         assert!(close(fresh.peak, -32.025));
     }
@@ -311,7 +311,10 @@ mod tests {
         // A restart during the fade-out turns it round from where it is.
         motion.step(0.0, true, 0.05);
         assert!(close(motion.fade, 0.75));
+        // One step covers at most 0.25 s, so a stalled frame cannot skip the fade.
         motion.step(0.0, false, 1.0);
+        assert!(close(motion.fade, 0.75 - 0.25 / 0.35));
+        motion.step(0.0, false, 0.25);
         assert_eq!(motion.fade, 0.0);
         assert!(!motion.is_visible());
     }
