@@ -15,14 +15,16 @@ impl Reactor {
         }
     }
 
-    /// Where the dictation glow may go. Unlike the rings it shows in fullscreen. Left at its
-    /// default while the glow is off, so focus changes then send the overlay nothing new.
+    /// Where the dictation glow may go. Unlike the rings it shows in fullscreen. While the glow
+    /// is off, `focused` stays `None` so focus changes send nothing new, but `hidden` still
+    /// tracks Mission Control and topology invalidation so a Space change always publishes a
+    /// clearing update once it settles.
     fn compute_glow_target(&self) -> GlowTarget {
-        if !self.config.settings.ui.glow.is_active() {
-            return GlowTarget::default();
-        }
         if self.is_mission_control_active() || self.refreshes_blocked() {
             return GlowTarget { focused: None, hidden: true };
+        }
+        if !self.config.settings.ui.glow.is_active() {
+            return GlowTarget::default();
         }
         GlowTarget {
             focused: self.glow_window(),
@@ -32,18 +34,35 @@ impl Reactor {
 
     fn glow_window(&self) -> Option<GlowWindow> {
         let wid = self.main_window()?;
-        let window_server_id = if let Some(window) = self.windows.window(wid) {
+        let (window_server_id, space) = if let Some(window) = self.windows.window(wid) {
             if !window.info.is_standard || window.info.is_minimized {
                 return None;
             }
-            window.info.sys_id?
+            let wsid = window.info.sys_id?;
+            let space = self
+                .windows
+                .native_space(wid)
+                .or_else(|| self.assigned_space_for_window_id(wid))
+                .or_else(|| self.best_space_for_frame(&window.frame_monotonic));
+            (wsid, space)
         } else if self.main_window_tracker.window_server_focus() == Some(wid) {
-            WindowServerId::from(wid)
+            (
+                WindowServerId::from(wid),
+                self.main_window_tracker.native_space(),
+            )
         } else {
             return None;
         };
+        let space = space.or_else(|| self.raw_command_space())?;
+        if !self.space_state.screens.iter().any(|screen| screen.space == Some(space)) {
+            return None;
+        }
         let bundle_id = self.apps.get(&wid.pid).and_then(|app| app.info.bundle_id.clone());
-        Some(GlowWindow { window_server_id, bundle_id })
+        Some(GlowWindow {
+            window_server_id,
+            bundle_id,
+            space,
+        })
     }
 
     fn compute_ring_targets(&self) -> Vec<RingTarget> {
@@ -572,5 +591,86 @@ mod tests {
             reactor.windows.window_mut(window).unwrap().info.is_minimized = false;
             assert_eq!(rings(&reactor), all);
         }
+    }
+
+    #[test]
+    fn glow_switched_on_after_a_space_change_with_nothing_focused_shows() {
+        for border_enabled in [false, true] {
+            let (_, mut reactor, mut rx) = setup_reactor();
+            reactor.config.settings.ui.border.enabled = border_enabled;
+            let space1 = SpaceId::new(1);
+            let space2 = SpaceId::new(2);
+            let mut state = crate::actor::spaces::ForwardedSpaceState::default();
+            state.revision = 1;
+            state.authoritative = true;
+            state.membership_complete = true;
+            state.screens = vec![screen(1, 0.0, "uuid-1", Some(space1))];
+            state.active_spaces.insert(space1);
+            reactor.handle_event(Event::SpaceStateChanged(state));
+            while rx.try_recv().is_ok() {}
+
+            // Space switch while glow is off and no window is focused: invalidation publishes
+            // hidden = true, and the settled sample publishes hidden = false so the overlay
+            // clears ActiveSpaceChanged even when no window has focus.
+            reactor.handle_event(Event::TopologyInvalidated(2));
+            let mut settled = crate::actor::spaces::ForwardedSpaceState::default();
+            settled.revision = 2;
+            settled.authoritative = true;
+            settled.membership_complete = true;
+            settled.screens = vec![screen(1, 0.0, "uuid-1", Some(space2))];
+            settled.active_spaces.insert(space2);
+            reactor.handle_event(Event::SpaceStateChanged(settled));
+
+            let mut last_glow = None;
+            while let Ok((_, overlay::Event::TargetsUpdated(targets))) = rx.try_recv() {
+                last_glow = Some(targets.glow);
+            }
+            assert_eq!(
+                last_glow,
+                Some(GlowTarget { focused: None, hidden: false }),
+                "border={border_enabled}: reactor must clear glow.hidden after Space settles"
+            );
+
+            // Turning the glow on afterwards keeps hidden = false.
+            reactor.config.settings.ui.glow = crate::common::config::GlowSettings {
+                enabled: true,
+                tools: vec!["com.superduper.superwhisper".into()],
+            };
+            let glow = reactor.compute_overlay_targets().glow;
+            assert!(!glow.hidden && glow.focused.is_none());
+        }
+    }
+
+    #[test]
+    fn stale_focus_on_a_non_visible_space_does_not_get_a_glow_window() {
+        let (mut apps, mut reactor, _) = setup_reactor();
+        let space1 = SpaceId::new(1);
+        let space2 = SpaceId::new(2);
+        reactor.handle_event(space_state_event(
+            vec![CGRect::new(CGPoint::ZERO, CGSize::new(1000.0, 800.0))],
+            vec![Some(space1)],
+        ));
+        reactor.handle_event(Event::ApplicationGloballyActivated(1));
+        reactor.handle_events(apps.make_app_with_opts(
+            1,
+            make_windows(1),
+            Some(WindowId::new(1, 1)),
+            true,
+            true,
+        ));
+        reactor.config.settings.ui.glow = crate::common::config::GlowSettings {
+            enabled: true,
+            tools: vec!["com.superduper.superwhisper".into()],
+        };
+        assert!(reactor.compute_overlay_targets().glow.focused.is_some());
+
+        // Switch to empty Space 2 while main_window() still points to the window on Space 1.
+        reactor.handle_event(space_state_event(
+            vec![CGRect::new(CGPoint::ZERO, CGSize::new(1000.0, 800.0))],
+            vec![Some(space2)],
+        ));
+        let glow = reactor.compute_overlay_targets().glow;
+        assert!(!glow.hidden);
+        assert_eq!(glow.focused, None);
     }
 }

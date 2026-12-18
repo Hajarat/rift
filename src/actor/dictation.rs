@@ -55,12 +55,14 @@ pub fn watcher_failed_marker() -> Option<PathBuf> {
 /// Whether a process with `bundle_id` counts as the ticked app `tool`: the same identifier,
 /// or one of its helpers (`tool` plus a dot and more).
 pub fn tool_matches(bundle_id: &str, tool: &str) -> bool {
-    let (bundle_id, tool) = (bundle_id.trim(), tool.trim());
-    if tool.is_empty() || bundle_id.len() < tool.len() {
+    let (bundle_id, tool) = (bundle_id.trim().as_bytes(), tool.trim().as_bytes());
+    if tool.is_empty() {
         return false;
     }
-    let (head, rest) = bundle_id.split_at(tool.len());
-    head.eq_ignore_ascii_case(tool) && (rest.is_empty() || rest.starts_with('.'))
+    let Some((head, rest)) = bundle_id.split_at_checked(tool.len()) else {
+        return false;
+    };
+    head.eq_ignore_ascii_case(tool) && (rest.is_empty() || rest.first() == Some(&b'.'))
 }
 
 #[derive(Debug)]
@@ -104,6 +106,7 @@ pub(crate) trait Platform {
     fn is_running_input(&self, pid: i32) -> Option<bool>;
     fn process_input_devices(&self, pid: i32) -> Vec<AudioObjectId>;
     fn device_for_uid(&self, uid: &str) -> Option<AudioObjectId>;
+    fn device_uid(&self, _device: AudioObjectId) -> Option<String> { None }
     fn default_input_device(&self) -> Option<AudioObjectId>;
     fn device_is_alive(&self, device: AudioObjectId) -> bool;
     fn process_list_available(&self) -> bool;
@@ -127,7 +130,8 @@ struct Recording {
 
 struct ActiveMeter<M> {
     meter: M,
-    uid: String,
+    /// Identity of the device being measured, used to key per-microphone calibration.
+    calibration_key: String,
     last_reading: Instant,
 }
 
@@ -147,7 +151,9 @@ pub(crate) struct DictationCore<P: Platform> {
     recordings: Vec<Recording>,
     next_order: u64,
     meter: Option<ActiveMeter<P::Meter>>,
-    /// Restarts since the last reading in this recording; past the limit the glow pulses.
+    /// Order of the recording the meter retry/give-up state belongs to.
+    meter_order: Option<u64>,
+    /// Restarts since the last reading in the followed recording; past the limit the glow pulses.
     meter_restarts: u32,
     meter_gave_up: bool,
     calibrations: HashMap<String, MicCalibration>,
@@ -178,6 +184,7 @@ impl<P: Platform> DictationCore<P> {
             recordings: Vec::new(),
             next_order: 0,
             meter: None,
+            meter_order: None,
             meter_restarts: 0,
             meter_gave_up: false,
             calibrations: HashMap::default(),
@@ -235,6 +242,10 @@ impl<P: Platform> DictationCore<P> {
                     return;
                 }
                 self.log = None;
+                // Without a live reader, a Stopped line during the restart gap or after giving
+                // up would be missed while IsRunningInput stays 1; end in-flight recordings now.
+                self.recordings.clear();
+                self.sync_meter(now);
                 if ran >= HEALTHY_RUN {
                     self.log_failures = 0;
                 }
@@ -380,8 +391,15 @@ impl<P: Platform> DictationCore<P> {
 
     /// Opens, moves or closes the meter to match the latest recording.
     fn sync_meter(&mut self, now: Instant) {
+        let latest = self.latest().cloned();
+        let latest_order = latest.as_ref().map(|r| r.order);
+        if latest_order != self.meter_order {
+            self.meter_order = latest_order;
+            self.meter_restarts = 0;
+            self.meter_gave_up = false;
+        }
         let wanted = if self.microphone_allowed && !self.meter_gave_up {
-            self.latest().cloned()
+            latest
         } else {
             None
         };
@@ -391,7 +409,6 @@ impl<P: Platform> DictationCore<P> {
         };
         let device = self.resolve_device(&recording);
         if let Some(active) = &self.meter
-            && active.uid == recording.uid
             && Some(active.meter.device()) == device
             && self.platform.device_is_alive(active.meter.device())
         {
@@ -404,9 +421,11 @@ impl<P: Platform> DictationCore<P> {
         };
         match self.platform.start_meter(device) {
             Some(meter) => {
+                let calibration_key =
+                    self.platform.device_uid(device).unwrap_or_else(|| format!("device:{device}"));
                 self.meter = Some(ActiveMeter {
                     meter,
-                    uid: recording.uid,
+                    calibration_key,
                     last_reading: now,
                 });
             }
@@ -475,7 +494,7 @@ impl<P: Platform> DictationCore<P> {
             self.check(now);
         }
         if let Some(active) = &mut self.meter {
-            let calibration = self.calibrations.entry(active.uid.clone()).or_default();
+            let calibration = self.calibrations.entry(active.calibration_key.clone()).or_default();
             let mut latest = None;
             active
                 .meter
@@ -530,6 +549,10 @@ impl Platform for LivePlatform {
 
     fn device_for_uid(&self, uid: &str) -> Option<AudioObjectId> {
         audio_process::device_for_uid(uid)
+    }
+
+    fn device_uid(&self, device: AudioObjectId) -> Option<String> {
+        audio_process::device_uid(device)
     }
 
     fn default_input_device(&self) -> Option<AudioObjectId> {
@@ -718,6 +741,14 @@ mod tests {
 
         fn device_for_uid(&self, uid: &str) -> Option<AudioObjectId> {
             self.0.borrow().devices.get(uid).copied()
+        }
+
+        fn device_uid(&self, device: AudioObjectId) -> Option<String> {
+            self.0
+                .borrow()
+                .devices
+                .iter()
+                .find_map(|(uid, &id)| (id == device).then(|| uid.clone()))
         }
 
         fn default_input_device(&self) -> Option<AudioObjectId> { self.0.borrow().default_input }
@@ -1116,5 +1147,146 @@ mod tests {
         h.line(10, PlayState::Started, "built-in");
         h.core.handle_event(Event::ConfigUpdated(settings(&[OTHER_TOOL])), h.now);
         assert!(!h.core.is_recording());
+    }
+
+    #[test]
+    fn a_bundle_id_with_other_letters_does_not_panic_the_matcher() {
+        // Nothing stops an app's identifier holding other letters. Here byte 27, the length of
+        // the ticked identifier, falls inside the "Ü".
+        let odd = "com.apple.automator.Meine Übersicht";
+        assert!(!odd.is_char_boundary(TOOL.len()));
+        assert!(!tool_matches(odd, TOOL));
+    }
+
+    #[test]
+    fn a_reader_that_gives_up_mid_recording_ends_the_recording_and_closes_the_mic() {
+        let mut h = Harness::new(&[TOOL]);
+        h.line(10, PlayState::Started, "built-in");
+        h.run(0.3, Some(0.05));
+        h.world.borrow_mut().log_fails = true;
+        let generation = h.core.log_generation;
+        h.core.handle_event(
+            Event::LogEnded {
+                generation,
+                ran: Duration::from_millis(300),
+            },
+            h.now,
+        );
+        // No reader is left to see the stop, and IsRunningInput stays 1 (probes 1 to 3).
+        h.run(600.0, Some(0.05));
+        assert!(h.world.borrow().watcher_failed);
+        assert_eq!(h.core.next_wake(h.now), None, "still drawing 10 minutes later");
+        assert!(
+            h.world.borrow().open_meters.is_empty(),
+            "the microphone is still open"
+        );
+    }
+
+    #[test]
+    fn a_stop_lost_while_the_reader_restarts_does_not_leave_the_glow_on() {
+        let mut h = Harness::new(&[TOOL]);
+        h.line(10, PlayState::Started, "built-in");
+        h.run(20.0, Some(0.05));
+        let generation = h.core.log_generation;
+        h.core.handle_event(
+            Event::LogEnded {
+                generation,
+                ran: Duration::from_secs(20),
+            },
+            h.now,
+        );
+        // The app stops during the 1 s wait: no reader sees that line.
+        h.run(600.0, Some(0.05));
+        assert!(h.core.is_reading_log(), "a healthy new reader runs");
+        assert!(
+            h.world.borrow().open_meters.is_empty(),
+            "the microphone is still open 10 minutes after the recording ended"
+        );
+    }
+
+    #[test]
+    fn one_tools_broken_mic_does_not_leave_the_other_tool_pulsing() {
+        let mut h = Harness::new(&[TOOL, OTHER_TOOL]);
+        h.line(20, PlayState::Started, "built-in");
+        h.run(0.3, Some(0.05));
+        assert_eq!(h.core.meter_device(), Some(1));
+        // The second tool's microphone cannot be opened: a pulse for that recording.
+        h.world.borrow_mut().meter_fails = true;
+        h.line(10, PlayState::Started, "wireless-mic");
+        h.run(2.0, None);
+        assert_eq!(h.core.meter_device(), None);
+        h.world.borrow_mut().meter_fails = false;
+        // It stops; the first tool still records from a microphone that worked.
+        h.line(10, PlayState::Stopped, "wireless-mic");
+        h.run(2.0, Some(0.05));
+        assert!(h.core.is_recording());
+        assert_eq!(h.core.meter_device(), Some(1), "the meter moves to the other");
+    }
+
+    #[test]
+    fn a_meter_moved_to_another_mic_does_not_use_the_first_mics_calibration() {
+        let speech = 10f64.powf(-35.0 / 20.0);
+        // What the built-in microphone shows for this speech on its own.
+        let mut alone = Harness::new(&[TOOL]);
+        alone.line(10, PlayState::Started, "built-in");
+        let expected = alone.run(1.0, Some(speech)).flatten().unwrap().level;
+
+        let mut h = Harness::new(&[TOOL]);
+        h.line(10, PlayState::Started, "wireless-mic");
+        h.run(1.0, Some(0.5));
+        {
+            let mut w = h.world.borrow_mut();
+            w.dead_devices.push(7);
+            w.devices.remove("wireless-mic");
+        }
+        h.run(0.3, None);
+        assert_eq!(
+            h.core.meter_device(),
+            Some(1),
+            "moved to the built-in microphone"
+        );
+        let moved = h.run(1.0, Some(speech)).flatten().unwrap().level;
+        assert!(
+            (moved - expected).abs() < 0.1,
+            "{moved} after the move, {expected} alone"
+        );
+    }
+
+    #[test]
+    fn a_second_tool_gets_its_meter_after_the_first_tools_mic_failed() {
+        let mut h = Harness::new(&[TOOL, OTHER_TOOL]);
+        h.world.borrow_mut().meter_fails = true;
+        h.line(10, PlayState::Started, "wireless-mic");
+        h.run(3.0, None);
+        assert!(h.core.meter_gave_up, "precondition");
+        h.world.borrow_mut().meter_fails = false;
+        h.line(20, PlayState::Started, "built-in");
+        h.run(1.0, Some(0.05));
+        assert_eq!(h.core.meter_device(), Some(1));
+    }
+
+    #[test]
+    fn a_new_recording_works_after_a_reader_restart_cleared_the_previous_one() {
+        let mut h = Harness::new(&[TOOL]);
+        h.line(10, PlayState::Started, "built-in");
+        h.run(0.3, Some(0.05));
+        assert!(h.core.is_recording());
+        let generation = h.core.log_generation;
+        h.core.handle_event(
+            Event::LogEnded {
+                generation,
+                ran: Duration::from_secs(20),
+            },
+            h.now,
+        );
+        assert!(!h.core.is_recording());
+        assert!(h.world.borrow().open_meters.is_empty());
+        // Reader restarts after 1 s and handles a new recording normally.
+        h.run(1.2, None);
+        assert!(h.core.is_reading_log());
+        h.line(10, PlayState::Started, "built-in");
+        h.run(0.3, Some(0.05));
+        assert!(h.core.is_recording());
+        assert_eq!(h.core.meter_device(), Some(1));
     }
 }

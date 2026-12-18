@@ -47,22 +47,29 @@ impl Shared {
         }
     }
 
-    /// Adds samples on the audio thread, finishing a reading every `block` samples.
+    /// Adds one frame's mean-squared amplitude on the audio thread, finishing a reading every
+    /// `block` frames.
+    fn push_frame_energy(&self, sum: &mut f64, count: &mut u32, frame_energy: f64) {
+        *sum += frame_energy;
+        *count += 1;
+        if *count >= self.block {
+            let rms = (*sum / f64::from(*count)).sqrt() as f32;
+            let written = self.written.load(Ordering::Relaxed);
+            self.readings[written % RING].store(rms.to_bits(), Ordering::Relaxed);
+            self.written.store(written.wrapping_add(1), Ordering::Release);
+            *sum = 0.0;
+            *count = 0;
+        }
+    }
+
+    /// Adds mono samples on the audio thread, finishing a reading every `block` frames.
+    #[cfg(test)]
     fn add(&self, samples: &[f32]) {
         let mut sum = f64::from_bits(self.sum.load(Ordering::Relaxed));
         let mut count = self.count.load(Ordering::Relaxed);
         for sample in samples {
             let sample = f64::from(*sample);
-            sum += sample * sample;
-            count += 1;
-            if count >= self.block {
-                let rms = (sum / f64::from(count)).sqrt() as f32;
-                let written = self.written.load(Ordering::Relaxed);
-                self.readings[written % RING].store(rms.to_bits(), Ordering::Relaxed);
-                self.written.store(written.wrapping_add(1), Ordering::Release);
-                sum = 0.0;
-                count = 0;
-            }
+            self.push_frame_energy(&mut sum, &mut count, sample * sample);
         }
         self.sum.store(sum.to_bits(), Ordering::Relaxed);
         self.count.store(count, Ordering::Relaxed);
@@ -102,20 +109,59 @@ extern "C" fn io_proc(
         return 0;
     };
     let first = (&raw const list.buffers).cast::<AudioBuffer>();
-    for index in 0..list.count as usize {
+    let buf_count = list.count as usize;
+    let mut max_frames = 0usize;
+    for index in 0..buf_count {
         // SAFETY: the list holds `count` buffers one after another, starting at `buffers`.
         let buffer = unsafe { first.add(index) };
         // SAFETY: `buffer` points at one of those buffers.
         let buffer = unsafe { &*buffer };
-        let samples = buffer.byte_size as usize / size_of::<f32>();
-        if buffer.data.is_null() || samples == 0 {
+        if buffer.data.is_null() {
             continue;
         }
-        // SAFETY: an IOProc's input is 32-bit float samples, `byte_size` bytes of them, valid
-        // for the length of the call.
-        let samples = unsafe { std::slice::from_raw_parts(buffer.data.cast::<f32>(), samples) };
-        shared.add(samples);
+        let channels = (buffer.channels as usize).max(1);
+        let frames = (buffer.byte_size as usize / size_of::<f32>()) / channels;
+        max_frames = max_frames.max(frames);
     }
+    if max_frames == 0 {
+        return 0;
+    }
+
+    let mut sum = f64::from_bits(shared.sum.load(Ordering::Relaxed));
+    let mut count = shared.count.load(Ordering::Relaxed);
+    for frame in 0..max_frames {
+        let mut frame_sum = 0.0f64;
+        let mut frame_channels = 0usize;
+        for index in 0..buf_count {
+            // SAFETY: the list holds `count` buffers one after another, starting at `buffers`.
+            let buffer = unsafe { first.add(index) };
+            // SAFETY: `buffer` points at one of those buffers.
+            let buffer = unsafe { &*buffer };
+            if buffer.data.is_null() {
+                continue;
+            }
+            let channels = (buffer.channels as usize).max(1);
+            let sample_count = buffer.byte_size as usize / size_of::<f32>();
+            let offset = frame.saturating_mul(channels);
+            if offset.saturating_add(channels) > sample_count {
+                continue;
+            }
+            // SAFETY: an IOProc's input is 32-bit float samples, `byte_size` bytes of them, valid
+            // for the length of the call.
+            let samples =
+                unsafe { std::slice::from_raw_parts(buffer.data.cast::<f32>(), sample_count) };
+            for sample in &samples[offset..offset + channels] {
+                let sample = f64::from(*sample);
+                frame_sum += sample * sample;
+            }
+            frame_channels += channels;
+        }
+        if frame_channels > 0 {
+            shared.push_frame_energy(&mut sum, &mut count, frame_sum / frame_channels as f64);
+        }
+    }
+    shared.sum.store(sum.to_bits(), Ordering::Relaxed);
+    shared.count.store(count, Ordering::Relaxed);
     0
 }
 
@@ -234,5 +280,92 @@ mod tests {
         assert!((reading(0) - 0.5).abs() < 1e-6);
         assert!((reading(1) - 1.0).abs() < 1e-6);
         assert_eq!(shared.count.load(Ordering::Relaxed), 1);
+    }
+
+    /// Runs the IOProc once on `streams`, each interleaved with `channels`.
+    fn callback(shared: &Shared, channels: u32, streams: &mut [Vec<f32>]) {
+        // A buffer list is a count, then (after padding) one 16-byte buffer per stream.
+        let mut list = vec![0u64; 1 + 2 * streams.len()];
+        let buffers = list.as_mut_ptr().wrapping_add(1).cast::<AudioBuffer>();
+        for (index, samples) in streams.iter_mut().enumerate() {
+            let buffer = AudioBuffer {
+                channels,
+                byte_size: size_of_val(samples.as_slice()) as u32,
+                data: samples.as_mut_ptr().cast(),
+            };
+            // SAFETY: `list` has room for one buffer per stream after its count.
+            let slot = unsafe { buffers.add(index) };
+            // SAFETY: `slot` points to a buffer entry inside `list`.
+            unsafe { slot.write(buffer) };
+        }
+        // SAFETY: the count is the first field, and nothing else refers to `list`.
+        unsafe { list.as_mut_ptr().cast::<u32>().write(streams.len() as u32) };
+        let client = std::ptr::from_ref(shared).cast_mut().cast::<c_void>();
+        let null = std::ptr::null();
+        io_proc(
+            0,
+            null,
+            list.as_ptr().cast(),
+            null,
+            std::ptr::null_mut(),
+            null,
+            client,
+        );
+    }
+
+    fn readings(shared: &Shared) -> Vec<f32> {
+        let written = shared.written.load(Ordering::Relaxed);
+        (0..written.min(RING))
+            .map(|i| f32::from_bits(shared.readings[i].load(Ordering::Relaxed)))
+            .collect()
+    }
+
+    /// The block `MicMeter::start` picks at 48 kHz.
+    fn at_48_khz() -> Shared { Shared::new((48_000.0 * BLOCK_SECONDS).round() as u32) }
+
+    #[test]
+    fn a_stereo_microphone_gives_one_reading_per_25_ms() {
+        let shared = at_48_khz();
+        // One second: 100 callbacks of 480 stereo frames.
+        for _ in 0..100 {
+            callback(&shared, 2, &mut [vec![0.1; 960]]);
+        }
+        assert_eq!(shared.written.load(Ordering::Relaxed), 40);
+    }
+
+    #[test]
+    fn a_steady_tone_on_one_of_several_streams_reads_steadily() {
+        let shared = at_48_khz();
+        // Eight one-channel streams of 512 frames; a steady voice on the first only.
+        for _ in 0..8 {
+            let mut streams = vec![vec![0.0; 512]; 8];
+            streams[0] = vec![0.3; 512];
+            callback(&shared, 1, &mut streams);
+        }
+        let all = readings(&shared);
+        let low = all.iter().copied().fold(f32::MAX, f32::min);
+        let high = all.iter().copied().fold(0.0, f32::max);
+        assert!(low > 0.8 * high, "a steady tone read as {low}..{high}: {all:?}");
+    }
+
+    #[test]
+    fn interleaved_stereo_with_signal_on_one_channel_reads_steadily() {
+        let shared = at_48_khz();
+        // 10 callbacks of 480 stereo frames (4800 frames = 4 readings): left = 0.4, right = 0.0.
+        let mut frame_buf = Vec::with_capacity(960);
+        for _ in 0..480 {
+            frame_buf.push(0.4);
+            frame_buf.push(0.0);
+        }
+        for _ in 0..10 {
+            let copy = frame_buf.clone();
+            callback(&shared, 2, &mut [copy]);
+        }
+        let all = readings(&shared);
+        assert_eq!(all.len(), 4);
+        let expected = (0.4f32 * 0.4 / 2.0).sqrt();
+        for r in all {
+            assert!((r - expected).abs() < 1e-5, "got {r}, expected {expected}");
+        }
     }
 }

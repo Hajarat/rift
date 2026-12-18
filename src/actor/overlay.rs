@@ -44,6 +44,8 @@ pub struct GlowWindow {
     pub window_server_id: WindowServerId,
     /// The owning app's bundle identifier: a ticked dictation app's own window is skipped.
     pub bundle_id: Option<String>,
+    /// The Space the window is on. The glow frames it only while that Space is on a screen.
+    pub space: SpaceId,
 }
 
 /// Where the reactor allows the dictation glow.
@@ -282,7 +284,10 @@ where
     glow_settings: GlowSettings,
     glow_frame: Option<GlowMotion>,
     glow: Option<GlowSlot<F::Glow>>,
+    /// Logged once when creating or ordering the glow panel fails.
     glow_failed: bool,
+    /// True after a failed create/order until the target, screens, config or glow session changes.
+    glow_skipped: bool,
     window_source: S,
     panel_factory: F,
     link_factory: D,
@@ -316,6 +321,7 @@ where
             glow_frame: None,
             glow: None,
             glow_failed: false,
+            glow_skipped: false,
             window_source,
             panel_factory,
             link_factory,
@@ -391,6 +397,7 @@ where
                     slot.placed_frame = None;
                     slot.order = None;
                 }
+                self.glow_skipped = false;
                 self.place_glow();
             }
             // These targets describe the Spaces being left. The reactor has been invalidated, so
@@ -404,6 +411,7 @@ where
                 self.border = border;
                 self.gaps = gaps;
                 self.glow_settings = glow;
+                self.glow_skipped = false;
                 // The glow uses the border colours, even with the border off.
                 self.place_glow();
                 if !self.border.enabled {
@@ -423,10 +431,11 @@ where
     }
 
     fn replace_targets(&mut self, targets: OverlayTargets) {
-        if targets.glow != self.targets.glow
-            && let Some(slot) = &mut self.glow
-        {
-            slot.order = None;
+        if targets.glow != self.targets.glow {
+            self.glow_skipped = false;
+            if let Some(slot) = &mut self.glow {
+                slot.order = None;
+            }
         }
         self.targets = targets;
         self.place_glow();
@@ -590,10 +599,11 @@ where
     fn glow_placement(&self) -> Option<(CGRect, f64, GlowOrder)> {
         let tools = self.glow_settings.normalized_tools();
         let focused = self.targets.glow.focused.as_ref().filter(|window| {
-            !window
-                .bundle_id
-                .as_deref()
-                .is_some_and(|id| tools.iter().any(|tool| tool_matches(id, tool)))
+            self.screens.iter().any(|screen| screen.space == Some(window.space))
+                && !window
+                    .bundle_id
+                    .as_deref()
+                    .is_some_and(|id| tools.iter().any(|tool| tool_matches(id, tool)))
         });
         if let Some(window) = focused
             && let Some(info) = self.window_source.read_window(window.window_server_id)
@@ -615,7 +625,12 @@ where
             .pointer_location()
             .and_then(|point| self.coordinate_converter.convert_point(point));
         let screen = pointer
-            .and_then(|point| self.screens.iter().find(|screen| screen.frame.contains(point)))
+            .and_then(|point| {
+                self.screens
+                    .iter()
+                    .find(|screen| rect_contains_half_open(screen.frame, point))
+                    .or_else(|| self.screens.iter().find(|screen| screen.frame.contains(point)))
+            })
             .or_else(|| self.screens.first())?;
         Some((screen.frame, 0.0, GlowOrder::Front(GLOW_MAX_LEVEL)))
     }
@@ -625,6 +640,7 @@ where
         let Some(frame) = self.glow_frame else {
             // Faded out: close the panel, so nothing is kept while nobody dictates.
             self.glow = None;
+            self.glow_skipped = false;
             return;
         };
         let placed = (!self.targets.glow.hidden)
@@ -653,11 +669,11 @@ where
             return;
         };
         if self.glow.is_none() {
+            if self.glow_skipped {
+                return;
+            }
             let Some(panel) = self.panel_factory.create_glow() else {
-                if !self.glow_failed {
-                    self.glow_failed = true;
-                    warn!("could not create the dictation glow panel; skipping the glow");
-                }
+                self.skip_glow("could not create the dictation glow panel");
                 return;
             };
             self.glow = Some(GlowSlot {
@@ -677,7 +693,20 @@ where
                 GlowOrder::Above(id, level) => slot.panel.order_above(id.as_u32() as isize, level),
                 GlowOrder::Front(level) => slot.panel.order_front(level),
             }
+            if !slot.panel.is_visible() {
+                self.skip_glow("could not order the dictation glow panel");
+                return;
+            }
             slot.order = Some(order);
+        }
+    }
+
+    fn skip_glow(&mut self, reason: &str) {
+        self.glow = None;
+        self.glow_skipped = true;
+        if !self.glow_failed {
+            self.glow_failed = true;
+            warn!("{reason}; skipping the glow");
         }
     }
 
@@ -712,7 +741,8 @@ where
         let center = bounds.mid();
         self.screens
             .iter()
-            .find(|screen| screen.frame.contains(center))
+            .find(|screen| rect_contains_half_open(screen.frame, center))
+            .or_else(|| self.screens.iter().find(|screen| screen.frame.contains(center)))
             .or_else(|| self.screens.iter().find(|screen| rects_intersect(screen.frame, bounds)))
             .or_else(|| self.screens.first())
             .map(|screen| screen.id.as_u32())
@@ -732,6 +762,13 @@ where
         self.display_links
             .insert(ring.display_id, ActiveLink { link, last_change: now });
     }
+}
+
+fn rect_contains_half_open(rect: CGRect, point: CGPoint) -> bool {
+    point.x >= rect.min().x
+        && point.x < rect.max().x
+        && point.y >= rect.min().y
+        && point.y < rect.max().y
 }
 
 fn rects_intersect(a: CGRect, b: CGRect) -> bool {
@@ -1129,6 +1166,7 @@ mod tests {
                 focused: focused.map(|(id, bundle)| GlowWindow {
                     window_server_id: WindowServerId::new(id),
                     bundle_id: Some(bundle.to_string()),
+                    space: SpaceId::new(1),
                 }),
                 hidden,
             },
@@ -1789,5 +1827,136 @@ mod tests {
         });
         assert_eq!(created.borrow().len(), 4, "each return is one more chance");
         assert_eq!(warnings.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn the_glow_never_frames_a_window_whose_space_is_not_on_a_screen() {
+        let (mut core, windows, _, _) = make_core();
+        let id = WindowServerId::new(42);
+        windows.borrow_mut().insert(id, live_win(100.0, 100.0, 600.0, 400.0));
+        core.window_source.pointer.set(Some(CGPoint::new(500.0, 500.0)));
+        let t0 = Instant::now();
+        // Focus is stale: the window is on Space 9, the displays show Spaces 1 and 2.
+        core.handle_event(
+            Event::TargetsUpdated(OverlayTargets {
+                rings: vec![ring(42, true, 9)],
+                glow: GlowTarget {
+                    focused: Some(GlowWindow {
+                        window_server_id: id,
+                        bundle_id: Some("com.example.editor".into()),
+                        space: SpaceId::new(9),
+                    }),
+                    hidden: false,
+                },
+            }),
+            t0,
+        );
+        core.handle_event(glow_frame(0.5, 1.0), t0);
+        assert!(!core.panels.contains_key(&id), "the ring knows better");
+        let glow = glow_state(&core);
+        assert_eq!(
+            glow.borrow().above,
+            None,
+            "the glow frames a window nobody can see"
+        );
+        assert_eq!(glow.borrow().front, Some(GLOW_MAX_LEVEL));
+    }
+
+    #[test]
+    fn the_glow_uses_the_second_display_when_the_pointer_is_on_its_first_column() {
+        let (mut core, _, _, _) = make_core();
+        // Display 1 covers x 0 to 1919, display 2 starts at 1920.
+        core.window_source.pointer.set(Some(CGPoint::new(1920.0, 500.0)));
+        let t0 = Instant::now();
+        core.handle_event(glow_targets(None, false), t0);
+        core.handle_event(glow_frame(0.5, 1.0), t0);
+        let frame = glow_state(&core).borrow().frame.unwrap();
+        assert_eq!(frame.origin.x, 1920.0);
+    }
+
+    struct CountGlowWarnings(Arc<AtomicUsize>);
+    impl<S: tracing::Subscriber> Layer<S> for CountGlowWarnings {
+        fn on_event(&self, event: &tracing::Event<'_>, _: Context<'_, S>) {
+            if *event.metadata().level() == tracing::Level::WARN {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    struct UnorderableGlow(Rc<Cell<usize>>);
+    impl GlowSurface for UnorderableGlow {
+        fn set_frame(&self, _: CGRect) {}
+
+        fn draw(&self, _: &GlowShape, _: f64, _: f64) {}
+
+        fn order_above(&self, _: isize, _: NSWindowLevel) { self.0.set(self.0.get() + 1); }
+
+        fn order_front(&self, _: NSWindowLevel) { self.0.set(self.0.get() + 1); }
+
+        fn hide(&self) {}
+
+        fn is_visible(&self) -> bool { false }
+    }
+    #[derive(Default)]
+    struct UnorderableFactory {
+        inner: FakePanelFactory,
+        calls: Rc<Cell<usize>>,
+    }
+    impl PanelFactory for UnorderableFactory {
+        type Glow = UnorderableGlow;
+        type Panel = FakePanel;
+
+        fn create(&mut self) -> Option<FakePanel> { self.inner.create() }
+
+        fn create_glow(&mut self) -> Option<UnorderableGlow> {
+            Some(UnorderableGlow(self.calls.clone()))
+        }
+    }
+
+    #[test]
+    fn a_glow_panel_that_cannot_be_ordered_is_logged_once() {
+        let calls = Rc::new(Cell::new(0));
+        let mut core = OverlayCore::new(
+            BorderSettings::default(),
+            GapSettings::default(),
+            CoordinateConverter::from_height(1080.0),
+            FakeWindowSource::default(),
+            UnorderableFactory {
+                calls: calls.clone(),
+                ..Default::default()
+            },
+            FakeLinkFactory::default(),
+        );
+        core.screens = vec![screen(1, Some(1))];
+        let warnings = Arc::new(AtomicUsize::new(0));
+        let subscriber = tracing_subscriber::registry().with(CountGlowWarnings(warnings.clone()));
+        tracing::subscriber::with_default(subscriber, || {
+            let t0 = Instant::now();
+            core.handle_event(glow_targets(None, false), t0);
+            for _ in 0..60 {
+                core.handle_event(glow_frame(0.4, 1.0), t0);
+            }
+            assert_eq!(calls.get(), 1, "does not retry every frame");
+            // Ending the glow and starting a new session gives it one more chance without
+            // repeating the warning.
+            core.handle_event(Event::Glow(None), t0);
+            for _ in 0..10 {
+                core.handle_event(glow_frame(0.4, 1.0), t0);
+            }
+            assert_eq!(calls.get(), 2, "one retry on a new glow session");
+        });
+        assert_eq!(
+            warnings.load(Ordering::Relaxed),
+            1,
+            "warnings after {} order attempts",
+            calls.get()
+        );
+    }
+
+    #[test]
+    fn display_for_bounds_picks_the_second_display_on_the_shared_seam() {
+        let (core, _, _, _) = make_core();
+        let on_seam = CGRect::new(CGPoint::new(1720.0, 100.0), CGSize::new(400.0, 200.0));
+        assert_eq!(core.display_for_bounds(on_seam), Some(2));
     }
 }

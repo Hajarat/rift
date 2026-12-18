@@ -1,17 +1,20 @@
 //! Tells the dictation glow when an app starts or quits, and which apps are running, so its
 //! log reader runs only while a ticked app does.
+//!
+//! Observes `NSWorkspace.runningApplications` via KVO rather than `didLaunchApplication` /
+//! `didTerminateApplication`, because Apple documents that those notifications are not posted
+//! for background or `LSUIElement` (menu bar) apps.
 
-use std::ptr::NonNull;
-use std::rc::Rc;
+use std::ffi::c_void;
+use std::panic::AssertUnwindSafe;
 
-use block2::RcBlock;
 use objc2::rc::Retained;
-use objc2::runtime::{NSObjectProtocol, ProtocolObject};
-use objc2_app_kit::{
-    NSWorkspace, NSWorkspaceDidLaunchApplicationNotification,
-    NSWorkspaceDidTerminateApplicationNotification,
-};
-use objc2_foundation::{NSNotification, NSNotificationCenter, NSOperationQueue};
+use objc2::runtime::AnyObject;
+use objc2::{AnyThread, DefinedClass, define_class, exception, msg_send};
+use objc2_app_kit::NSWorkspace;
+use objc2_foundation::{NSObject, NSObjectProtocol, NSString, ns_string};
+
+fn running_applications_key() -> &'static NSString { ns_string!("runningApplications") }
 
 /// Bundle identifiers of the running apps.
 pub fn running_bundle_ids() -> Vec<String> {
@@ -23,48 +26,92 @@ pub fn running_bundle_ids() -> Vec<String> {
         .collect()
 }
 
-/// Calls back on the main thread whenever an app launches or quits, until dropped.
+struct RunningAppsObserverIvars {
+    on_change: Box<dyn Fn() + Send + Sync>,
+}
+
+define_class!(
+    #[unsafe(super(NSObject))]
+    #[ivars = RunningAppsObserverIvars]
+    struct RunningAppsObserver;
+
+    impl RunningAppsObserver {
+        #[unsafe(method(observeValueForKeyPath:ofObject:change:context:))]
+        fn observe_value(
+            &self,
+            _key_path: Option<&NSString>,
+            _object: Option<&AnyObject>,
+            _change: Option<&AnyObject>,
+            _context: *mut c_void,
+        ) {
+            (self.ivars().on_change)();
+        }
+    }
+
+    unsafe impl NSObjectProtocol for RunningAppsObserver {}
+);
+
+/// Calls back whenever `NSWorkspace.runningApplications` changes (including `LSUIElement` and
+/// background apps), until dropped.
 pub struct AppLaunchWatch {
-    center: Retained<NSNotificationCenter>,
-    observers: Vec<Retained<ProtocolObject<dyn NSObjectProtocol>>>,
+    workspace: Retained<NSWorkspace>,
+    observer: Retained<RunningAppsObserver>,
 }
 
 impl AppLaunchWatch {
-    pub fn start(on_change: impl Fn() + 'static) -> Self {
-        let center = NSWorkspace::sharedWorkspace().notificationCenter();
-        let on_change = Rc::new(on_change);
-        let queue = NSOperationQueue::mainQueue();
-        // SAFETY: AppKit's notification names are immutable constants.
-        let launched = unsafe { NSWorkspaceDidLaunchApplicationNotification };
-        // SAFETY: as above.
-        let terminated = unsafe { NSWorkspaceDidTerminateApplicationNotification };
-        let observers = [launched, terminated]
-            .into_iter()
-            .map(|name| {
-                let on_change = on_change.clone();
-                let block = RcBlock::new(move |_: NonNull<NSNotification>| on_change());
-                // SAFETY: the block runs on the main queue only, which is the thread that
-                // owns `on_change`; AppKit copies the block and keeps it until the observer
-                // is removed.
-                unsafe {
-                    center.addObserverForName_object_queue_usingBlock(
-                        Some(name),
-                        None,
-                        Some(&queue),
-                        &block,
-                    )
-                }
-            })
-            .collect();
-        Self { center, observers }
+    pub fn start(on_change: impl Fn() + Send + Sync + 'static) -> Self {
+        let workspace = NSWorkspace::sharedWorkspace();
+        let observer = RunningAppsObserver::alloc()
+            .set_ivars(RunningAppsObserverIvars { on_change: Box::new(on_change) });
+        // SAFETY: `RunningAppsObserver` inherits from `NSObject` and its ivars are initialized.
+        let observer: Retained<RunningAppsObserver> = unsafe { msg_send![super(observer), init] };
+        // SAFETY: `observer` implements `observeValueForKeyPath:ofObject:change:context:` and
+        // stays alive until `Drop` removes it from `workspace`.
+        unsafe {
+            let _: () = msg_send![
+                &*workspace,
+                addObserver: &*observer,
+                forKeyPath: running_applications_key(),
+                options: 0usize,
+                context: std::ptr::null_mut::<c_void>()
+            ];
+        }
+        Self { workspace, observer }
     }
 }
 
 impl Drop for AppLaunchWatch {
     fn drop(&mut self) {
-        for observer in &self.observers {
-            // SAFETY: each observer was returned by this centre's block registration.
-            unsafe { self.center.removeObserver(observer.as_ref()) };
-        }
+        let _ = exception::catch(AssertUnwindSafe(|| {
+            // SAFETY: `self.observer` was registered on `self.workspace` for this key path and
+            // null context in `start`.
+            unsafe {
+                let _: () = msg_send![
+                    &*self.workspace,
+                    removeObserver: &*self.observer,
+                    forKeyPath: running_applications_key(),
+                    context: std::ptr::null_mut::<c_void>()
+                ];
+            }
+        }));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+
+    #[test]
+    fn kvo_watch_registers_and_unregisters_cleanly() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let count = calls.clone();
+        let watch = AppLaunchWatch::start(move || {
+            count.fetch_add(1, Ordering::Relaxed);
+        });
+        drop(watch);
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
     }
 }
