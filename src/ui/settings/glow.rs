@@ -174,7 +174,9 @@ pub(super) fn page(ui: Ui, model: &Rc<Model>) -> Page {
     let tools = VStack::new(&ui).spacing(8.0).push(list).push(hint).push(add);
     let section = section.row(f.row("Show it for", tools, message));
 
-    // The microphone, read again each time the page opens.
+    // The microphone, read when the page opens, when config changes, and whenever the Settings
+    // window becomes active again (e.g. after answering the macOS prompt or returning from System
+    // Settings).
     let microphone = Rc::new(Caption::new(&ui, ""));
     let open = Rc::new(Button::new(&ui, "Open System Settings").on_click(|| {
         Application::open(PRIVACY_MICROPHONE);
@@ -183,10 +185,14 @@ pub(super) fn page(ui: Ui, model: &Rc<Model>) -> Page {
         &ui,
         &format!("{PRODUCT_NAME} can’t see microphone use on this Mac."),
     ));
-    {
+    let refresh_microphone: Rc<dyn Fn() -> bool> = {
+        let microphone = Rc::downgrade(&microphone);
         let open = Rc::downgrade(&open);
         let unavailable = Rc::downgrade(&unavailable);
-        f.sync(&microphone, move |caption, _| {
+        Rc::new(move || {
+            let Some(caption) = microphone.upgrade() else {
+                return false;
+            };
             let access = microphone_access();
             caption.set_text(microphone_text(access));
             if let Some(open) = open.upgrade() {
@@ -195,8 +201,16 @@ pub(super) fn page(ui: Ui, model: &Rc<Model>) -> Page {
             if let Some(unavailable) = unavailable.upgrade() {
                 unavailable.set_hidden(!watcher_unavailable());
             }
+            true
+        })
+    };
+    {
+        let refresh = refresh_microphone.clone();
+        f.sync(&microphone, move |_, _| {
+            let _ = refresh();
         });
     }
+    model.env.application_views.borrow_mut().push(Box::new(move || refresh_microphone()));
     let permission = Section::new(&ui, "Microphone")
         .content(VStack::new(&ui).spacing(8.0).push(microphone).push(open).push(unavailable));
 

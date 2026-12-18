@@ -179,12 +179,12 @@ impl GlowShape {
             left: GlowPart {
                 frame: rect(0.0, side, zone),
                 start: left,
-                end: left,
+                end: with_alpha(left, 0.0),
             },
             right: GlowPart {
                 frame: rect(w - side, side, zone),
                 start: right,
-                end: right,
+                end: with_alpha(right, 0.0),
             },
         })
     }
@@ -367,5 +367,19 @@ mod tests {
         assert_eq!(stops[0], (0.0, 1.0));
         assert_eq!(stops[8], (1.0, 0.0));
         assert!(close(stops[4].1, 0.25));
+    }
+
+    #[test]
+    fn side_strips_fade_to_zero_at_the_top_at_every_level() {
+        let size = CGSize::new(1000.0, 800.0);
+        for level in [0.0, 0.5, 1.0] {
+            let shape = GlowShape::compute(size, level, CYAN, MAGENTA).unwrap();
+            assert!(shape.left.start.a > 0.0, "level {level}: left bottom opaque");
+            assert_eq!(shape.left.end.a, 0.0, "level {level}: left top must reach 0");
+            assert!(shape.right.start.a > 0.0, "level {level}: right bottom opaque");
+            assert_eq!(shape.right.end.a, 0.0, "level {level}: right top must reach 0");
+        }
+        // The bottom band's top edge and both side strips' inner edges fade via falloff_stops.
+        assert_eq!(falloff_stops().last().copied(), Some((1.0, 0.0)));
     }
 }
