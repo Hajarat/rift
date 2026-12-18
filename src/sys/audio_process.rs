@@ -4,7 +4,6 @@
 
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
-use std::ptr::NonNull;
 
 use objc2_app_kit::NSRunningApplication;
 use objc2_core_foundation::{CFRetained, CFString};
@@ -28,7 +27,6 @@ const UID_TO_DEVICE: u32 = code(b"uidd");
 const DEFAULT_INPUT_DEVICE: u32 = code(b"dIn ");
 const PROCESS_DEVICES: u32 = code(b"pdv#");
 const PROCESS_IS_RUNNING_INPUT: u32 = code(b"piri");
-const DEVICE_UID: u32 = code(b"uid ");
 const DEVICE_IS_ALIVE: u32 = code(b"livn");
 const DEVICE_NOMINAL_SAMPLE_RATE: u32 = code(b"nsrt");
 
@@ -220,15 +218,6 @@ pub fn default_input_device() -> Option<AudioObjectId> {
         None,
     )?;
     (device != UNKNOWN_OBJECT).then_some(device)
-}
-
-/// A device's UID.
-pub fn device_uid(device: AudioObjectId) -> Option<String> {
-    let pointer: usize = read_value(device, PropertyAddress::new(DEVICE_UID, SCOPE_GLOBAL), None)?;
-    let pointer = NonNull::new(pointer as *mut CFString)?;
-    // SAFETY: CoreAudio returns a +1 CFString for this property; the caller releases it.
-    let uid = unsafe { CFRetained::from_raw(pointer) };
-    Some(uid.to_string())
 }
 
 /// Whether the device is still connected and working.

@@ -112,17 +112,10 @@ impl OverlayPanel {
     /// Updates the ring cutout path and gradient colours without implicit animation.
     pub fn set_ring_appearance(&self, geometry: &RingGeometry, style: &RingStyle) {
         let path = build_ring_path(geometry);
-        let start = make_cg_color(style.start_color);
-        let end = make_cg_color(style.end_color);
-        let start_ptr = CFRetained::as_ptr(&start).as_ptr().cast::<AnyObject>();
-        let end_ptr = CFRetained::as_ptr(&end).as_ptr().cast::<AnyObject>();
-        // SAFETY: `CGColor` is toll-free bridged to an Objective-C object (`AnyObject`) and
-        // `start` stays alive for the duration of `NSArray::from_slice`.
-        let start_obj = unsafe { &*start_ptr };
-        // SAFETY: `CGColor` is toll-free bridged to an Objective-C object (`AnyObject`) and
-        // `end` stays alive for the duration of `NSArray::from_slice`.
-        let end_obj = unsafe { &*end_ptr };
-        let colors = NSArray::from_slice(&[start_obj, end_obj]);
+        let colors = cg_color_array(&[
+            make_cg_color(style.start_color),
+            make_cg_color(style.end_color),
+        ]);
 
         with_disabled_actions(|| {
             self.mask_layer.setPath(Some(path.as_ref()));
@@ -191,14 +184,8 @@ impl GlowLayer {
     }
 
     fn update(&self, part: &GlowPart) {
-        let size = part.frame.size;
-        let hidden = !(size.width > 0.0 && size.height > 0.0);
-        self.fill.setHidden(hidden);
-        if hidden {
-            return;
-        }
         self.fill.setFrame(part.frame);
-        self.fade.setFrame(CGRect::new(CGPoint::ZERO, size));
+        self.fade.setFrame(CGRect::new(CGPoint::ZERO, part.frame.size));
         let colors = cg_color_array(&[make_cg_color(part.start), make_cg_color(part.end)]);
         // SAFETY: `colors` is an `NSArray` of `CGColor` objects, as `colors` expects.
         unsafe { self.fill.setColors(Some(&colors)) };

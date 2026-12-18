@@ -14,9 +14,8 @@ use cgs::view::{NativeView, WeakView};
 use cgs::window::Popover;
 
 use super::{Action, FormBuilder, Model, Page};
-use crate::actor::dictation::{
-    KNOWN_TOOLS, tool_matches, unavailable_message, watcher_failed_marker,
-};
+use crate::actor::dictation::{KNOWN_TOOLS, watcher_failed_marker};
+use crate::common::PRODUCT_NAME;
 use crate::common::config::{ConfigSource, GlowSettings};
 use crate::sys::audio_process::process_list_available;
 use crate::sys::mic_meter::{MicrophoneAccess, microphone_access};
@@ -58,10 +57,7 @@ fn listed_tools(
         }
     }
     for tool in glow.normalized_tools() {
-        if KNOWN_TOOLS
-            .iter()
-            .any(|(_, id, _)| tool_matches(&tool, id) && tool.len() == id.len())
-        {
+        if KNOWN_TOOLS.iter().any(|(_, id, _)| tool.eq_ignore_ascii_case(id)) {
             continue;
         }
         let name = name_for(&tool).unwrap_or_else(|| tool.clone());
@@ -183,7 +179,10 @@ pub(super) fn page(ui: Ui, model: &Rc<Model>) -> Page {
     let open = Rc::new(Button::new(&ui, "Open System Settings").on_click(|| {
         Application::open(PRIVACY_MICROPHONE);
     }));
-    let unavailable = Rc::new(Caption::new(&ui, &unavailable_message()));
+    let unavailable = Rc::new(Caption::new(
+        &ui,
+        &format!("{PRODUCT_NAME} can’t see microphone use on this Mac."),
+    ));
     {
         let open = Rc::downgrade(&open);
         let unavailable = Rc::downgrade(&unavailable);

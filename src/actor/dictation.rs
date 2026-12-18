@@ -16,7 +16,6 @@ use std::time::{Duration, Instant};
 use tracing::{info, warn};
 
 use crate::actor::{self, overlay};
-use crate::common::PRODUCT_NAME;
 use crate::common::collections::HashMap;
 use crate::common::config::GlowSettings;
 use crate::common::crash_guard::CrashGuard;
@@ -47,11 +46,6 @@ const PROCESS_CHECK: Duration = Duration::from_millis(250);
 /// The meter is restarted after this long without a reading.
 const METER_STALE: Duration = Duration::from_millis(600);
 const METER_RESTARTS_BEFORE_PULSE: u32 = 3;
-
-/// The text the Settings page shows when the watcher cannot work.
-pub fn unavailable_message() -> String {
-    format!("{PRODUCT_NAME} can’t see microphone use on this Mac.")
-}
 
 /// Written while the log reader has given up, so the Settings page (another process) can say so.
 pub fn watcher_failed_marker() -> Option<PathBuf> {
@@ -446,15 +440,13 @@ impl<P: Platform> DictationCore<P> {
             }
             true
         });
-        if let Some(active) = &self.meter {
-            let stale = now.saturating_duration_since(active.last_reading) >= METER_STALE;
-            let gone = !self.platform.device_is_alive(active.meter.device());
-            if stale || gone {
-                self.meter = None;
-                if stale {
-                    self.meter_failed();
-                }
-            }
+        // A meter on a device that went is replaced by sync_meter.
+        if self
+            .meter
+            .as_ref()
+            .is_some_and(|active| now.saturating_duration_since(active.last_reading) >= METER_STALE)
+        {
+            self.meter_failed();
         }
         self.sync_meter(now);
     }
@@ -469,7 +461,7 @@ impl<P: Platform> DictationCore<P> {
 
     /// Runs timed work: log restarts, checks while recording, and one frame of the glow.
     /// Returns what the overlay should show, when that changed.
-    pub(crate) fn tick(&mut self, now: Instant) -> Option<Option<overlay::GlowFrame>> {
+    pub(crate) fn tick(&mut self, now: Instant) -> Option<Option<GlowMotion>> {
         if let Some(at) = self.log_restart_at
             && now >= at
         {
@@ -504,10 +496,7 @@ impl<P: Platform> DictationCore<P> {
         self.motion.step(self.target, self.is_recording(), dt);
         if self.motion.is_visible() {
             self.sent_visible = true;
-            Some(Some(overlay::GlowFrame {
-                level: self.motion.level,
-                opacity: self.motion.fade,
-            }))
+            Some(Some(self.motion))
         } else {
             self.target = 0.0;
             self.motion.level = 0.0;
@@ -817,7 +806,7 @@ mod tests {
         }
 
         /// Runs frames for `seconds`, feeding each open meter one reading per frame.
-        fn run(&mut self, seconds: f64, rms: Option<f64>) -> Option<Option<overlay::GlowFrame>> {
+        fn run(&mut self, seconds: f64, rms: Option<f64>) -> Option<Option<GlowMotion>> {
             let mut last = None;
             let frames = (seconds * 60.0).round() as usize;
             for _ in 0..frames {
@@ -913,13 +902,13 @@ mod tests {
             "the device named in the log line"
         );
         let frame = h.run(0.25, Some(0.05)).flatten().unwrap();
-        assert_eq!(frame.opacity, 1.0);
+        assert_eq!(frame.fade, 1.0);
         h.line(10, PlayState::Stopped, "wireless-mic");
         assert!(!h.core.is_recording());
         assert_eq!(h.core.meter_device(), None);
         assert!(h.world.borrow().open_meters.is_empty());
         let mid = h.run(0.15, None).flatten().unwrap();
-        assert!(mid.opacity > 0.0 && mid.opacity < 1.0);
+        assert!(mid.fade > 0.0 && mid.fade < 1.0);
         assert_eq!(
             h.run(0.3, None),
             Some(None),
@@ -1048,7 +1037,7 @@ mod tests {
         assert!(h.core.is_recording());
         assert_eq!(h.core.meter_device(), Some(1));
         assert_eq!(h.world.borrow().open_meters, vec![1]);
-        assert_eq!(h.run(0.5, Some(0.05)).flatten().map(|f| f.opacity), Some(1.0));
+        assert_eq!(h.run(0.5, Some(0.05)).flatten().map(|f| f.fade), Some(1.0));
     }
 
     #[test]

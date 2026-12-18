@@ -21,7 +21,7 @@ use crate::sys::overlay_panel::{GlowPanel, OverlayPanel};
 use crate::sys::screen::{CoordinateConverter, ScreenInfo, SpaceId};
 use crate::sys::window_server::{self, LiveWindowInfo, WindowServerId};
 use crate::ui::focus_border::{RingGeometry, RingStyle};
-use crate::ui::glow::{FALLBACK_CLIP_RADIUS, GlowShape};
+use crate::ui::glow::{FALLBACK_CLIP_RADIUS, GlowMotion, GlowShape};
 
 const EFFECTIVELY_INVISIBLE_ALPHA: f32 = 0.01;
 const DISPLAY_LINK_IDLE_TIMEOUT: Duration = Duration::from_millis(150);
@@ -62,15 +62,6 @@ pub struct OverlayTargets {
     pub glow: GlowTarget,
 }
 
-/// One frame of the dictation glow, from the dictation watcher.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct GlowFrame {
-    /// Smoothed loudness, 0 to 1.
-    pub level: f64,
-    /// Fade, 0 to 1.
-    pub opacity: f64,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WindowWakeKind {
     Moved,
@@ -94,7 +85,7 @@ pub enum Event {
     },
     DisplayTick(u32),
     /// The glow's next frame, or `None` once it has faded out.
-    Glow(Option<GlowFrame>),
+    Glow(Option<GlowMotion>),
 }
 
 pub type Sender = actor::Sender<Event>;
@@ -289,7 +280,7 @@ where
     failed_windows: HashMap<WindowServerId, bool>,
     display_links: HashMap<u32, ActiveLink<D::Link>>,
     glow_settings: GlowSettings,
-    glow_frame: Option<GlowFrame>,
+    glow_frame: Option<GlowMotion>,
     glow: Option<GlowSlot<F::Glow>>,
     glow_failed: bool,
     window_source: S,
@@ -680,7 +671,7 @@ where
             slot.panel.set_frame(appkit_frame);
             slot.placed_frame = Some(appkit_frame);
         }
-        slot.panel.draw(&shape, frame.opacity, radius);
+        slot.panel.draw(&shape, frame.fade, radius);
         if slot.order != Some(order) || !slot.panel.is_visible() {
             match order {
                 GlowOrder::Above(id, level) => slot.panel.order_above(id.as_u32() as isize, level),
@@ -1145,7 +1136,7 @@ mod tests {
     }
 
     fn glow_frame(level: f64, opacity: f64) -> Event {
-        Event::Glow(Some(GlowFrame { level, opacity }))
+        Event::Glow(Some(GlowMotion { level, fade: opacity }))
     }
 
     fn glow_state(
