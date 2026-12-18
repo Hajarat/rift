@@ -54,7 +54,12 @@ impl Reactor {
             return None;
         };
         let space = space.or_else(|| self.raw_command_space())?;
-        if !self.space_state.screens.iter().any(|screen| screen.space == Some(space)) {
+        let on_visible_space = self
+            .space_state
+            .screens
+            .iter()
+            .any(|screen| screen.space == Some(space) || screen.space.is_none());
+        if !on_visible_space {
             return None;
         }
         let bundle_id = self.apps.get(&wid.pid).and_then(|app| app.info.bundle_id.clone());
@@ -672,5 +677,56 @@ mod tests {
         let glow = reactor.compute_overlay_targets().glow;
         assert!(!glow.hidden);
         assert_eq!(glow.focused, None);
+    }
+
+    #[test]
+    fn native_fullscreen_space_keeps_the_focused_glow_target_while_hiding_rings() {
+        let (mut apps, mut reactor, _) = setup_reactor();
+        let space1 = SpaceId::new(1);
+        let space2 = SpaceId::new(2);
+        let fullscreen_space = SpaceId::new(90);
+        reactor.handle_event(space_state_event(
+            vec![
+                CGRect::new(CGPoint::ZERO, CGSize::new(1920.0, 1080.0)),
+                CGRect::new(CGPoint::new(1920.0, 0.0), CGSize::new(1920.0, 1080.0)),
+            ],
+            vec![Some(space1), Some(space2)],
+        ));
+        reactor.handle_event(Event::ApplicationGloballyActivated(1));
+        reactor.handle_events(apps.make_app_with_opts(
+            1,
+            make_windows(1),
+            Some(WindowId::new(1, 1)),
+            true,
+            true,
+        ));
+        let wid = WindowId::new(1, 1);
+        let wsid = reactor.test_window_server_id(wid);
+        reactor.config.settings.ui.glow = crate::common::config::GlowSettings {
+            enabled: true,
+            tools: vec!["com.superduper.superwhisper".into()],
+        };
+
+        // Display 1 enters macOS native fullscreen: spaces.rs strips screen.space to None
+        // and records the fullscreen Space in fullscreen_spaces.
+        reactor.windows.set_window_server_space(wsid, Some(fullscreen_space));
+        let mut fs_state = crate::actor::spaces::ForwardedSpaceState::default();
+        fs_state.revision = 2;
+        fs_state.authoritative = true;
+        fs_state.membership_complete = true;
+        fs_state.screens = vec![
+            screen(1, 0.0, "uuid-1", None),
+            screen(2, 1920.0, "uuid-2", Some(space2)),
+        ];
+        fs_state.active_spaces.insert(space2);
+        fs_state.fullscreen_spaces.insert(fullscreen_space);
+        reactor.handle_event(Event::SpaceStateChanged(fs_state));
+
+        let targets = reactor.compute_overlay_targets();
+        assert!(targets.rings.is_empty(), "native fullscreen hides rings");
+        assert!(!targets.glow.hidden);
+        let focused = targets.glow.focused.expect("glow still targets native fullscreen window");
+        assert_eq!(focused.window_server_id, wsid);
+        assert_eq!(focused.space, fullscreen_space);
     }
 }

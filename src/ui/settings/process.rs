@@ -37,6 +37,9 @@ use crate::sys::screen::{ScreenId, ScreenInfo, SpaceId};
 
 type Runtime = (Vec<ScreenInfo>, Vec<ApplicationData>);
 
+/// How often an open page with live OS status (such as microphone authorization) re-reads it.
+const LIVE_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
+
 /// Daemon requests, answered in order by the IPC worker.
 enum Job {
     Source,
@@ -299,6 +302,7 @@ async fn open(
     session.pump();
     session.refresh_runtime();
     loop {
+        let poll_active = session.settings.as_ref().is_some_and(Settings::needs_live_poll);
         tokio::select! {
             // Queue edits sent before the window closed ahead of the close itself.
             biased;
@@ -312,6 +316,11 @@ async fn open(
                     return std::future::pending().await;
                 }
                 session.handle(message);
+            }
+            () = crate::sys::timer::Timer::sleep(LIVE_POLL_INTERVAL), if poll_active => {
+                if let Some(settings) = &session.settings {
+                    settings.refresh_live();
+                }
             }
         }
         // Closing leaves submitted edits to finish; then nothing remains to wait for.
@@ -409,6 +418,9 @@ impl Session {
                 self.stalled = None;
                 self.pump();
                 self.refresh_runtime();
+                if let Some(settings) = &self.settings {
+                    settings.refresh_live();
+                }
             }
             Message::RefreshRuntime => self.refresh_runtime(),
             Message::Runtime(runtime) => {

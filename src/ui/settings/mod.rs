@@ -189,9 +189,11 @@ struct Model {
 }
 
 type SyncControl = Box<dyn Fn(&ConfigSource)>;
+type LiveRefresh = Box<dyn Fn()>;
 pub(super) struct Page {
     view: Rc<dyn NativeView>,
     sync: Vec<SyncControl>,
+    live_refresh: Vec<LiveRefresh>,
     header: Option<Rc<HeaderControls>>,
     synced_revision: Cell<Option<u64>>,
 }
@@ -279,6 +281,12 @@ impl Page {
         model.syncing.set(syncing);
         self.synced_revision.set(Some(revision));
     }
+
+    fn refresh_live(&self) {
+        for refresh in &self.live_refresh {
+            refresh();
+        }
+    }
 }
 
 /// Lazy top-level pages and the chrome that follows the sidebar selection.
@@ -359,11 +367,8 @@ impl Router {
         }
         let pages = self.pages.borrow();
         let page = pages[id.index()].as_ref().unwrap();
-        if id == Category::DictationGlow {
-            // Its microphone status is read again each time the page opens.
-            page.synced_revision.set(None);
-        }
         page.synchronize(&self.model);
+        page.refresh_live();
         self.host.set_cached_page(page.view.clone());
         if let Some(toolbar) = self.toolbar.borrow().upgrade() {
             toolbar.set_page_controls(&self.ui, page.header.as_deref());
@@ -594,6 +599,25 @@ impl Settings {
             page.synchronize(self.model());
         }
     }
+
+    /// Re-reads external OS state (such as microphone authorization) on the active page,
+    /// independent of whether the configuration or running-application list changed.
+    pub fn refresh_live(&self) {
+        if let Some(page) = &self.router.pages.borrow()[self.router.current().index()] {
+            page.refresh_live();
+        }
+    }
+
+    /// Whether the active page displays external OS state that has no push notification and
+    /// needs periodic refresh while open.
+    pub fn needs_live_poll(&self) -> bool {
+        self.router
+            .pages
+            .borrow()
+            .get(self.router.current().index())
+            .and_then(|page| page.as_ref())
+            .is_some_and(|page| !page.live_refresh.is_empty())
+    }
 }
 
 impl Drop for Settings {
@@ -629,6 +653,7 @@ pub(super) struct FormBuilder {
     model: Weak<Model>,
     draft: bool,
     sync: Vec<SyncControl>,
+    live_refresh: Vec<LiveRefresh>,
     live_preview: Option<Preview>,
     /// Explain settings with help tags rather than inline info buttons.
     tooltips: bool,
@@ -640,6 +665,7 @@ impl FormBuilder {
             model: Rc::downgrade(model),
             draft: model.is_draft(),
             sync: Vec::new(),
+            live_refresh: Vec::new(),
             live_preview: None,
             tooltips: false,
         }
@@ -649,6 +675,7 @@ impl FormBuilder {
         Page {
             view: Rc::new(view),
             sync: self.sync,
+            live_refresh: self.live_refresh,
             header: None,
             synced_revision: Cell::new(None),
         }
@@ -680,6 +707,15 @@ impl FormBuilder {
         self.sync.push(Box::new(move |source| {
             if let Some(input) = weak.upgrade() {
                 update(&input, source);
+            }
+        }));
+    }
+
+    fn on_live_refresh<C: NativeView>(&mut self, view: &Rc<C>, update: impl Fn(&C) + 'static) {
+        let weak = Rc::downgrade(view);
+        self.live_refresh.push(Box::new(move || {
+            if let Some(view) = weak.upgrade() {
+                update(&view);
             }
         }));
     }

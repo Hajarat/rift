@@ -276,6 +276,7 @@ where
     targets: OverlayTargets,
     coordinate_converter: CoordinateConverter,
     screens: Vec<ScreenInfo>,
+    fullscreen_spaces: HashSet<SpaceId>,
     overview_bounds: Vec<CGRect>,
     panels: HashMap<WindowServerId, PanelSlot<F::Panel>>,
     /// Windows whose panel failed once, and so was logged. True while the window is skipped.
@@ -313,6 +314,7 @@ where
             targets: OverlayTargets::default(),
             coordinate_converter,
             screens: Vec::new(),
+            fullscreen_spaces: HashSet::default(),
             overview_bounds: Vec::new(),
             panels: HashMap::default(),
             failed_windows: HashMap::default(),
@@ -382,6 +384,7 @@ where
                 }
                 self.coordinate_converter = converter;
                 self.screens = space_state.screens;
+                self.fullscreen_spaces = space_state.fullscreen_spaces;
                 let screens = &self.screens;
                 self.display_links
                     .retain(|id, _| screens.iter().any(|screen| screen.id.as_u32() == *id));
@@ -598,8 +601,11 @@ where
     /// and the ordering.
     fn glow_placement(&self) -> Option<(CGRect, f64, GlowOrder)> {
         let tools = self.glow_settings.normalized_tools();
+        let has_fullscreen_screen = self.screens.iter().any(|screen| screen.space.is_none());
         let focused = self.targets.glow.focused.as_ref().filter(|window| {
-            self.screens.iter().any(|screen| screen.space == Some(window.space))
+            let on_screen = self.screens.iter().any(|screen| screen.space == Some(window.space))
+                || (has_fullscreen_screen && self.fullscreen_spaces.contains(&window.space));
+            on_screen
                 && !window
                     .bundle_id
                     .as_deref()
@@ -1958,5 +1964,101 @@ mod tests {
         let (core, _, _, _) = make_core();
         let on_seam = CGRect::new(CGPoint::new(1720.0, 100.0), CGSize::new(400.0, 200.0));
         assert_eq!(core.display_for_bounds(on_seam), Some(2));
+    }
+
+    #[test]
+    fn glow_frames_native_fullscreen_and_split_view_windows_and_rejects_off_space_stale_focus() {
+        let (mut core, windows, _, _) = make_core();
+        let id = WindowServerId::new(42);
+        let t0 = Instant::now();
+        let fs_space = SpaceId::new(90);
+
+        // Display 1 is in macOS native fullscreen (screen.space == None); display 2 has Space 2.
+        let mut fs_state = ForwardedSpaceState::default();
+        fs_state.authoritative = true;
+        fs_state.screens = vec![screen(1, None), screen(2, Some(2))];
+        fs_state.fullscreen_spaces.insert(fs_space);
+        core.handle_event(
+            Event::SpaceStateUpdated(CoordinateConverter::from_height(1080.0), fs_state),
+            t0,
+        );
+
+        // Fullscreen window on display 1, pointer on display 2: glow frames display 1's window.
+        windows.borrow_mut().insert(id, live_win(0.0, 0.0, 1920.0, 1080.0));
+        core.window_source.pointer.set(Some(CGPoint::new(2500.0, 500.0)));
+        core.handle_event(
+            Event::TargetsUpdated(OverlayTargets {
+                rings: Vec::new(),
+                glow: GlowTarget {
+                    focused: Some(GlowWindow {
+                        window_server_id: id,
+                        bundle_id: Some("com.example.editor".into()),
+                        space: fs_space,
+                    }),
+                    hidden: false,
+                },
+            }),
+            t0,
+        );
+        core.handle_event(glow_frame(0.5, 1.0), t0);
+        let glow = glow_state(&core);
+        assert_eq!(glow.borrow().above, Some((42, 0)));
+        assert_eq!(glow.borrow().frame.unwrap().origin.x, 0.0);
+        assert_eq!(glow.borrow().frame.unwrap().size.width, 1920.0);
+
+        // Split View: focused left half (960 wide) with pointer on right half.
+        windows.borrow_mut().insert(id, live_win(0.0, 0.0, 960.0, 1080.0));
+        core.window_source.pointer.set(Some(CGPoint::new(1500.0, 500.0)));
+        core.handle_event(glow_frame(0.6, 1.0), t0);
+        assert_eq!(glow.borrow().above, Some((42, 0)));
+        assert_eq!(glow.borrow().frame.unwrap().origin.x, 0.0);
+        assert_eq!(glow.borrow().frame.unwrap().size.width, 960.0);
+
+        // Stale focus on an inactive user Space 9 while display 1 is in fullscreen Space 90:
+        // Space 9 is not in fullscreen_spaces and not on any screen, so fall back to screen bottom.
+        core.handle_event(
+            Event::TargetsUpdated(OverlayTargets {
+                rings: Vec::new(),
+                glow: GlowTarget {
+                    focused: Some(GlowWindow {
+                        window_server_id: id,
+                        bundle_id: Some("com.example.editor".into()),
+                        space: SpaceId::new(9),
+                    }),
+                    hidden: false,
+                },
+            }),
+            t0,
+        );
+        core.handle_event(glow_frame(0.5, 1.0), t0);
+        assert_eq!(glow.borrow().above, None);
+        assert_eq!(glow.borrow().front, Some(GLOW_MAX_LEVEL));
+
+        // Stale focus on fullscreen Space 90 after display 1 leaves fullscreen back to user Space 1.
+        let mut normal_state = ForwardedSpaceState::default();
+        normal_state.authoritative = true;
+        normal_state.screens = vec![screen(1, Some(1)), screen(2, Some(2))];
+        normal_state.fullscreen_spaces.insert(fs_space);
+        core.handle_event(
+            Event::SpaceStateUpdated(CoordinateConverter::from_height(1080.0), normal_state),
+            t0,
+        );
+        core.handle_event(
+            Event::TargetsUpdated(OverlayTargets {
+                rings: Vec::new(),
+                glow: GlowTarget {
+                    focused: Some(GlowWindow {
+                        window_server_id: id,
+                        bundle_id: Some("com.example.editor".into()),
+                        space: fs_space,
+                    }),
+                    hidden: false,
+                },
+            }),
+            t0,
+        );
+        core.handle_event(glow_frame(0.5, 1.0), t0);
+        assert_eq!(glow.borrow().above, None);
+        assert_eq!(glow.borrow().front, Some(GLOW_MAX_LEVEL));
     }
 }

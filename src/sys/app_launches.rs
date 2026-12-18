@@ -105,13 +105,37 @@ mod tests {
     use super::*;
 
     #[test]
-    fn kvo_watch_registers_and_unregisters_cleanly() {
+    fn kvo_watch_delivers_running_applications_changes_until_dropped() {
         let calls = Arc::new(AtomicUsize::new(0));
         let count = calls.clone();
         let watch = AppLaunchWatch::start(move || {
             count.fetch_add(1, Ordering::Relaxed);
         });
+        let workspace = NSWorkspace::sharedWorkspace();
+        let key = running_applications_key();
+
+        let notify = || {
+            // SAFETY: `willChangeValueForKey:` is a standard NSObject KVO method on `workspace`.
+            unsafe {
+                let _: () = msg_send![&*workspace, willChangeValueForKey: key];
+            }
+            // SAFETY: `didChangeValueForKey:` pairs with `willChangeValueForKey:` to notify KVO observers.
+            unsafe {
+                let _: () = msg_send![&*workspace, didChangeValueForKey: key];
+            }
+        };
+
+        notify();
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        notify();
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+
         drop(watch);
-        assert_eq!(calls.load(Ordering::Relaxed), 0);
+        notify();
+        assert_eq!(
+            calls.load(Ordering::Relaxed),
+            2,
+            "dropping the watch must unregister it from further KVO notifications"
+        );
     }
 }

@@ -241,11 +241,7 @@ impl<P: Platform> DictationCore<P> {
                 if generation != self.log_generation || self.log.is_none() {
                     return;
                 }
-                self.log = None;
-                // Without a live reader, a Stopped line during the restart gap or after giving
-                // up would be missed while IsRunningInput stays 1; end in-flight recordings now.
-                self.recordings.clear();
-                self.sync_meter(now);
+                self.drop_log(now);
                 if ran >= HEALTHY_RUN {
                     self.log_failures = 0;
                 }
@@ -299,11 +295,22 @@ impl<P: Platform> DictationCore<P> {
             && self.platform.running_bundle_ids().iter().any(|id| self.is_ticked(id))
     }
 
+    /// Stops the log reader and ends any in-flight recordings. Without a live reader, `Stopped`
+    /// lines are missed while CoreAudio's `IsRunningInput` stays 1, so no recording may outlive
+    /// its reader.
+    fn drop_log(&mut self, now: Instant) {
+        self.log = None;
+        self.log_restart_at = None;
+        if !self.recordings.is_empty() {
+            self.recordings.clear();
+            self.sync_meter(now);
+        }
+    }
+
     /// Starts or stops the log reader to match the settings and the running apps.
     fn update_log(&mut self, now: Instant) {
         if !self.wants_log() {
-            self.log = None;
-            self.log_restart_at = None;
+            self.drop_log(now);
             return;
         }
         if self.log.is_some() || self.log_restart_at.is_some() || self.watcher_failed {
@@ -1286,6 +1293,71 @@ mod tests {
         assert!(h.core.is_reading_log());
         h.line(10, PlayState::Started, "built-in");
         h.run(0.3, Some(0.05));
+        assert!(h.core.is_recording());
+        assert_eq!(h.core.meter_device(), Some(1));
+    }
+
+    #[test]
+    fn a_recording_ends_when_its_reader_is_dropped_with_the_main_app() {
+        let mut h = Harness::new(&[TOOL]);
+        {
+            let mut w = h.world.borrow_mut();
+            w.bundles.insert(30, format!("{TOOL}.helper"));
+            w.alive.push(30);
+        }
+        h.line(30, PlayState::Started, "built-in");
+        h.run(0.3, Some(0.05));
+        assert!(h.core.is_recording(), "precondition");
+        // The app quits; its helper lingers. The reader is dropped, so no stop can be seen.
+        h.world.borrow_mut().running.retain(|id| id != TOOL);
+        h.core.handle_event(Event::AppsChanged, h.now);
+        assert!(!h.core.is_reading_log(), "precondition: reader dropped");
+        h.run(600.0, Some(0.05));
+        assert!(
+            h.world.borrow().open_meters.is_empty(),
+            "the microphone is still open 10 minutes later"
+        );
+    }
+
+    #[test]
+    fn recording_reader_contract_boundary_live_reader_vs_dropped_reader() {
+        let mut h = Harness::new(&[TOOL, OTHER_TOOL]);
+        {
+            let mut w = h.world.borrow_mut();
+            w.running.push(OTHER_TOOL.into());
+            w.bundles.insert(30, format!("{TOOL}.helper"));
+            w.alive.push(30);
+        }
+        h.line(30, PlayState::Started, "built-in");
+        h.run(0.3, Some(0.05));
+        assert!(h.core.is_recording());
+        assert_eq!(h.core.meter_device(), Some(1));
+
+        // Supported boundary: TOOL quits, but OTHER_TOOL is still running so the log reader stays
+        // live and can still observe the helper's Stopped line.
+        h.world.borrow_mut().running.retain(|id| id != TOOL);
+        h.core.handle_event(Event::AppsChanged, h.now);
+        assert!(h.core.is_reading_log());
+        assert!(h.core.is_recording());
+
+        // Outside the contract: the last ticked app quits while the helper lingers. Dropping the
+        // reader immediately ends the recording and closes the meter, and a late Started line is
+        // refused while no reader is live.
+        h.world.borrow_mut().running.clear();
+        h.core.handle_event(Event::AppsChanged, h.now);
+        assert!(!h.core.is_reading_log());
+        assert!(!h.core.is_recording());
+        assert!(h.world.borrow().open_meters.is_empty());
+
+        h.line(30, PlayState::Started, "built-in");
+        assert!(!h.core.is_recording());
+        assert!(h.world.borrow().open_meters.is_empty());
+
+        // Relaunching a ticked app restarts the reader and accepts new recordings cleanly.
+        h.world.borrow_mut().running.push(TOOL.into());
+        h.core.handle_event(Event::AppsChanged, h.now);
+        assert!(h.core.is_reading_log());
+        h.line(30, PlayState::Started, "built-in");
         assert!(h.core.is_recording());
         assert_eq!(h.core.meter_device(), Some(1));
     }

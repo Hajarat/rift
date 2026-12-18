@@ -77,6 +77,21 @@ fn microphone_text(access: MicrophoneAccess) -> &'static str {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct MicrophoneStatus {
+    caption: &'static str,
+    hide_open_button: bool,
+    hide_unavailable: bool,
+}
+
+fn microphone_status(access: MicrophoneAccess, unavailable: bool) -> MicrophoneStatus {
+    MicrophoneStatus {
+        caption: microphone_text(access),
+        hide_open_button: access == MicrophoneAccess::Allowed,
+        hide_unavailable: !unavailable,
+    }
+}
+
 /// Whether the dictation watcher can see microphone use: CoreAudio lists processes, and the
 /// app's log reader has not given up.
 fn watcher_unavailable() -> bool {
@@ -174,9 +189,9 @@ pub(super) fn page(ui: Ui, model: &Rc<Model>) -> Page {
     let tools = VStack::new(&ui).spacing(8.0).push(list).push(hint).push(add);
     let section = section.row(f.row("Show it for", tools, message));
 
-    // The microphone, read when the page opens, when config changes, and whenever the Settings
-    // window becomes active again (e.g. after answering the macOS prompt or returning from System
-    // Settings).
+    // The microphone, read when the page opens, when config changes, unconditionally whenever
+    // the Settings window becomes active again, and on a 1 s poll while this page is open
+    // (because macOS TCC provides no push notification for microphone permission changes).
     let microphone = Rc::new(Caption::new(&ui, ""));
     let open = Rc::new(Button::new(&ui, "Open System Settings").on_click(|| {
         Application::open(PRIVACY_MICROPHONE);
@@ -185,36 +200,25 @@ pub(super) fn page(ui: Ui, model: &Rc<Model>) -> Page {
         &ui,
         &format!("{PRODUCT_NAME} can’t see microphone use on this Mac."),
     ));
-    let refresh_microphone: Rc<dyn Fn() -> bool> = {
-        let microphone = Rc::downgrade(&microphone);
+    let refresh_microphone: Rc<dyn Fn(&Caption)> = {
         let open = Rc::downgrade(&open);
         let unavailable = Rc::downgrade(&unavailable);
-        Rc::new(move || {
-            let Some(caption) = microphone.upgrade() else {
-                return false;
-            };
-            let access = microphone_access();
-            caption.set_text(microphone_text(access));
+        Rc::new(move |caption: &Caption| {
+            let status = microphone_status(microphone_access(), watcher_unavailable());
+            caption.set_text(status.caption);
             if let Some(open) = open.upgrade() {
-                open.set_hidden(access == MicrophoneAccess::Allowed);
+                open.set_hidden(status.hide_open_button);
             }
             if let Some(unavailable) = unavailable.upgrade() {
-                unavailable.set_hidden(!watcher_unavailable());
+                unavailable.set_hidden(status.hide_unavailable);
             }
-            true
         })
     };
     {
         let refresh = refresh_microphone.clone();
-        f.sync(&microphone, move |_, _| {
-            let _ = refresh();
-        });
+        f.sync(&microphone, move |caption, _| refresh(caption));
     }
-    model
-        .env
-        .application_views
-        .borrow_mut()
-        .push(Box::new(move || refresh_microphone()));
+    f.on_live_refresh(&microphone, move |caption| refresh_microphone(caption));
     let permission = Section::new(&ui, "Microphone")
         .content(VStack::new(&ui).spacing(8.0).push(microphone).push(open).push(unavailable));
 
@@ -283,5 +287,62 @@ mod tests {
     fn microphone_texts_match_the_spec() {
         assert!(microphone_text(MicrophoneAccess::Allowed).starts_with("Microphone: allowed."));
         assert!(microphone_text(MicrophoneAccess::Refused).contains("The glow pulses steadily."));
+    }
+
+    #[test]
+    fn microphone_status_tracks_permission_and_watcher_availability_transitions() {
+        let initial = microphone_status(MicrophoneAccess::NotAsked, false);
+        assert!(initial.caption.starts_with("Microphone: not allowed."));
+        assert!(!initial.hide_open_button);
+        assert!(initial.hide_unavailable);
+
+        let allowed = microphone_status(MicrophoneAccess::Allowed, false);
+        assert!(allowed.caption.starts_with("Microphone: allowed."));
+        assert!(allowed.hide_open_button);
+        assert!(allowed.hide_unavailable);
+
+        let revoked_and_broken = microphone_status(MicrophoneAccess::Refused, true);
+        assert!(revoked_and_broken.caption.starts_with("Microphone: not allowed."));
+        assert!(!revoked_and_broken.hide_open_button);
+        assert!(!revoked_and_broken.hide_unavailable);
+    }
+
+    #[test]
+    fn live_refresh_runs_unconditionally_even_when_config_and_apps_are_unchanged() {
+        use std::cell::Cell;
+
+        // Mirrors Page::refresh_live / Settings::needs_live_poll without requiring AppKit.
+        let access = Rc::new(Cell::new(MicrophoneAccess::NotAsked));
+        let unavailable = Rc::new(Cell::new(false));
+        let shown = Rc::new(RefCell::new(microphone_status(access.get(), unavailable.get())));
+        let live_refresh: Vec<Box<dyn Fn()>> = vec![Box::new({
+            let (access, unavailable, shown) = (access.clone(), unavailable.clone(), shown.clone());
+            move || {
+                *shown.borrow_mut() = microphone_status(access.get(), unavailable.get());
+            }
+        })];
+        let empty_page_live_refresh: Vec<Box<dyn Fn()>> = Vec::new();
+
+        // Supported: active page with live_refresh polls and refreshes unconditionally.
+        assert!(!live_refresh.is_empty());
+        assert!(empty_page_live_refresh.is_empty(), "other pages do not poll");
+
+        // Permission granted while config and running-app list stay unchanged.
+        access.set(MicrophoneAccess::Allowed);
+        for refresh in &live_refresh {
+            refresh();
+        }
+        assert!(shown.borrow().caption.starts_with("Microphone: allowed."));
+        assert!(shown.borrow().hide_open_button);
+
+        // Permission revoked and watcher fails while page remains open.
+        access.set(MicrophoneAccess::Refused);
+        unavailable.set(true);
+        for refresh in &live_refresh {
+            refresh();
+        }
+        assert!(shown.borrow().caption.starts_with("Microphone: not allowed."));
+        assert!(!shown.borrow().hide_open_button);
+        assert!(!shown.borrow().hide_unavailable);
     }
 }
