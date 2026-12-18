@@ -42,12 +42,18 @@ let MOMENTUM_CAP = 1.5     // longest momentum tail (seconds after lift) that is
 
 // MARK: overview state
 
-/// Rift's overview is a display-sized Rift window one level above Rift's own helper windows.
+/// Rift's overview is a display-sized Rift window above the status bar, so it covers the menu bar
+/// (its level is set in src/ui/mission_control.rs). Size alone is not enough: Rift's focus border
+/// windows are as large as the window they surround and sit at that window's layer, as does its
+/// Settings window. Rift's menu bar items sit at the status bar's layer and are small.
+let STATUS_LAYER = Int(CGWindowLevelForKey(.statusWindow))
+
 func overviewOpen() -> Bool {
   guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
           as? [[String: Any]] else { return false }
   return list.contains { w in
     guard (w[kCGWindowOwnerName as String] as? String)?.lowercased() == "rift",
+          (w[kCGWindowLayer as String] as? Int ?? 0) > STATUS_LAYER,
           let b = w[kCGWindowBounds as String] as? [String: CGFloat] else { return false }
     return (b["Width"] ?? 0) >= 400 && (b["Height"] ?? 0) >= 300
   }
