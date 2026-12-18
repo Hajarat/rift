@@ -210,7 +210,11 @@ pub(super) fn page(ui: Ui, model: &Rc<Model>) -> Page {
             let _ = refresh();
         });
     }
-    model.env.application_views.borrow_mut().push(Box::new(move || refresh_microphone()));
+    model
+        .env
+        .application_views
+        .borrow_mut()
+        .push(Box::new(move || refresh_microphone()));
     let permission = Section::new(&ui, "Microphone")
         .content(VStack::new(&ui).spacing(8.0).push(microphone).push(open).push(unavailable));
 
