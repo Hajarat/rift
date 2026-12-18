@@ -2436,3 +2436,50 @@ fn border_config_round_trip() {
     assert!(parsed.settings.ui.border.unfocused);
     assert_eq!(parsed.settings.ui.border.unfocused_color, "#8899aa80");
 }
+
+#[test]
+fn glow_defaults_match_shipped_default_toml_and_stay_off() {
+    let shipped = Config::default();
+    assert_eq!(shipped.settings.ui.glow, GlowSettings::default());
+    assert!(!shipped.settings.ui.glow.enabled);
+    assert!(shipped.settings.ui.glow.tools.is_empty());
+    let minimal = Config::parse("[keys]\n[settings]").unwrap();
+    assert_eq!(minimal.settings.ui.glow, GlowSettings::default());
+    assert!(!minimal.settings.ui.glow.is_active());
+}
+
+#[test]
+fn glow_table_round_trips_and_its_tools_are_trimmed_and_deduplicated() {
+    let config = Config::parse(
+        "[keys]\n[settings.ui.glow]\nenabled = true\ntools = [\" com.superduper.superwhisper \", \"com.superduper.superwhisper\", \"dev.example.notinstalled\"]\n",
+    )
+    .unwrap();
+    let glow = &config.settings.ui.glow;
+    assert!(glow.enabled);
+    assert_eq!(glow.normalized_tools(), [
+        "com.superduper.superwhisper",
+        "dev.example.notinstalled"
+    ]);
+    assert!(glow.is_active());
+    assert!(config.validate().is_empty(), "{:?}", config.validate());
+    let text = toml::to_string(glow).unwrap();
+    let back: GlowSettings = toml::from_str(&text).unwrap();
+    assert_eq!(&back, glow);
+
+    let empty = GlowSettings {
+        enabled: true,
+        tools: vec!["  ".into()],
+    };
+    let issues = empty.validate();
+    assert_eq!(issues.len(), 1, "{issues:?}");
+    assert!(issues[0].contains("ui.glow.tools"), "{issues:?}");
+    assert!(
+        !GlowSettings {
+            enabled: false,
+            tools: vec!["a.b".into()]
+        }
+        .is_active()
+    );
+
+    assert!(Config::parse("[keys]\n[settings.ui.glow]\nmystery = 1\n").is_err());
+}

@@ -1,4 +1,4 @@
-// Modified in the Hajarat/rift fork, December 2026: the private API table and the termination handler; unsafe code is allowed here.
+// Modified in the Hajarat/rift fork, December 2026: the private API table, the termination handler and the dictation glow's audio modules; unsafe code is allowed here.
 //! Utilities for interfacing with OS-specific APIs.
 #![allow(unsafe_code, reason = "FFI lives here and nowhere else in the crate")]
 
@@ -6,6 +6,9 @@ use objc2_core_graphics::CGError;
 
 pub mod accessibility;
 pub mod app;
+pub mod app_launches;
+pub mod audio_log;
+pub mod audio_process;
 pub mod axuielement;
 pub mod border_controls;
 pub mod carbon;
@@ -24,6 +27,7 @@ pub mod haptics;
 pub mod hotkey;
 pub mod installed_apps;
 pub mod mach;
+pub mod mic_meter;
 pub mod observer;
 pub mod overlay_panel;
 pub mod power;

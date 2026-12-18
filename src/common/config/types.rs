@@ -772,6 +772,8 @@ pub struct UiSettings {
     #[serde(default)]
     pub border: BorderSettings,
     #[serde(default)]
+    pub glow: GlowSettings,
+    #[serde(default)]
     pub menu_bar: MenuBarSettings,
     #[serde(default)]
     pub stack_line: StackLineSettings,
@@ -941,6 +943,54 @@ impl BorderSettings {
         let remaining = self.width.min(min_gap - self.width);
         (remaining.is_finite() && remaining >= Self::MIN_UNFOCUSED_WIDTH).then_some(remaining)
     }
+}
+
+/// The dictation glow: a mist in the border colours while a ticked app records from a microphone.
+#[derive(Serialize, Deserialize, Debug, PartialEq, Clone, Default, ConfigSchema)]
+#[serde(deny_unknown_fields)]
+pub struct GlowSettings {
+    /// Show a glow while a ticked app is dictating (defaults to off).
+    #[serde(default)]
+    #[setting(
+        label = "Glow while dictating",
+        aliases = "dictation microphone voice mist"
+    )]
+    pub enabled: bool,
+    /// Bundle identifiers of the apps that show the glow while they record.
+    #[serde(default)]
+    #[setting(
+        label = "Show it for",
+        custom,
+        enabled_by = "enabled",
+        aliases = "dictation apps superwhisper"
+    )]
+    pub tools: Vec<String>,
+}
+
+impl GlowSettings {
+    pub fn validate(&self) -> Vec<String> {
+        if self.tools.iter().any(|tool| tool.trim().is_empty()) {
+            vec!["ui.glow.tools must not contain an empty app ID".to_string()]
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// The ticked bundle identifiers, trimmed, in order, each once. Empty entries are dropped
+    /// (validation refuses them).
+    pub fn normalized_tools(&self) -> Vec<String> {
+        let mut tools: Vec<String> = Vec::new();
+        for tool in &self.tools {
+            let tool = tool.trim();
+            if !tool.is_empty() && !tools.iter().any(|seen| seen == tool) {
+                tools.push(tool.to_string());
+            }
+        }
+        tools
+    }
+
+    /// Whether the glow can show at all: switched on with at least one app ticked.
+    pub fn is_active(&self) -> bool { self.enabled && !self.normalized_tools().is_empty() }
 }
 
 #[derive(Serialize, Deserialize, Debug, PartialEq, Clone, ConfigSchema)]
@@ -1937,6 +1987,7 @@ impl Settings {
 
         issues.extend(self.layout.validate());
         issues.extend(self.ui.border.validate());
+        issues.extend(self.ui.glow.validate());
         issues.extend(self.ui.stack_line.validate());
 
         if !(0.10..=0.45).contains(&self.drag_drop.drop_zone_fraction) {

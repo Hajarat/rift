@@ -257,6 +257,12 @@ end_color = "#dc41e3"
 unfocused = false
 unfocused_color = "#7d889473"
 
+[settings.ui.glow]
+# a mist in the border colours while a ticked app dictates (defaults to off)
+enabled = false
+# bundle IDs of the apps that show it, e.g. ["com.superduper.superwhisper"]
+tools = []
+
 [settings.ui.stack_line]
 # native tabs beside stacked windows (defaults to on)
 enabled = true

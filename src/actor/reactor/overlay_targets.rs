@@ -1,17 +1,55 @@
-//! Pure computation of overlay focus-ring targets from reactor state.
+//! Pure computation of overlay focus-ring and glow targets from reactor state.
 
 use super::Reactor;
 use crate::actor::app::WindowId;
-use crate::actor::overlay::{OverlayTargets, RingTarget};
+use crate::actor::overlay::{GlowTarget, GlowWindow, OverlayTargets, RingTarget};
 use crate::sys::screen::SpaceId;
 use crate::sys::window_server::WindowServerId;
 
 impl Reactor {
-    /// Computes the desired overlay rings from the current reactor state.
+    /// Computes the desired overlay rings and glow placement from the current reactor state.
     pub(crate) fn compute_overlay_targets(&self) -> OverlayTargets {
+        OverlayTargets {
+            rings: self.compute_ring_targets(),
+            glow: self.compute_glow_target(),
+        }
+    }
+
+    /// Where the dictation glow may go. Unlike the rings it shows in fullscreen. Left at its
+    /// default while the glow is off, so focus changes then send the overlay nothing new.
+    fn compute_glow_target(&self) -> GlowTarget {
+        if !self.config.settings.ui.glow.is_active() {
+            return GlowTarget::default();
+        }
+        if self.is_mission_control_active() || self.refreshes_blocked() {
+            return GlowTarget { focused: None, hidden: true };
+        }
+        GlowTarget {
+            focused: self.glow_window(),
+            hidden: false,
+        }
+    }
+
+    fn glow_window(&self) -> Option<GlowWindow> {
+        let wid = self.main_window()?;
+        let window_server_id = if let Some(window) = self.windows.window(wid) {
+            if !window.info.is_standard || window.info.is_minimized {
+                return None;
+            }
+            window.info.sys_id?
+        } else if self.main_window_tracker.window_server_focus() == Some(wid) {
+            WindowServerId::from(wid)
+        } else {
+            return None;
+        };
+        let bundle_id = self.apps.get(&wid.pid).and_then(|app| app.info.bundle_id.clone());
+        Some(GlowWindow { window_server_id, bundle_id })
+    }
+
+    fn compute_ring_targets(&self) -> Vec<RingTarget> {
         let border = &self.config.settings.ui.border;
         if !border.enabled || self.is_mission_control_active() || self.refreshes_blocked() {
-            return OverlayTargets::default();
+            return Vec::new();
         }
 
         let move_dragged = self
@@ -73,7 +111,7 @@ impl Reactor {
             rings.extend(unfocused);
         }
 
-        OverlayTargets { rings }
+        rings
     }
 
     fn space_allows_overlay_rings(&self, space: SpaceId) -> bool {
@@ -239,6 +277,56 @@ mod tests {
         while rx.try_recv().is_ok() {}
         reactor.publish_overlay_targets();
         assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn the_glow_target_follows_the_focused_window_even_in_fullscreen_and_hides_in_mission_control()
+    {
+        let (mut apps, mut reactor, _) = setup_reactor();
+        let space = SpaceId::new(1);
+        reactor.handle_event(space_state_event(
+            vec![CGRect::new(CGPoint::ZERO, CGSize::new(1000.0, 800.0))],
+            vec![Some(space)],
+        ));
+        reactor.handle_event(Event::ApplicationGloballyActivated(1));
+        reactor.handle_events(apps.make_app_with_opts(
+            1,
+            make_windows(2),
+            Some(WindowId::new(1, 1)),
+            true,
+            true,
+        ));
+        let w1 = reactor.test_window_server_id(WindowId::new(1, 1));
+
+        // Off: nothing changes for the glow, so focus changes send nothing new.
+        assert_eq!(
+            reactor.compute_overlay_targets().glow,
+            overlay::GlowTarget::default()
+        );
+
+        reactor.config.settings.ui.glow = crate::common::config::GlowSettings {
+            enabled: true,
+            tools: vec!["com.superduper.superwhisper".into()],
+        };
+        let glow = reactor.compute_overlay_targets().glow;
+        assert!(!glow.hidden);
+        assert_eq!(glow.focused.map(|w| w.window_server_id), Some(w1));
+
+        // Unlike the rings, the glow stays in fullscreen.
+        reactor.handle_event(Event::Command(Command::Layout(LayoutCommand::ToggleFullscreen)));
+        assert!(reactor.compute_overlay_targets().rings.is_empty());
+        let glow = reactor.compute_overlay_targets().glow;
+        assert_eq!(glow.focused.map(|w| w.window_server_id), Some(w1));
+
+        // The border's switch does not affect it either.
+        reactor.config.settings.ui.border.enabled = false;
+        assert!(reactor.compute_overlay_targets().glow.focused.is_some());
+
+        reactor.handle_event(Event::MissionControlNativeEntered);
+        let glow = reactor.compute_overlay_targets().glow;
+        assert!(glow.hidden && glow.focused.is_none());
+        reactor.handle_event(Event::MissionControlNativeExited);
+        assert!(!reactor.compute_overlay_targets().glow.hidden);
     }
 
     #[test]

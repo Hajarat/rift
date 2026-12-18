@@ -1,4 +1,5 @@
-// Modified in the Hajarat/rift fork, December 2026: reasons on its allow attributes, for the lint gates.
+// Modified in the Hajarat/rift fork, December 2026: reasons on its allow attributes, for the lint gates;
+// one bundle's identifier, for the dictation glow.
 //! Installed application discovery from bundle metadata, safe to run off the main thread.
 use std::path::Path;
 
@@ -40,6 +41,11 @@ fn scan(directory: &Path, depth: usize, apps: &mut Vec<(String, String)>) {
             scan(&path, depth - 1, apps);
         }
     }
+}
+
+/// The bundle identifier of the app bundle at `path`.
+pub(crate) fn bundle_identifier(path: &Path) -> Option<String> {
+    objc2::rc::autoreleasepool(|_| bundle(path)).map(|(_, id)| id)
 }
 
 #[allow(

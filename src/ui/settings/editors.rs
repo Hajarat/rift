@@ -1,4 +1,4 @@
-// Modified in the Hajarat/rift fork, December 2026: three layouts (bsp, master_stack, scrolling) and a workspace floating flag.
+// Modified in the Hajarat/rift fork, December 2026: three layouts (bsp, master_stack, scrolling) and a workspace floating flag; the Dictation Glow page.
 use cgs::collection::SettingsList;
 use cgs::controls::{
     AddRemoveControl, Button, Checkbox, IconButton, NumberField, Popup, SheetActions,
@@ -1098,7 +1098,7 @@ fn rule_behavior(rule: &AppWorkspaceRule) -> String {
 use super::applications::{AppMatch, Choice};
 
 /// One application search/list used by both matcher editors.
-fn application_picker(
+pub(super) fn application_picker(
     ui: Ui,
     model: &Rc<Model>,
     height: f64,

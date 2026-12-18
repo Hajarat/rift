@@ -9,7 +9,7 @@ export HOME="$fixture/home"
 mkdir -p "$fixture/checkout" "$HOME/.config/borders" "$fixture/elsewhere"
 cp -R setup "$fixture/checkout/"
 setup="$fixture/checkout/setup"
-for helper in trackswipe miclevel; do
+for helper in trackswipe; do
   dir="$HOME/.hammerspoon/$helper"
   mkdir -p "$dir"
   touch "$dir/$helper"
@@ -114,6 +114,30 @@ check script-symlink link "$fixture/elsewhere/setup/run"
 # A missing component followed by .. has no physical parent to verify.
 ln -s "$setup/missing/../bordersrc" "$rc"
 check ambiguous-parent link
+
+# The old dictation glow: its links and built mic helper go only when they are this checkout's.
+glow="$HOME/.hammerspoon/dictation-glow.lua"
+mic="$HOME/.hammerspoon/miclevel"
+mkdir -p "$mic"
+ln -s "$setup/hammerspoon/dictation-glow.lua" "$glow"
+ln -s "$setup/hammerspoon/miclevel/miclevel.swift" "$mic/miclevel.swift"
+touch "$mic/miclevel" "$mic/.built-from"
+ln -s "$other" "$rc"
+check old-glow-removed link "$installer"
+if [ -e "$glow" ] || [ -L "$glow" ] || [ -e "$mic" ]; then
+  echo "old-glow-removed: the old glow link or mic helper is still there" >&2
+  failed=1
+fi
+mkdir -p "$mic"
+ln -s "$other" "$glow"
+ln -s "$other" "$mic/miclevel.swift"
+touch "$mic/miclevel"
+ln -s "$other" "$rc"
+check unrelated-glow-kept link "$installer"
+if [ ! -L "$glow" ] || [ ! -f "$mic/miclevel" ]; then
+  echo "unrelated-glow-kept: a glow file that is not this checkout's was removed" >&2
+  failed=1
+fi
 
 # The installer must not mistake a different config link for the current one either.
 config="$HOME/.config/rift/config.toml"

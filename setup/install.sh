@@ -1,6 +1,6 @@
 #!/bin/bash
 # Links this folder's files to where Rift and Hammerspoon look for them, and builds
-# the two Swift helpers. Safe to run again. Anything in the way is moved to a backup folder.
+# the Swift helper. Safe to run again. Anything in the way is moved to a backup folder.
 # It does not install or restart any app.
 set -euo pipefail
 installer=$(perl -MCwd=abs_path -e 'print(abs_path(shift) // die $!)' -- "$0")
@@ -84,8 +84,21 @@ if [ -L "$old" ] && in_this_repo "$old"; then
   rm -f "$old"
   echo "removed old link $old"
 fi
+# Rift draws the dictation glow itself now: remove the old script's link and the mic helper,
+# but only what this checkout put there.
+old="$HOME/.hammerspoon/dictation-glow.lua"
+if [ -L "$old" ] && in_this_repo "$old"; then
+  rm -f "$old"
+  echo "removed old link $old"
+fi
+old="$HOME/.hammerspoon/miclevel"
+if [ -L "$old/miclevel.swift" ] && in_this_repo "$old/miclevel.swift"; then
+  rm -f "$old/miclevel.swift" "$old/miclevel" "$old/miclevel.new" "$old/.built-from"
+  rmdir "$old" 2>/dev/null || true
+  echo "removed old helper $old"
+fi
 for f in "$here"/hammerspoon/*.lua; do link "hammerspoon/${f##*/}" "$HOME/.hammerspoon/${f##*/}"; done
-for h in trackswipe miclevel; do
+for h in trackswipe; do
   link "hammerspoon/$h/$h.swift" "$HOME/.hammerspoon/$h/$h.swift"
   build "$h"
 done

@@ -1,4 +1,4 @@
-// Modified in the Hajarat/rift fork, December 2026: the Licenses page and open_page; the
+// Modified in the Hajarat/rift fork, December 2026: the Licenses page, the Dictation Glow page and open_page; the
 // upstream update check is removed.
 //! Lazy main-thread Settings composition. ConfigActor owns all mutations and persistence.
 use std::cell::{Cell, RefCell};
@@ -37,6 +37,7 @@ mod applications;
 mod border;
 mod commands;
 mod editors;
+mod glow;
 mod interface;
 mod interface_preview;
 mod layouts;
@@ -76,6 +77,7 @@ pub(super) enum Category {
     Overview,
     StackTabs,
     Border,
+    DictationGlow,
     Advanced,
     About,
     Licenses,
@@ -85,7 +87,7 @@ impl Category {
 
     fn title(self) -> &'static str { CATEGORIES[self.index()].1 }
 }
-pub(super) const CATEGORIES: [(Category, &str, &str); 13] = [
+pub(super) const CATEGORIES: [(Category, &str, &str); 14] = [
     (Category::General, "General", "gearshape"),
     (Category::Layouts, "Layouts", "rectangle.split.2x2"),
     (Category::Workspaces, "Workspaces", "square.grid.2x2"),
@@ -96,6 +98,7 @@ pub(super) const CATEGORIES: [(Category, &str, &str); 13] = [
     (Category::Overview, "Overview", "rectangle.3.group"),
     (Category::StackTabs, "Stack Tabs", "square.stack.3d.up"),
     (Category::Border, "Border", "square.dashed"),
+    (Category::DictationGlow, "Dictation Glow", "waveform"),
     (Category::Advanced, "Advanced", "slider.horizontal.3"),
     (Category::About, "About", "info.circle"),
     (Category::Licenses, "Licenses", "doc.text"),
@@ -356,6 +359,10 @@ impl Router {
         }
         let pages = self.pages.borrow();
         let page = pages[id.index()].as_ref().unwrap();
+        if id == Category::DictationGlow {
+            // Its microphone status is read again each time the page opens.
+            page.synced_revision.set(None);
+        }
         page.synchronize(&self.model);
         self.host.set_cached_page(page.view.clone());
         if let Some(toolbar) = self.toolbar.borrow().upgrade() {

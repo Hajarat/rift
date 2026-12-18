@@ -201,9 +201,6 @@ riftTitleDblTap = hs.eventtap.new({ T.leftMouseDown }, function(e)
 end)
 riftTitleDblTap:start()
 
--- Edge glow on the focused window while Superwhisper dictates
-dictationGlow = require("dictation-glow")
-
 -- Three-finger up/down swipes -> Rift overview
 trackpadSwipe = require("trackpad-swipe")
 

@@ -1,4 +1,4 @@
-// Modified in the Hajarat/rift fork, December 2026: the Licenses page.
+// Modified in the Hajarat/rift fork, December 2026: the Licenses and Dictation Glow pages.
 //! Settings destinations and navigation behavior.
 use cgs::Ui;
 use cgs::settings::{SettingsBadge, SettingsDestination, SettingsNavigation};
@@ -31,7 +31,8 @@ impl SettingsSidebar {
                     Category::MenuBar
                     | Category::Overview
                     | Category::StackTabs
-                    | Category::Border => SettingsBadge::Teal,
+                    | Category::Border
+                    | Category::DictationGlow => SettingsBadge::Teal,
                 },
                 starts_group: matches!(
                     id,

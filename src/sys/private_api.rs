@@ -107,6 +107,10 @@ pub static WINDOW_ITERATOR: &[&Symbol] = &[
     &symbols::SLSWindowIteratorGetConstraints,
 ];
 
+/// Read on its own, outside [`WINDOW_ITERATOR`]: a macOS without it only loses exact
+/// window corners, and the overlay falls back to its fixed corner shape.
+pub static WINDOW_CORNERS: &Symbol = &symbols::SLSWindowIteratorGetCornerRadii;
+
 /// The functions that build and run a filtered window query. Without
 /// `SLSWindowQuerySetValue` a query would run with no owner, Space or tag filter.
 pub static WINDOW_QUERY: &[&Symbol] = &[
@@ -379,6 +383,10 @@ private_functions! {
     unsafe fn SLSWindowIteratorCopyTitle(iterator: *mut CFType) -> *mut CFString;
     ["window queries", 1.0]
     unsafe fn SLSWindowIteratorGetAlpha(iterator: *mut CFType) -> f32;
+    /// A CFArray of four CFNumbers, one radius per corner, owned by the iterator (probe 2,
+    /// macOS 27.2.1). Not in [`WINDOW_ITERATOR`]: see [`WINDOW_CORNERS`].
+    ["exact window corners", std::ptr::null_mut()]
+    unsafe fn SLSWindowIteratorGetCornerRadii(iterator: *mut CFType) -> *mut CFArray<CFNumber>;
     ["window queries", CGError::Failure]
     unsafe fn SLSWindowIteratorGetConstraints(
         iterator: *mut CFType,
@@ -454,6 +462,18 @@ mod tests {
     }
 
     #[test]
+    fn the_corner_function_stays_outside_the_iterator_group() {
+        assert!(!WINDOW_ITERATOR.iter().any(|s| s.name() == WINDOW_CORNERS.name()));
+        MISSING.with(|missing| missing.borrow_mut().push(WINDOW_CORNERS.name()));
+        assert!(
+            has_all(WINDOW_ITERATOR),
+            "the iterator still works without exact corners"
+        );
+        assert_eq!(WINDOW_CORNERS.address(), 0);
+        MISSING.with(|missing| missing.borrow_mut().clear());
+    }
+
+    #[test]
     fn one_missing_member_switches_its_whole_group_off() {
         for group in [
             WINDOW_ITERATOR,
@@ -475,7 +495,7 @@ mod tests {
         let grouped = |name: &str, group: &[&Symbol]| group.iter().any(|s| s.name() == name);
         for symbol in PRIVATE_SYMBOLS {
             let name = symbol.name();
-            if name.starts_with("SLSWindowIterator") {
+            if name.starts_with("SLSWindowIterator") && name != WINDOW_CORNERS.name() {
                 assert!(grouped(name, WINDOW_ITERATOR), "{name}");
             }
             if name.starts_with("SLSWindowQuery") {

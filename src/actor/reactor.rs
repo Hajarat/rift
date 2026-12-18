@@ -2862,6 +2862,7 @@ impl Reactor {
             && let Err(error) = tx.try_send(overlay::Event::ConfigUpdated {
                 border: config.settings.ui.border.clone(),
                 gaps: config.settings.layout.gaps.clone(),
+                glow: config.settings.ui.glow.clone(),
             })
         {
             warn!(%error, "failed to update overlay config");

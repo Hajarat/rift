@@ -1,4 +1,4 @@
-// Modified in the Hajarat/rift fork, December 2026: three layouts (bsp, master_stack, scrolling) and a workspace floating flag.
+// Modified in the Hajarat/rift fork, December 2026: three layouts (bsp, master_stack, scrolling) and a workspace floating flag; the Dictation Glow page.
 //! Searchable settings destinations, without constructing hidden page trees.
 use cgs::settings::SettingsSearchRow;
 
@@ -254,6 +254,13 @@ const MANUAL: &[(Category, Option<LayoutMode>, &str, &str, &str)] = &[
         "border focus ring outline color gradient width unfocused",
     ),
     (
+        DictationGlow,
+        None,
+        "Dictation Glow",
+        "Dictation Glow",
+        "dictation glow microphone voice superwhisper mist",
+    ),
+    (
         Advanced,
         None,
         "Advanced",
@@ -379,6 +386,7 @@ fn catalog() -> &'static [Entry] {
         }));
         append::<StackLineSettings>(&mut out, "", StackTabs, None, "Stack Tabs");
         append::<BorderSettings>(&mut out, "", Border, None, "Border");
+        append::<GlowSettings>(&mut out, "", DictationGlow, None, "Dictation Glow");
         append::<LayoutSettings>(&mut out, "", Layouts, None, "Layouts");
         append::<BaseLayoutSettings>(&mut out, "", Layouts, None, "Layouts › Shared settings");
         for (title, layout) in super::pages::layouts() {
