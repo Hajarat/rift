@@ -5,6 +5,7 @@ use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::rc::{Rc, Weak};
 use std::sync::Arc;
+use std::time::Duration;
 
 use cgs::app::ApplicationIcons;
 use cgs::controls::{
@@ -27,6 +28,7 @@ use objc2_app_kit::{
     NSScroller, NSScrollerStyle,
 };
 use rift_protocol::ApplicationData;
+use tokio::sync::Notify;
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::actor::config::SourceEdit;
@@ -289,13 +291,59 @@ impl Page {
     }
 }
 
+/// How often the page on screen re-reads what macOS changes without telling anyone.
+const LIVE_POLL_INTERVAL: Duration = Duration::from_secs(1);
+
+/// The page on screen, and every re-read of its live macOS status, such as the microphone
+/// permission: when the page opens, when Settings is refocused, and once a second while the
+/// page shows any. It needs no window, so tests drive it through the real session.
+#[derive(Default)]
+struct LivePage {
+    page: RefCell<Weak<Page>>,
+    opened: Notify,
+}
+
+// A refresh that nothing calls any more must fail the build, not go stale unnoticed.
+#[deny(dead_code)]
+impl LivePage {
+    /// Makes `page` the one on screen, with its live status up to date, and returns its view.
+    fn open(&self, page: &Rc<Page>) -> Rc<dyn NativeView> {
+        *self.page.borrow_mut() = Rc::downgrade(page);
+        page.refresh_live();
+        self.opened.notify_one();
+        page.view.clone()
+    }
+
+    fn current(&self) -> Option<Rc<Page>> { self.page.borrow().upgrade() }
+
+    fn refresh(&self) {
+        if let Some(page) = self.current() {
+            page.refresh_live();
+        }
+    }
+
+    /// Never returns. Sleeps only while the page on screen has live status, and otherwise waits
+    /// for the next page to open.
+    async fn poll<F: Future<Output = ()>>(&self, sleep: impl Fn(Duration) -> F) {
+        loop {
+            if self.current().is_some_and(|page| !page.live_refresh.is_empty()) {
+                sleep(LIVE_POLL_INTERVAL).await;
+                self.refresh();
+            } else {
+                self.opened.notified().await;
+            }
+        }
+    }
+}
+
 /// Lazy top-level pages and the chrome that follows the sidebar selection.
 struct Router {
     ui: Ui,
     model: Rc<Model>,
     host: Rc<PageHost>,
     /// Built lazily and kept while the window is open.
-    pages: RefCell<Vec<Option<Page>>>,
+    pages: RefCell<Vec<Option<Rc<Page>>>>,
+    live: Rc<LivePage>,
     selected: Cell<Category>,
     history: RefCell<SettingsHistory<Category>>,
     layouts: std::cell::OnceCell<Rc<layouts::Inspector>>,
@@ -360,7 +408,7 @@ impl Router {
             } else {
                 pages::build(self.ui, &self.model, id)
             };
-            self.pages.borrow_mut()[id.index()] = Some(page);
+            self.pages.borrow_mut()[id.index()] = Some(Rc::new(page));
             if id == Category::General {
                 timing::finish(page_timing, "initial page construction");
             }
@@ -368,8 +416,7 @@ impl Router {
         let pages = self.pages.borrow();
         let page = pages[id.index()].as_ref().unwrap();
         page.synchronize(&self.model);
-        page.refresh_live();
-        self.host.set_cached_page(page.view.clone());
+        self.host.set_cached_page(self.live.open(page));
         if let Some(toolbar) = self.toolbar.borrow().upgrade() {
             toolbar.set_page_controls(&self.ui, page.header.as_deref());
             let trailing = (id == Category::Layouts).then(|| self.layouts().default_control());
@@ -454,6 +501,7 @@ impl Settings {
             model: Model::new(env.clone(), source, None),
             host: host.clone(),
             pages: RefCell::new((0..CATEGORIES.len()).map(|_| None).collect()),
+            live: Rc::default(),
             selected: Cell::new(Category::General),
             history: RefCell::new(SettingsHistory::new(Category::General)),
             layouts: std::cell::OnceCell::new(),
@@ -599,25 +647,6 @@ impl Settings {
             page.synchronize(self.model());
         }
     }
-
-    /// Re-reads external OS state (such as microphone authorization) on the active page,
-    /// independent of whether the configuration or running-application list changed.
-    pub fn refresh_live(&self) {
-        if let Some(page) = &self.router.pages.borrow()[self.router.current().index()] {
-            page.refresh_live();
-        }
-    }
-
-    /// Whether the active page displays external OS state that has no push notification and
-    /// needs periodic refresh while open.
-    pub fn needs_live_poll(&self) -> bool {
-        self.router
-            .pages
-            .borrow()
-            .get(self.router.current().index())
-            .and_then(|page| page.as_ref())
-            .is_some_and(|page| !page.live_refresh.is_empty())
-    }
 }
 
 impl Drop for Settings {
@@ -711,6 +740,8 @@ impl FormBuilder {
         }));
     }
 
+    /// Registers status that only a fresh read can keep true, for [`LivePage`] to refresh.
+    #[deny(dead_code)]
     fn on_live_refresh<C: NativeView>(&mut self, view: &Rc<C>, update: impl Fn(&C) + 'static) {
         let weak = Rc::downgrade(view);
         self.live_refresh.push(Box::new(move || {

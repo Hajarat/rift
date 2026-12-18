@@ -306,43 +306,4 @@ mod tests {
         assert!(!revoked_and_broken.hide_open_button);
         assert!(!revoked_and_broken.hide_unavailable);
     }
-
-    #[test]
-    fn live_refresh_runs_unconditionally_even_when_config_and_apps_are_unchanged() {
-        use std::cell::Cell;
-
-        // Mirrors Page::refresh_live / Settings::needs_live_poll without requiring AppKit.
-        let access = Rc::new(Cell::new(MicrophoneAccess::NotAsked));
-        let unavailable = Rc::new(Cell::new(false));
-        let shown = Rc::new(RefCell::new(microphone_status(access.get(), unavailable.get())));
-        let live_refresh: Vec<Box<dyn Fn()>> = vec![Box::new({
-            let (access, unavailable, shown) = (access.clone(), unavailable.clone(), shown.clone());
-            move || {
-                *shown.borrow_mut() = microphone_status(access.get(), unavailable.get());
-            }
-        })];
-        let empty_page_live_refresh: Vec<Box<dyn Fn()>> = Vec::new();
-
-        // Supported: active page with live_refresh polls and refreshes unconditionally.
-        assert!(!live_refresh.is_empty());
-        assert!(empty_page_live_refresh.is_empty(), "other pages do not poll");
-
-        // Permission granted while config and running-app list stay unchanged.
-        access.set(MicrophoneAccess::Allowed);
-        for refresh in &live_refresh {
-            refresh();
-        }
-        assert!(shown.borrow().caption.starts_with("Microphone: allowed."));
-        assert!(shown.borrow().hide_open_button);
-
-        // Permission revoked and watcher fails while page remains open.
-        access.set(MicrophoneAccess::Refused);
-        unavailable.set(true);
-        for refresh in &live_refresh {
-            refresh();
-        }
-        assert!(shown.borrow().caption.starts_with("Microphone: not allowed."));
-        assert!(!shown.borrow().hide_open_button);
-        assert!(!shown.borrow().hide_unavailable);
-    }
 }

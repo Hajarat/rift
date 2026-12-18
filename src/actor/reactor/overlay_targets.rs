@@ -32,34 +32,30 @@ impl Reactor {
         }
     }
 
+    /// The focused window, if its Space is on a display now, a macOS fullscreen Space included.
+    /// Only recorded facts name that Space: guessing one from the window's frame would always
+    /// name a shown Space, and so accept a window nobody can see.
     fn glow_window(&self) -> Option<GlowWindow> {
         let wid = self.main_window()?;
+        let sampled_space = (self.main_window_tracker.window_server_focus() == Some(wid))
+            .then(|| self.main_window_tracker.native_space())
+            .flatten();
         let (window_server_id, space) = if let Some(window) = self.windows.window(wid) {
             if !window.info.is_standard || window.info.is_minimized {
                 return None;
             }
-            let wsid = window.info.sys_id?;
             let space = self
                 .windows
                 .native_space(wid)
                 .or_else(|| self.assigned_space_for_window_id(wid))
-                .or_else(|| self.best_space_for_frame(&window.frame_monotonic));
-            (wsid, space)
-        } else if self.main_window_tracker.window_server_focus() == Some(wid) {
-            (
-                WindowServerId::from(wid),
-                self.main_window_tracker.native_space(),
-            )
+                .or(sampled_space)?;
+            (window.info.sys_id?, space)
         } else {
-            return None;
+            (WindowServerId::from(wid), sampled_space?)
         };
-        let space = space.or_else(|| self.raw_command_space())?;
-        let on_visible_space = self
-            .space_state
-            .screens
-            .iter()
-            .any(|screen| screen.space == Some(space) || screen.space.is_none());
-        if !on_visible_space {
+        let shown = self.space_state.screens.iter().any(|screen| screen.space == Some(space))
+            || self.space_state.shown_fullscreen_spaces.contains(&space);
+        if !shown {
             return None;
         }
         let bundle_id = self.apps.get(&wid.pid).and_then(|app| app.info.bundle_id.clone());
@@ -720,6 +716,7 @@ mod tests {
         ];
         fs_state.active_spaces.insert(space2);
         fs_state.fullscreen_spaces.insert(fullscreen_space);
+        fs_state.shown_fullscreen_spaces.insert(fullscreen_space);
         reactor.handle_event(Event::SpaceStateChanged(fs_state));
 
         let targets = reactor.compute_overlay_targets();
@@ -728,5 +725,108 @@ mod tests {
         let focused = targets.glow.focused.expect("glow still targets native fullscreen window");
         assert_eq!(focused.window_server_id, wsid);
         assert_eq!(focused.space, fullscreen_space);
+    }
+
+    /// What one display shows: a user Space or a macOS fullscreen Space.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Shows {
+        User(u64),
+        Fullscreen(u64),
+    }
+
+    /// A settled sample at the current revision. Fullscreen Spaces 90 to 92 always exist.
+    fn shows(reactor: &mut Reactor, displays: &[Shows]) {
+        let screens = displays.iter().zip(1..).map(|(shows, id)| {
+            let space = match shows {
+                Shows::User(space) => Some(SpaceId::new(*space)),
+                Shows::Fullscreen(_) => None,
+            };
+            screen(id, f64::from(id - 1) * 1000.0, &format!("uuid-{id}"), space)
+        });
+        let mut state = crate::actor::reactor::testing::forwarded_space_state(screens.collect());
+        state.fullscreen_spaces = (90..=92).map(SpaceId::new).collect();
+        state.shown_fullscreen_spaces = displays
+            .iter()
+            .filter_map(|shows| match shows {
+                Shows::Fullscreen(space) => Some(SpaceId::new(*space)),
+                Shows::User(_) => None,
+            })
+            .collect();
+        reactor.handle_event(Event::SpaceStateChanged(state));
+    }
+
+    /// The boundary of the glow's contract: the focused window is framed exactly when its
+    /// recorded Space is on a display now, whatever the other display shows.
+    #[test]
+    fn the_glow_targets_the_focused_window_exactly_when_its_space_is_shown() {
+        use Shows::{Fullscreen, User};
+
+        let (mut reactor, left, _) = two_display_reactor();
+        reactor.config.settings.ui.glow = crate::common::config::GlowSettings {
+            enabled: true,
+            tools: vec!["com.superduper.superwhisper".into()],
+        };
+        let (wid, wsid) = (WindowId::new(1, 1), WindowServerId::new(101));
+        reactor.handle_event(Event::ApplicationGloballyActivated(1));
+        reactor.handle_event(Event::WindowServerFocusChanged(wid, left, None));
+
+        let all = [
+            User(1),
+            User(2),
+            User(3),
+            Fullscreen(90),
+            Fullscreen(91),
+            Fullscreen(92),
+        ];
+        let mut layouts: Vec<Vec<Shows>> = all.iter().map(|shows| vec![*shows]).collect();
+        for first in all {
+            layouts.extend(all.iter().filter(|s| **s != first).map(|second| vec![first, *second]));
+        }
+        // Each layout follows the last without a Space change signal, so a switch from one
+        // fullscreen Space to another has to arrive through the sample alone.
+        for layout in &layouts {
+            shows(&mut reactor, layout);
+            for home in all {
+                let (User(space) | Fullscreen(space)) = home;
+                let space = SpaceId::new(space);
+                reactor.windows.set_window_server_space(wsid, Some(space));
+                let glow = reactor.compute_overlay_targets().glow;
+                assert!(!glow.hidden);
+                assert_eq!(
+                    glow.focused.map(|window| (window.window_server_id, window.space)),
+                    layout.contains(&home).then_some((wsid, space)),
+                    "window on {home:?}, displays show {layout:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_window_with_no_recorded_space_gets_no_glow() {
+        let (mut reactor, left, _) = two_display_reactor();
+        reactor.config.settings.ui.glow = crate::common::config::GlowSettings {
+            enabled: true,
+            tools: vec!["com.superduper.superwhisper".into()],
+        };
+        reactor.config.settings.ui.border.enabled = false;
+        let (wid, wsid) = (WindowId::new(1, 1), WindowServerId::new(101));
+        let target = |reactor: &Reactor| {
+            reactor.compute_overlay_targets().glow.focused.map(|window| window.space)
+        };
+        reactor.handle_event(Event::ApplicationGloballyActivated(1));
+        reactor.handle_event(Event::WindowServerFocusChanged(wid, left, None));
+        assert_eq!(target(&reactor), Some(left));
+
+        // With nothing recorded natively, the assigned workspace decides, as for the rings.
+        reactor.windows.set_window_server_space(wsid, None);
+        assert_eq!(target(&reactor), Some(left));
+
+        // An unmanaged window has only the Space of its focus sample.
+        let unmanaged = WindowId::new(1, 77);
+        for (space, shown) in [(left, true), (SpaceId::new(9), false)] {
+            reactor.handle_event(Event::WindowServerFocusChanged(unmanaged, space, None));
+            assert_eq!(reactor.main_window(), Some(unmanaged));
+            assert_eq!(target(&reactor), shown.then_some(space));
+        }
     }
 }

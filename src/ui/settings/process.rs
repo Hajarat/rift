@@ -1,4 +1,4 @@
-// Modified in the Hajarat/rift fork, December 2026: opens at a requested page; the upstream
+// Modified in the Hajarat/rift fork, December 2026: opens at a requested page; live status on the page on screen; the upstream
 // update check is removed.
 //! `rift --settings`: the Settings window in a short-lived child process.
 //!
@@ -10,6 +10,7 @@ use std::path::PathBuf;
 use std::ptr::NonNull;
 use std::rc::Rc;
 use std::sync::{Arc, mpsc};
+use std::time::Duration;
 
 use block2::RcBlock;
 use cgs::Ui;
@@ -26,19 +27,17 @@ use objc2_foundation::{NSNotification, NSNotificationCenter, NSProcessInfo, NSSt
 use rift_client::{
     ApplicationData, ClientError, DisplayData, RiftEvent, RiftMachClient, RiftRequest,
 };
-use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
-use super::{Action, Finish, Request, Settings};
+use super::{Action, Finish, LivePage, Request, Settings};
 use crate::actor::config::{SourceEdit, SourceSnapshot};
 use crate::common::config::ConfigSource;
 use crate::sys::dispatch::DispatchExt;
 use crate::sys::executor::Executor;
 use crate::sys::screen::{ScreenId, ScreenInfo, SpaceId};
+use crate::sys::timer::Timer;
 
 type Runtime = (Vec<ScreenInfo>, Vec<ApplicationData>);
-
-/// How often an open page with live OS status (such as microphone authorization) re-reads it.
-const LIVE_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// Daemon requests, answered in order by the IPC worker.
 enum Job {
@@ -177,7 +176,7 @@ async fn open(
     startup: Option<super::timing::Start>,
     jobs: mpsc::Sender<Job>,
     messages: UnboundedSender<Message>,
-    mut inbox: tokio::sync::mpsc::UnboundedReceiver<Message>,
+    mut inbox: UnboundedReceiver<Message>,
 ) {
     let snapshot_wait = super::timing::start();
     let (mut snapshot, mut announced) = (None, 0);
@@ -194,7 +193,7 @@ async fn open(
     }
     super::timing::finish(snapshot_wait, "snapshot wait after AppKit");
     let Snapshot { revision, source } = snapshot.unwrap();
-    let (requests, mut pending) = unbounded_channel();
+    let (requests, pending) = unbounded_channel();
     let closed = messages.clone();
     let construction = super::timing::start();
     let settings = Settings::new(
@@ -286,6 +285,7 @@ async fn open(
     settings.show();
     super::timing::finish(startup, "child entry to presented");
     let mut session = Session {
+        live: settings.router.live.clone(),
         settings: Some(settings),
         jobs,
         messages,
@@ -301,31 +301,12 @@ async fn open(
     };
     session.pump();
     session.refresh_runtime();
-    loop {
-        let poll_active = session.settings.as_ref().is_some_and(Settings::needs_live_poll);
-        tokio::select! {
-            // Queue edits sent before the window closed ahead of the close itself.
-            biased;
-            Some(request) = pending.recv() => session.request(request),
-            Some(message) = inbox.recv() => {
-                if let Message::Lost(error) = message {
-                    if session.settings.is_none() {
-                        std::process::exit(1);
-                    }
-                    fail(&error);
-                    return std::future::pending().await;
-                }
-                session.handle(message);
-            }
-            () = crate::sys::timer::Timer::sleep(LIVE_POLL_INTERVAL), if poll_active => {
-                if let Some(settings) = &session.settings {
-                    settings.refresh_live();
-                }
-            }
-        }
-        // Closing leaves submitted edits to finish; then nothing remains to wait for.
-        if session.settings.is_none() && session.in_flight.is_none() && session.edits.is_empty() {
-            std::process::exit(0);
+    match session.run(pending, inbox, Timer::sleep).await {
+        Ok(()) => std::process::exit(0),
+        Err(_) if session.settings.is_none() => std::process::exit(1),
+        Err(error) => {
+            fail(&error);
+            std::future::pending().await
         }
     }
 }
@@ -346,6 +327,7 @@ fn fail(error: &str) {
 
 struct Session {
     settings: Option<Settings>,
+    live: Rc<LivePage>,
     jobs: mpsc::Sender<Job>,
     messages: UnboundedSender<Message>,
     /// The daemon's last acknowledged source; queued edits apply to it in order.
@@ -369,6 +351,35 @@ struct Session {
 }
 
 impl Session {
+    /// Runs until the window has closed and its edits are saved, or the daemon is lost.
+    async fn run<F: Future<Output = ()>>(
+        &mut self,
+        mut pending: UnboundedReceiver<Request>,
+        mut inbox: UnboundedReceiver<Message>,
+        sleep: impl Fn(Duration) -> F,
+    ) -> Result<(), String> {
+        let live = self.live.clone();
+        let mut poll = std::pin::pin!(live.poll(sleep));
+        loop {
+            tokio::select! {
+                // Queue edits sent before the window closed ahead of the close itself.
+                biased;
+                Some(request) = pending.recv() => self.request(request),
+                Some(message) = inbox.recv() => {
+                    if let Message::Lost(error) = message {
+                        return Err(error);
+                    }
+                    self.handle(message);
+                }
+                () = &mut poll => {}
+            }
+            // Closing leaves submitted edits to finish; then nothing remains to wait for.
+            if self.settings.is_none() && self.in_flight.is_none() && self.edits.is_empty() {
+                return Ok(());
+            }
+        }
+    }
+
     fn request(&mut self, Request { action, finish, control }: Request) {
         match action {
             Action::Edit(edit) => enqueue(&mut self.edits, control, Some(edit), finish),
@@ -418,9 +429,7 @@ impl Session {
                 self.stalled = None;
                 self.pump();
                 self.refresh_runtime();
-                if let Some(settings) = &self.settings {
-                    settings.refresh_live();
-                }
+                self.live.refresh();
             }
             Message::RefreshRuntime => self.refresh_runtime(),
             Message::Runtime(runtime) => {
@@ -667,5 +676,216 @@ fn screen(display: DisplayData) -> ScreenInfo {
         display_uuid: display.uuid,
         name: display.name,
         space: display.space.map(SpaceId::new),
+    }
+}
+
+/// The real session and its real loop, with no window: how live status stays true while a page
+/// is on screen. Only the clock, the daemon and the page's view are stand-ins.
+#[cfg(test)]
+mod tests {
+    use std::cell::{Cell, RefCell};
+    use std::pin::Pin;
+    use std::task::{Context, Poll, Waker};
+
+    use cgs::view::NativeView;
+    use objc2_app_kit::NSView;
+    use tokio::sync::Notify;
+
+    use super::super::{Page, defaults};
+    use super::*;
+
+    struct NoView;
+    impl NativeView for NoView {
+        fn ns_view(&self) -> &NSView { unreachable!("nothing is drawn") }
+    }
+
+    /// A page that shows `access` the way the Dictation Glow page shows the microphone
+    /// permission, or a page with no live status.
+    fn page(live: Option<(&Rc<Cell<bool>>, &Rc<RefCell<Vec<bool>>>)>) -> Rc<Page> {
+        let live_refresh = live.map(|(access, shown)| {
+            let (access, shown) = (access.clone(), shown.clone());
+            Box::new(move || shown.borrow_mut().push(access.get())) as Box<dyn Fn()>
+        });
+        Rc::new(Page {
+            view: Rc::new(NoView),
+            sync: Vec::new(),
+            live_refresh: live_refresh.into_iter().collect(),
+            header: None,
+            synced_revision: Cell::new(None),
+        })
+    }
+
+    struct World {
+        live: Rc<LivePage>,
+        messages: UnboundedSender<Message>,
+        access: Rc<Cell<bool>>,
+        /// What the page has shown, one entry per re-read.
+        shown: Rc<RefCell<Vec<bool>>>,
+        glow: Rc<Page>,
+        other: Rc<Page>,
+        /// How long each sleep was asked to last.
+        sleeps: Rc<RefCell<Vec<Duration>>>,
+        tick: Rc<Notify>,
+        session: Pin<Box<dyn Future<Output = Result<(), String>>>>,
+        _requests: UnboundedSender<Request>,
+        _jobs: mpsc::Receiver<Job>,
+    }
+
+    impl World {
+        fn new() -> Self {
+            let live = Rc::<LivePage>::default();
+            let (messages, inbox) = unbounded_channel();
+            let (requests, pending) = unbounded_channel();
+            let (jobs, queue) = mpsc::channel();
+            let mut session = Session {
+                settings: None,
+                live: live.clone(),
+                jobs,
+                messages: messages.clone(),
+                source: Arc::new(defaults().clone()),
+                revision: 0,
+                announced: 0,
+                edits: VecDeque::new(),
+                // A reply is due, so the session keeps running without a window.
+                in_flight: Some(None),
+                refresh: false,
+                stalled: None,
+                runtime: (false, false),
+                scan: None,
+            };
+            let (access, shown) = (Rc::default(), Rc::default());
+            let (sleeps, tick) = (Rc::<RefCell<Vec<Duration>>>::default(), Rc::new(Notify::new()));
+            let sleep = {
+                let (sleeps, tick) = (sleeps.clone(), tick.clone());
+                move |duration| {
+                    sleeps.borrow_mut().push(duration);
+                    let tick = tick.clone();
+                    async move { tick.notified().await }
+                }
+            };
+            let mut world = Self {
+                glow: page(Some((&access, &shown))),
+                other: page(None),
+                live,
+                messages,
+                access,
+                shown,
+                sleeps,
+                tick,
+                session: Box::pin(async move { session.run(pending, inbox, sleep).await }),
+                _requests: requests,
+                _jobs: queue,
+            };
+            world.settle();
+            world
+        }
+
+        /// Runs the session until it has nothing left to do.
+        fn settle(&mut self) {
+            let mut context = Context::from_waker(Waker::noop());
+            let state = self.session.as_mut().poll(&mut context);
+            assert!(matches!(state, Poll::Pending), "the session ended: {state:?}");
+        }
+
+        fn a_second_passes(&mut self) {
+            self.tick.notify_waiters();
+            self.settle();
+        }
+
+        fn shown(&self) -> Vec<bool> { self.shown.borrow().clone() }
+    }
+
+    #[test]
+    fn opening_the_page_reads_its_live_status_every_time() {
+        let mut world = World::new();
+        world.live.open(&world.glow);
+        assert_eq!(world.shown(), [false]);
+        world.live.open(&world.other);
+        world.access.set(true);
+        assert_eq!(world.shown(), [false], "only the page on screen is read");
+        world.live.open(&world.glow);
+        assert_eq!(world.shown(), [false, true], "a page opened again is read again");
+        world.settle();
+    }
+
+    #[test]
+    fn refocusing_settings_reads_live_status_though_nothing_else_changed() {
+        let mut world = World::new();
+        world.live.open(&world.glow);
+        world.settle();
+        for access in [true, false, true] {
+            world.access.set(access);
+            world.messages.send(Message::RefreshSettings).unwrap();
+            world.settle();
+            assert_eq!(world.shown().last(), Some(&access));
+        }
+        assert_eq!(
+            world.shown().len(),
+            4,
+            "one read per refocus, none from the clock"
+        );
+    }
+
+    #[test]
+    fn an_open_page_reads_its_live_status_once_a_second() {
+        let mut world = World::new();
+        world.live.open(&world.glow);
+        world.settle();
+        for access in [true, false, true] {
+            world.access.set(access);
+            world.a_second_passes();
+            assert_eq!(world.shown().last(), Some(&access));
+        }
+        assert_eq!(world.shown().len(), 4);
+        assert_eq!(*world.sleeps.borrow(), [Duration::from_secs(1); 4]);
+    }
+
+    #[test]
+    fn other_messages_do_not_put_off_the_next_read() {
+        let mut world = World::new();
+        world.live.open(&world.glow);
+        world.settle();
+        world.access.set(true);
+        for revision in 1..5 {
+            world.messages.send(Message::ConfigChanged(revision)).unwrap();
+            world.settle();
+        }
+        assert_eq!(world.sleeps.borrow().len(), 1, "still the same second");
+        world.a_second_passes();
+        assert_eq!(world.shown(), [false, true]);
+    }
+
+    #[test]
+    fn the_clock_stops_on_other_pages_and_starts_again_on_return() {
+        let mut world = World::new();
+        assert!(world.sleeps.borrow().is_empty(), "no page is open");
+        world.live.open(&world.other);
+        world.settle();
+        assert!(world.sleeps.borrow().is_empty(), "this page has no live status");
+
+        world.live.open(&world.glow);
+        world.settle();
+        world.live.open(&world.other);
+        world.settle();
+        for _ in 0..3 {
+            world.a_second_passes();
+        }
+        assert_eq!(world.shown(), [false]);
+        assert_eq!(world.sleeps.borrow().len(), 1, "the clock stopped");
+
+        // Nothing but the page itself wakes the session here.
+        world.live.open(&world.glow);
+        world.settle();
+        world.access.set(true);
+        world.a_second_passes();
+        assert_eq!(world.shown(), [false, false, true]);
+
+        // Closing the window drops its pages.
+        world.glow = page(None);
+        world.a_second_passes();
+        let sleeps = world.sleeps.borrow().len();
+        world.a_second_passes();
+        assert_eq!(world.shown().len(), 3);
+        assert_eq!(world.sleeps.borrow().len(), sleeps);
     }
 }

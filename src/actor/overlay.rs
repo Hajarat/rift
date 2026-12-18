@@ -276,7 +276,7 @@ where
     targets: OverlayTargets,
     coordinate_converter: CoordinateConverter,
     screens: Vec<ScreenInfo>,
-    fullscreen_spaces: HashSet<SpaceId>,
+    shown_fullscreen_spaces: HashSet<SpaceId>,
     overview_bounds: Vec<CGRect>,
     panels: HashMap<WindowServerId, PanelSlot<F::Panel>>,
     /// Windows whose panel failed once, and so was logged. True while the window is skipped.
@@ -314,7 +314,7 @@ where
             targets: OverlayTargets::default(),
             coordinate_converter,
             screens: Vec::new(),
-            fullscreen_spaces: HashSet::default(),
+            shown_fullscreen_spaces: HashSet::default(),
             overview_bounds: Vec::new(),
             panels: HashMap::default(),
             failed_windows: HashMap::default(),
@@ -384,7 +384,7 @@ where
                 }
                 self.coordinate_converter = converter;
                 self.screens = space_state.screens;
-                self.fullscreen_spaces = space_state.fullscreen_spaces;
+                self.shown_fullscreen_spaces = space_state.shown_fullscreen_spaces;
                 let screens = &self.screens;
                 self.display_links
                     .retain(|id, _| screens.iter().any(|screen| screen.id.as_u32() == *id));
@@ -601,11 +601,10 @@ where
     /// and the ordering.
     fn glow_placement(&self) -> Option<(CGRect, f64, GlowOrder)> {
         let tools = self.glow_settings.normalized_tools();
-        let has_fullscreen_screen = self.screens.iter().any(|screen| screen.space.is_none());
         let focused = self.targets.glow.focused.as_ref().filter(|window| {
-            let on_screen = self.screens.iter().any(|screen| screen.space == Some(window.space))
-                || (has_fullscreen_screen && self.fullscreen_spaces.contains(&window.space));
-            on_screen
+            let shown = self.screens.iter().any(|screen| screen.space == Some(window.space))
+                || self.shown_fullscreen_spaces.contains(&window.space);
+            shown
                 && !window
                     .bundle_id
                     .as_deref()
@@ -1978,6 +1977,7 @@ mod tests {
         fs_state.authoritative = true;
         fs_state.screens = vec![screen(1, None), screen(2, Some(2))];
         fs_state.fullscreen_spaces.insert(fs_space);
+        fs_state.shown_fullscreen_spaces.insert(fs_space);
         core.handle_event(
             Event::SpaceStateUpdated(CoordinateConverter::from_height(1080.0), fs_state),
             t0,
@@ -2060,5 +2060,56 @@ mod tests {
         core.handle_event(glow_frame(0.5, 1.0), t0);
         assert_eq!(glow.borrow().above, None);
         assert_eq!(glow.borrow().front, Some(GLOW_MAX_LEVEL));
+    }
+
+    #[test]
+    fn glow_leaves_a_hidden_fullscreen_space_while_another_is_shown() {
+        let t0 = Instant::now();
+        let id = WindowServerId::new(42);
+        // The focused window is on fullscreen Space 90. `None` is a display showing one of the
+        // `shown` fullscreen Spaces; 90 and 91 exist throughout.
+        for (screens, shown, framed) in [
+            (vec![screen(1, None), screen(2, Some(2))], vec![90], true),
+            (vec![screen(1, None), screen(2, None)], vec![91, 90], true),
+            (vec![screen(1, None), screen(2, Some(3))], vec![91], false),
+            (vec![screen(1, None), screen(2, None)], vec![91, 92], false),
+            (vec![screen(1, None)], vec![91], false),
+            (vec![screen(1, None)], vec![90], true),
+            (vec![screen(1, Some(1)), screen(2, Some(2))], vec![], false),
+        ] {
+            let case = format!("{shown:?} shown on {} displays", screens.len());
+            let (mut core, windows, _, _) = make_core();
+            // macOS may go on reporting the hidden window as ordered in.
+            windows.borrow_mut().insert(id, live_win(0.0, 0.0, 960.0, 1080.0));
+            let state = ForwardedSpaceState {
+                authoritative: true,
+                screens,
+                fullscreen_spaces: [90, 91].into_iter().map(SpaceId::new).collect(),
+                shown_fullscreen_spaces: shown.into_iter().map(SpaceId::new).collect(),
+                ..Default::default()
+            };
+            core.handle_event(
+                Event::SpaceStateUpdated(CoordinateConverter::from_height(1080.0), state),
+                t0,
+            );
+            core.handle_event(
+                Event::TargetsUpdated(OverlayTargets {
+                    rings: Vec::new(),
+                    glow: GlowTarget {
+                        focused: Some(GlowWindow {
+                            window_server_id: id,
+                            bundle_id: Some("com.example.editor".into()),
+                            space: SpaceId::new(90),
+                        }),
+                        hidden: false,
+                    },
+                }),
+                t0,
+            );
+            core.handle_event(glow_frame(0.5, 1.0), t0);
+            let glow = glow_state(&core);
+            assert_eq!(glow.borrow().above, framed.then_some((42, 0)), "{case}");
+            assert_eq!(glow.borrow().front.is_some(), !framed, "{case}");
+        }
     }
 }

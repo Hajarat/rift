@@ -382,6 +382,7 @@ pub fn forwarded_space_state(screens: Vec<ScreenInfo>) -> ForwardedSpaceState {
             .collect(),
         screens: screens.clone(),
         fullscreen_spaces: Default::default(),
+        shown_fullscreen_spaces: Default::default(),
         destroyed_spaces: Default::default(),
         active_spaces,
         menu_bar_space: command_space,
@@ -414,6 +415,7 @@ pub fn fullscreen_startup_space_state(
         name: None,
     }]);
     state.fullscreen_spaces.insert(fullscreen_space);
+    state.shown_fullscreen_spaces.insert(fullscreen_space);
     state
         .display_space_ids
         .insert(state.screens[0].display_uuid.clone(), vec![user_space]);
