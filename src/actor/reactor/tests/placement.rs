@@ -1,5 +1,5 @@
 //! New apps on the focused display, the next display, and following a moved window.
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use test_log::test;
 
@@ -14,10 +14,14 @@ fn frame(x: f64) -> CGRect { CGRect::new(CGPoint::new(x, 200.), CGSize::new(400.
 fn window(x: f64) -> WindowInfo { make_window_info(frame(x), None, "New", None) }
 
 /// App 1 is in use on the left display; `APP` reopens on the right one.
-fn displays() -> (Apps, Reactor, SpaceId, SpaceId) {
+fn displays() -> (Apps, Reactor, SpaceId, SpaceId) { displays_with(Default::default()) }
+
+fn displays_with(
+    settings: crate::common::config::VirtualWorkspaceSettings,
+) -> (Apps, Reactor, SpaceId, SpaceId) {
     crate::sys::screen::TEST_ACTIVE_DISPLAY.with(|display| display.take());
     TEST_UPTIME.with(|uptime| uptime.set(181.));
-    let context = two_displays(Default::default());
+    let context = two_displays(settings);
     assert_eq!(context.1.raw_command_space(), Some(context.2));
     context
 }
@@ -38,9 +42,32 @@ fn start(reactor: &mut Reactor) {
 
 /// `APP`'s accessibility thread attaches and reports the windows it already has.
 fn attach(apps: &mut Apps, reactor: &mut Reactor, windows: Vec<WindowInfo>) {
+    attach_as(BUNDLE, apps, reactor, windows);
+}
+
+fn attach_as(bundle: &str, apps: &mut Apps, reactor: &mut Reactor, windows: Vec<WindowInfo>) {
     let main = (!windows.is_empty()).then(|| WindowId::new(APP, 1));
-    let events = apps.make_app_with_opts(APP, windows, main, false, true);
+    let mut events = apps.make_app_with_opts(APP, windows, main, false, true);
+    if let Event::ApplicationLaunched { info, .. } = &mut events[0] {
+        info.bundle_id = Some(bundle.into());
+    }
     reactor.handle_events(events);
+}
+
+/// `APP`, known as `bundle`, attaches with its first window, or opens it just after.
+fn first_window(
+    bundle: &str,
+    with_it: bool,
+    apps: &mut Apps,
+    reactor: &mut Reactor,
+) -> Option<SpaceId> {
+    if with_it {
+        attach_as(bundle, apps, reactor, vec![window(1200.)]);
+    } else {
+        attach_as(bundle, apps, reactor, vec![]);
+        open(reactor, 1, window(1200.));
+    }
+    shown_on(reactor, WindowId::new(APP, 1))
 }
 
 /// `APP` opens another window, at `x`.
@@ -122,6 +149,67 @@ fn a_second_start_of_the_same_app_replaces_the_first() {
 }
 
 #[test]
+fn an_app_in_front_before_it_is_identified_keeps_its_earliest_start() {
+    const FINDER: &str = "com.apple.finder";
+    for with_it in [true, false] {
+        let (mut apps, mut reactor, a, b) = displays();
+        announce(&mut reactor);
+        reactor.space_state.command_space = Some(b);
+        reactor.handle_event(Event::ApplicationGloballyActivated(APP));
+        start(&mut reactor);
+        let shown = first_window(BUNDLE, with_it, &mut apps, &mut reactor);
+        assert_eq!(shown, Some(a), "the display of the announcement");
+
+        // Coming to the front is enough for any app but Finder, which has to start.
+        for (bundle, starts, follows) in [
+            (BUNDLE, false, true),
+            (FINDER, false, false),
+            (FINDER, true, true),
+        ] {
+            let (mut apps, mut reactor, a, b) = displays();
+            reactor.handle_event(Event::ApplicationGloballyActivated(APP));
+            if starts {
+                let bundle_id = Some(bundle.into());
+                reactor.handle_event(Event::ApplicationStarted { pid: APP, bundle_id });
+            }
+            let shown = first_window(bundle, with_it, &mut apps, &mut reactor);
+            let expected = if follows { a } else { b };
+            assert_eq!(shown, Some(expected), "{bundle}, starts: {starts}");
+        }
+    }
+}
+
+#[test]
+fn a_late_report_gives_a_start_no_new_time() {
+    for (case, placed) in [
+        ("announced", false),
+        ("announced with its process", false),
+        ("in front first", false),
+        ("a second start", true),
+        ("not announced, long after one that failed", true),
+    ] {
+        let (mut apps, mut reactor, a, b) = displays();
+        match case {
+            "announced with its process" => reactor.handle_event(Event::ApplicationStarting {
+                pid: Some(APP),
+                bundle_id: Some(BUNDLE.into()),
+            }),
+            "in front first" => reactor.handle_event(Event::ApplicationGloballyActivated(APP)),
+            _ => announce(&mut reactor),
+        }
+        let failed = case.starts_with("not announced");
+        reactor.launches.age(Duration::from_secs(if failed { 121 } else { 16 }));
+        if case == "a second start" {
+            start(&mut reactor);
+            announce(&mut reactor);
+        }
+        start(&mut reactor);
+        let shown = first_window(BUNDLE, false, &mut apps, &mut reactor);
+        assert_eq!(shown, Some(if placed { a } else { b }), "{case}");
+    }
+}
+
+#[test]
 fn an_app_without_windows_opens_on_the_display_in_use_when_it_comes_to_the_front() {
     // What the app has beforehand, and whether its next window follows.
     for (case, follows) in [
@@ -177,7 +265,7 @@ fn finder_counts_when_it_starts() {
 
 #[test]
 fn a_rule_a_drag_or_an_unusual_window_keeps_a_new_window_where_it_opened() {
-    for case in ["rule", "drag", "not a standard window"] {
+    for case in ["ordinary", "rule", "drag", "not a standard window"] {
         let mut settings = crate::common::config::VirtualWorkspaceSettings::default();
         if case == "rule" {
             settings.app_rules = vec![crate::common::config::AppWorkspaceRule {
@@ -186,7 +274,7 @@ fn a_rule_a_drag_or_an_unusual_window_keeps_a_new_window_where_it_opened() {
                 ..Default::default()
             }];
         }
-        let (mut apps, mut reactor, _, b) = two_displays(settings);
+        let (mut apps, mut reactor, a, b) = displays_with(settings);
         start(&mut reactor);
         attach(&mut apps, &mut reactor, vec![]);
         let mut info = window(1200.);
@@ -203,11 +291,71 @@ fn a_rule_a_drag_or_an_unusual_window_keeps_a_new_window_where_it_opened() {
             reactor.drag_manager.actor.begin_native(source, Default::default());
         }
         let window = open(&mut reactor, 1, info);
-        assert_ne!(
-            shown_on(&reactor, window),
-            Some(SpaceId::new(1)),
-            "{case} must not bring the window to the display in use"
+        assert_eq!(
+            shown_on(&reactor, window) == Some(a),
+            case == "ordinary",
+            "{case}"
         );
+    }
+}
+
+#[test]
+fn a_window_restored_from_a_saved_layout_stays_on_its_display() {
+    for saved in [false, true] {
+        let (mut apps, mut reactor, a, b) = displays();
+        let mut info = window(1200.);
+        info.bundle_id = Some(BUNDLE.into());
+        attach(&mut apps, &mut reactor, vec![info.clone()]);
+        apps.simulate_until_quiet(&mut reactor);
+        let first = WindowId::new(APP, 1);
+        assert_eq!(shown_on(&reactor, first), Some(b));
+        info.frame = reactor.windows.window(first).unwrap().frame_monotonic;
+        let layout = reactor.layout_manager.layout_engine.serialize_to_string(&reactor.windows);
+
+        let mut reactor = if saved {
+            let mut engine =
+                crate::layout_engine::LayoutEngine::deserialize_from_str(&layout).unwrap();
+            engine.finish_loading(&Default::default(), &Default::default()).unwrap();
+            Reactor::new_for_test(engine)
+        } else {
+            test_reactor()
+        };
+        let screens = vec![shared_left(), shared_right()];
+        reactor.handle_event(space_state_event(screens, vec![Some(a), Some(b)]));
+        let mut apps = Apps::new();
+        start(&mut reactor);
+        attach(&mut apps, &mut reactor, vec![info]);
+        let expected = if saved { b } else { a };
+        assert_eq!(shown_on(&reactor, first), Some(expected), "saved: {saved}");
+    }
+}
+
+#[test]
+fn a_window_takes_the_focus_only_if_the_latest_evidence_has_its_app_in_front() {
+    for (case, focused) in [
+        ("nothing since", true),
+        ("an older window server sample", true),
+        ("the app's own word", false),
+        ("a newer window server sample", false),
+    ] {
+        let (mut apps, mut reactor, a, _) = displays();
+        start(&mut reactor);
+        attach(&mut apps, &mut reactor, vec![]);
+        let before = Instant::now();
+        reactor.handle_event(Event::ApplicationGloballyActivated(APP));
+        // The notification that another app is in front comes last, and is still missing.
+        let other = WindowId::new(1, 1);
+        let sample = |at| Event::WindowServerFocusChanged(other, a, Some(at));
+        match case {
+            "an older window server sample" => reactor.handle_event(sample(before)),
+            "the app's own word" => reactor.handle_event(Event::ApplicationDeactivated(APP)),
+            "a newer window server sample" => reactor.handle_event(sample(Instant::now())),
+            _ => {}
+        }
+        let window = open(&mut reactor, 1, window(1200.));
+        assert_eq!(shown_on(&reactor, window), Some(a), "{case}");
+        let asked = reactor.focus.pending().is_some_and(|intent| intent.window == window);
+        assert_eq!(asked, focused, "{case}");
     }
 }
 
@@ -380,6 +528,42 @@ fn next_moves_a_window_from_its_own_display_and_a_workspace_from_the_focused_one
         },
     )));
     assert_eq!(shown_on(&reactor, window), Some(b));
+}
+
+#[test]
+fn next_moves_no_workspace_from_behind_a_full_screen_app() {
+    for wrap_around in [false, true] {
+        for full_screen in [false, true] {
+            let (mut apps, mut reactor, a, b) = displays();
+            let right = shared_right();
+            let third = CGRect::new(
+                CGPoint::new(right.origin.x + right.size.width, right.origin.y),
+                right.size,
+            );
+            reactor.handle_event(space_state_event(vec![shared_left(), right, third], vec![
+                Some(a),
+                Some(b),
+                None,
+            ]));
+            apps.simulate_until_quiet(&mut reactor);
+            reactor.space_state.command_space = Some(a);
+            crate::sys::screen::TEST_ACTIVE_DISPLAY
+                .with(|display| display.replace(full_screen.then(|| "test-display-2".into())));
+            reactor.handle_event(Event::Command(Command::Reactor(
+                ReactorCommand::MoveWorkspaceToDisplay {
+                    selector: DisplaySelector::Next,
+                    wrap_around,
+                },
+            )));
+            crate::sys::screen::TEST_ACTIVE_DISPLAY.with(|display| display.take());
+            let expected = if full_screen { a } else { b };
+            assert_eq!(
+                shown_on(&reactor, WindowId::new(1, 1)),
+                Some(expected),
+                "full screen: {full_screen}, wrap around: {wrap_around}"
+            );
+        }
+    }
 }
 
 #[test]

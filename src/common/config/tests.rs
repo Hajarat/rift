@@ -2483,3 +2483,48 @@ fn glow_table_round_trips_and_its_tools_are_trimmed_and_deduplicated() {
 
     assert!(Config::parse("[keys]\n[settings.ui.glow]\nmystery = 1\n").is_err());
 }
+
+#[test]
+fn placement_settings_and_next_display_commands_round_trip() {
+    use reactor::{Command, ReactorCommand};
+    use rift_protocol::DisplaySelector;
+
+    let shipped = Config::parse("[keys]\n[settings]").unwrap().settings;
+    assert!(shipped.open_apps_on_focused_display && shipped.merge_desktops_on_unplug);
+
+    let text = r#"
+[settings]
+open_apps_on_focused_display = false
+merge_desktops_on_unplug = false
+[keys]
+"Alt + N" = { move_window_to_display = { selector = "next", follow = true } }
+"Alt + M" = { move_window_to_display = { selector = "next" } }
+"Alt + F" = { focus_display = "next" }
+"#;
+    let source = ConfigDocument::load(text).unwrap().0.source().unwrap();
+    assert!(!source.settings.open_apps_on_focused_display);
+    assert!(!source.settings.merge_desktops_on_unplug);
+    let command = |command| WmCommand::ReactorCommand(Command::Reactor(command));
+    for (key, follow) in [("Alt + N", true), ("Alt + M", false)] {
+        assert_eq!(
+            source.keys[key],
+            command(ReactorCommand::MoveWindowToDisplay {
+                selector: DisplaySelector::Next,
+                window_id: None,
+                follow,
+            })
+        );
+    }
+    assert_eq!(
+        source.keys["Alt + F"],
+        command(ReactorCommand::FocusDisplay(DisplaySelector::Next))
+    );
+
+    let mut document = ConfigDocument::default();
+    document.update(|saved| *saved = source.clone()).unwrap();
+    let saved = ConfigDocument::load(&document.to_string()).unwrap().0.source().unwrap();
+    assert!(saved == source, "as a config file");
+    let json = serde_json::to_value(&source).unwrap();
+    let sent = serde_json::from_value::<ConfigSource>(json).unwrap();
+    assert!(sent == source, "as Settings sends it");
+}

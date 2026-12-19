@@ -292,7 +292,7 @@ impl SpacesActor {
         match event {
             Event::SystemWillSleep => {
                 self.state.sleeping = true;
-                self.tell_desktop_merge(desktop_merge::Event::Held(true));
+                self.tell_desktop_merge(desktop_merge::Event::Held);
                 self.invalidate_topology();
                 self.state.recovering_membership = false;
                 if let Some(screen_cache) = self.state.screen_cache.as_mut() {
@@ -301,7 +301,6 @@ impl SpacesActor {
             }
             Event::SystemDidWake => {
                 self.state.sleeping = false;
-                self.tell_desktop_merge(desktop_merge::Event::Held(self.lifecycle_quarantined()));
                 self.reactor_tx.send(reactor::Event::SystemWoke);
                 if let Some(screen_cache) = self.state.screen_cache.as_mut() {
                     screen_cache.mark_sleeping(false);
@@ -317,7 +316,7 @@ impl SpacesActor {
                     return;
                 }
                 self.state.session_inactive = true;
-                self.tell_desktop_merge(desktop_merge::Event::Held(true));
+                self.tell_desktop_merge(desktop_merge::Event::Held);
                 self.invalidate_topology();
                 self.state.recovering_membership = false;
             }
@@ -326,7 +325,6 @@ impl SpacesActor {
                     return;
                 }
                 self.state.session_inactive = false;
-                self.tell_desktop_merge(desktop_merge::Event::Held(self.lifecycle_quarantined()));
                 self.reactor_tx.send(reactor::Event::SessionDidBecomeActive);
                 if let Some(screen_cache) = self.state.screen_cache.as_mut() {
                     screen_cache.mark_dirty();
@@ -1253,6 +1251,9 @@ impl SpacesActor {
             return;
         }
         self.begin_display_churn(flags);
+        if flags.intersects(DisplayReconfigFlags::ADD | DisplayReconfigFlags::ENABLED) {
+            self.tell_desktop_merge(desktop_merge::Event::Connected);
+        }
         if let Some(screen_cache) = self.state.screen_cache.as_mut() {
             screen_cache.mark_dirty();
         }

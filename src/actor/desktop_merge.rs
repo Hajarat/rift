@@ -31,9 +31,9 @@ use crate::sys::window_server;
 /// does nothing and Settings hides its switch.
 const CONFIRMED_SINCE_MACOS: isize = 27;
 
-/// Screens can come and go several times while a dock connects.
+/// Screens can come and go several times while a dock connects. A screen unplugged while the
+/// session is locked is only accepted after the unlock, so this also lets the unlock settle.
 const SCREENS_SETTLE: Duration = Duration::from_secs(4);
-const UNLOCK_SETTLE: Duration = Duration::from_secs(3);
 const POLL: Duration = Duration::from_millis(200);
 const OPEN_TIMEOUT: Duration = Duration::from_secs(5);
 /// The row is there before its buttons have finished arriving.
@@ -82,8 +82,10 @@ fn asks_to_merge(config: &str) -> bool {
 pub enum Event {
     /// The screens of a snapshot the spaces actor accepted.
     Screens(Vec<Screen>),
-    /// Whether the session is locked or the Mac asleep.
-    Held(bool),
+    /// macOS says that a screen was connected. A snapshot that may or may not have it follows.
+    Connected,
+    /// The session was locked, or the Mac is going to sleep.
+    Held,
     Enabled(bool),
 }
 
@@ -136,8 +138,8 @@ trait Mac {
     fn row(&mut self) -> Option<Vec<Self::Button>>;
     /// Opens Mission Control, or closes it when it is open.
     fn toggle(&mut self);
-    /// Whether the Mission Control this opened is still on screen, also when its row isn't found.
-    fn still_open(&mut self) -> bool;
+    /// Whether Mission Control is on screen, also when its row isn't found.
+    fn is_open(&mut self) -> bool;
     /// Closes a button's desktop. False when macOS refuses.
     fn close(&mut self, button: &Self::Button) -> bool;
 }
@@ -160,7 +162,7 @@ struct Job<B> {
     passes: u8,
     refused: bool,
     step: Step<B>,
-    /// When the step runs. None while the session is held.
+    /// When the step runs. None from a screen's connection to the next snapshot.
     at: Option<Instant>,
 }
 
@@ -176,7 +178,6 @@ struct Merger<M: Mac> {
     mac: M,
     supported: bool,
     enabled: bool,
-    held: bool,
     screens: Vec<Screen>,
     job: Option<Job<M::Button>>,
     leaving: Option<Leaving>,
@@ -188,7 +189,6 @@ impl<M: Mac> Merger<M> {
             mac,
             supported,
             enabled,
-            held: false,
             screens: Vec::new(),
             job: None,
             leaving: None,
@@ -206,21 +206,12 @@ impl<M: Mac> Merger<M> {
         match event {
             Event::Enabled(enabled) => self.enabled = enabled,
             Event::Screens(screens) => self.screens_accepted(screens, now),
-            Event::Held(true) => {
-                self.held = true;
-                match &mut self.job {
-                    // Unplugging and closing the lid go together: nothing has opened yet, so the
-                    // merge waits until the user is back.
-                    Some(job) if job.passes == 0 => job.at = None,
-                    _ => self.cancel("the session was locked or the Mac went to sleep", now),
-                }
-            }
-            Event::Held(false) => {
-                self.held = false;
-                if let Some(job) = self.job.as_mut().filter(|job| job.at.is_none()) {
-                    job.at = Some(now + UNLOCK_SETTLE);
-                }
-            }
+            Event::Held => self.cancel("the session was locked or the Mac went to sleep", now),
+            Event::Connected => match &mut self.job {
+                // The wait starts again if the screen goes before a snapshot has it.
+                Some(job) if job.passes == 0 => job.at = None,
+                _ => self.cancel("a screen was connected", now),
+            },
         }
     }
 
@@ -232,6 +223,10 @@ impl<M: Mac> Merger<M> {
         let lists = |screens: &[Screen], uuid: &str| screens.iter().any(|s| s.uuid == uuid);
         let same = before.len() == self.screens.len()
             && before.iter().all(|screen| lists(&self.screens, &screen.uuid));
+        if same && let Some(job) = self.job.as_mut().filter(|job| job.at.is_none()) {
+            // The screen that was connected has gone again.
+            job.at = Some(now + SCREENS_SETTLE);
+        }
         // The first snapshot is the app's start, not a change.
         if before.is_empty() || same {
             return;
@@ -251,7 +246,7 @@ impl<M: Mac> Merger<M> {
             passes: 0,
             refused: false,
             step: Step::Start,
-            at: (!self.held).then(|| now + SCREENS_SETTLE),
+            at: Some(now + SCREENS_SETTLE),
         });
     }
 
@@ -282,7 +277,7 @@ impl<M: Mac> Merger<M> {
     }
 
     fn step_leaving(&mut self, now: Instant) {
-        let open = self.mac.still_open();
+        let open = self.mac.is_open();
         let Some(leaving) = &mut self.leaving else { return };
         leaving.at = now + POLL;
         match leaving.asked {
@@ -374,7 +369,7 @@ impl<M: Mac> Merger<M> {
             );
             return None;
         }
-        if self.mac.row().is_some() {
+        if self.mac.is_open() {
             // The user is in Mission Control. Start over once they leave it.
             job.at = Some(now + POLL);
             return Some(job);
@@ -436,10 +431,11 @@ impl<M: Mac> Merger<M> {
         }
         // The removed screen's desktop stays, so that its windows can go back with it.
         let removed = job.removed.iter().find_map(|screen| {
-            screen
-                .shown
-                .filter(exists)
-                .or_else(|| user_desktops(spaces).find(|desktop| screen.desktops.contains(desktop)))
+            match screen.shown {
+                Some(shown) => Some(shown).filter(exists),
+                // It showed a full-screen app.
+                None => user_desktops(spaces).find(|desktop| screen.desktops.contains(desktop)),
+            }
         });
         removed.or(shown).or_else(|| user_desktops(spaces).next())
     }
@@ -477,11 +473,7 @@ fn find_row<E: Element>(owners: impl IntoIterator<Item = E>) -> Option<E> {
     owners.into_iter().find_map(|owner| search(owner, 0))
 }
 
-#[derive(Default)]
-struct ThisMac {
-    /// Whether something that looks like Mission Control was there before it was opened.
-    overlay_before: bool,
-}
+struct ThisMac;
 
 impl Mac for ThisMac {
     type Button = AXUIElement;
@@ -520,14 +512,10 @@ impl Mac for ThisMac {
         find_row(owners)?.children().ok()
     }
 
-    fn toggle(&mut self) {
-        self.overlay_before = window_server::mission_control_dock_overlay_visible();
-        crate::sys::space_switch::toggle_mission_control();
-    }
+    fn toggle(&mut self) { crate::sys::space_switch::toggle_mission_control(); }
 
-    fn still_open(&mut self) -> bool {
-        self.row().is_some()
-            || (!self.overlay_before && window_server::mission_control_dock_overlay_visible())
+    fn is_open(&mut self) -> bool {
+        window_server::mission_control_dock_overlay_visible() || self.row().is_some()
     }
 
     fn close(&mut self, button: &AXUIElement) -> bool {
@@ -540,7 +528,7 @@ impl Mac for ThisMac {
 
 /// Runs on a thread of its own until every sender is gone.
 pub fn run(events: Receiver, enabled: bool) {
-    let mut merger = Merger::new(ThisMac::default(), supported(), enabled);
+    let mut merger = Merger::new(ThisMac, supported(), enabled);
     loop {
         // An event that is already queued comes before a step that is due.
         let event = match merger.next() {
@@ -557,4 +545,4 @@ pub fn run(events: Receiver, enabled: bool) {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

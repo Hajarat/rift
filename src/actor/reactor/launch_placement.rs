@@ -17,16 +17,30 @@ use crate::sys::window_server;
 const FIRST_WINDOW: Duration = Duration::from_secs(15);
 /// How long after its first window an app may open others that belong to the same start.
 const MORE_WINDOWS: Duration = Duration::from_millis(1500);
+/// How long a start that was announced can take until macOS reports that the app has started.
+const STALLED_START: Duration = Duration::from_secs(120);
+/// Finder comes to the front whenever the desktop does, so that alone is not a start of it.
+const FINDER: &str = "com.apple.finder";
 /// Login items open in this time after a restart, and stay where macOS puts them.
 const LOGIN_ITEMS: f64 = 180.0;
 
+/// What a launch is known from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Signal {
+    Announced,
+    /// The app came to the front without a window. It can have been running for long.
+    Activated,
+    Started,
+}
+
 #[derive(Debug)]
 struct Launch {
+    signal: Signal,
     /// Not known yet when macOS announces a start.
     pid: Option<pid_t>,
     bundle_id: Option<String>,
     display: String,
-    started: Instant,
+    since: Instant,
     first_window: Option<Instant>,
 }
 
@@ -34,7 +48,7 @@ impl Launch {
     fn is_current(&self, now: Instant) -> bool {
         match self.first_window {
             Some(first) => now.saturating_duration_since(first) <= MORE_WINDOWS,
-            None => now.saturating_duration_since(self.started) <= FIRST_WINDOW,
+            None => now.saturating_duration_since(self.since) <= FIRST_WINDOW,
         }
     }
 }
@@ -46,49 +60,76 @@ impl Launches {
     /// Remembers `display` for an app, in place of what an earlier start of it left.
     fn remember(
         &mut self,
+        signal: Signal,
         pid: Option<pid_t>,
         bundle_id: Option<String>,
         display: String,
         now: Instant,
     ) {
         self.0.retain(|launch| {
-            !(pid.is_some() && launch.pid == pid)
+            // One that ran out stays while its start can still be reported, which must not
+            // give it new time.
+            let unreported = launch.signal != Signal::Started
+                && now.saturating_duration_since(launch.since) <= STALLED_START;
+            (unreported || launch.is_current(now))
+                && !(pid.is_some() && launch.pid == pid)
                 && !(bundle_id.is_some() && launch.bundle_id == bundle_id)
         });
         self.0.push(Launch {
+            signal,
             pid,
             bundle_id,
             display,
-            started: now,
+            since: now,
             first_window: None,
         });
     }
 
-    /// Whether `pid` already has a display. A start announced before its process existed
-    /// takes the process here.
-    fn knows(&mut self, pid: pid_t, bundle_id: Option<&str>, now: Instant) -> bool {
-        self.0.retain(|launch| launch.is_current(now));
-        if self.0.iter().any(|launch| launch.pid == Some(pid)) {
-            return true;
-        }
-        let announced = self.0.iter_mut().find(|launch| {
+    /// Gives an announcement made before the process existed to that process. It is the earliest
+    /// signal of a start, so it takes the place of an activation seen since, unless only the
+    /// activation still has time.
+    fn identify(&mut self, pid: pid_t, bundle_id: Option<&str>, now: Instant) {
+        let Some(at) = self.0.iter().position(|launch| {
             launch.pid.is_none() && bundle_id.is_some() && launch.bundle_id.as_deref() == bundle_id
-        });
-        match announced {
-            Some(launch) => {
-                launch.pid = Some(pid);
-                true
-            }
-            None => false,
+        }) else {
+            return;
+        };
+        let mut announced = self.0.remove(at);
+        if announced.is_current(now) || !self.is_starting(pid, now) {
+            self.forget(pid);
+            announced.pid = Some(pid);
+            self.0.push(announced);
         }
     }
 
+    fn is_starting(&self, pid: pid_t, now: Instant) -> bool {
+        self.0.iter().any(|launch| launch.pid == Some(pid) && launch.is_current(now))
+    }
+
+    /// macOS reports that `pid` started. Whether an earlier signal already told of this start,
+    /// even if its time has run out.
+    fn reported(&mut self, pid: pid_t, bundle_id: Option<&str>, now: Instant) -> bool {
+        self.identify(pid, bundle_id, now);
+        let known = self.0.iter_mut().find(|launch| {
+            launch.pid == Some(pid) && (launch.signal != Signal::Started || launch.is_current(now))
+        });
+        known.map(|launch| launch.signal = Signal::Started).is_some()
+    }
+
     /// The display for a window `pid` just opened. The first one starts the time for the rest.
-    fn window_opened(&mut self, pid: pid_t, now: Instant) -> Option<String> {
-        let launch = self
-            .0
-            .iter_mut()
-            .find(|launch| launch.pid == Some(pid) && launch.is_current(now))?;
+    fn window_opened(
+        &mut self,
+        pid: pid_t,
+        bundle_id: Option<&str>,
+        now: Instant,
+    ) -> Option<String> {
+        // An app can come to the front before its bundle is known.
+        if self.is_starting(pid, now) {
+            self.identify(pid, bundle_id, now);
+        }
+        let launch = (self.0.iter_mut())
+            .find(|launch| launch.pid == Some(pid) && launch.is_current(now))
+            .filter(|launch| launch.signal != Signal::Activated || bundle_id != Some(FINDER))?;
         launch.first_window.get_or_insert(now);
         Some(launch.display.clone())
     }
@@ -102,7 +143,7 @@ impl Launches {
     #[cfg(test)]
     pub(super) fn age(&mut self, by: Duration) {
         for launch in &mut self.0 {
-            launch.started -= by;
+            launch.since -= by;
             launch.first_window = launch.first_window.map(|first| first - by);
         }
     }
@@ -127,35 +168,38 @@ impl Reactor {
     /// macOS announced that an app is about to start.
     pub(super) fn app_starting(&mut self, pid: Option<pid_t>, bundle_id: Option<String>) {
         if let Some(display) = self.display_for_new_windows() {
-            self.launches.remember(pid, bundle_id, display, Instant::now());
+            let now = Instant::now();
+            self.launches.remember(Signal::Announced, pid, bundle_id, display, now);
         }
     }
 
     /// An app has started. Not every app is announced first.
     pub(super) fn app_started(&mut self, pid: pid_t, bundle_id: Option<String>) {
         let now = Instant::now();
-        if !self.launches.knows(pid, bundle_id.as_deref(), now)
+        if !self.launches.reported(pid, bundle_id.as_deref(), now)
             && let Some(display) = self.display_for_new_windows()
         {
-            self.launches.remember(Some(pid), bundle_id, display, now);
+            self.launches.remember(Signal::Started, Some(pid), bundle_id, display, now);
         }
     }
 
-    /// An app came to the front. Without a window it is about to open one, except Finder, which
-    /// comes to the front whenever the desktop does.
+    /// An app came to the front. Without a window it is about to open one, except Finder.
     pub(super) fn app_brought_to_front(&mut self, pid: pid_t) {
         let now = Instant::now();
         let bundle_id = self.apps.get(&pid).and_then(|app| app.info.bundle_id.clone());
-        if bundle_id.as_deref() == Some("com.apple.finder")
-            || self.launches.knows(pid, bundle_id.as_deref(), now)
+        if bundle_id.as_deref() == Some(FINDER)
             || self.windows.window_ids_for_pid(pid).next().is_some()
         {
+            return;
+        }
+        self.launches.identify(pid, bundle_id.as_deref(), now);
+        if self.launches.is_starting(pid, now) {
             return;
         }
         if let Some(display) = self.display_for_new_windows()
             && !self.has_window_on_any_desktop(pid)
         {
-            self.launches.remember(Some(pid), bundle_id, display, now);
+            self.launches.remember(Signal::Activated, Some(pid), bundle_id, display, now);
         }
     }
 
@@ -198,7 +242,10 @@ impl Reactor {
         {
             return;
         }
-        let Some(display) = self.launches.window_opened(window.pid, Instant::now()) else {
+        let app = self.apps.get(&window.pid);
+        let bundle_id = app.and_then(|app| app.info.bundle_id.as_deref());
+        let now = Instant::now();
+        let Some(display) = self.launches.window_opened(window.pid, bundle_id, now) else {
             return;
         };
         if !effects.names_workspace && !effects.restored && !self.is_dragging_window(window) {
@@ -228,7 +275,7 @@ impl Reactor {
             }
             self.cancel_window_presentations(vec![window]);
             // A slow app's window must not take the focus from an app used since.
-            let in_front = self.main_window_tracker.is_globally_frontmost(window.pid);
+            let in_front = self.main_window_tracker.is_in_front(window.pid);
             self.move_window_to_display(changes, window, source, target, in_front);
             if in_front {
                 self.follow_moved_window(changes, window, target);

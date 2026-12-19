@@ -1205,13 +1205,112 @@ fn the_desktop_merge_hears_of_accepted_snapshots_and_held_sessions() {
     let mut heard = || merge.try_iter().map(|event| format!("{event:?}")).collect::<Vec<_>>();
     let accepted = rig.tick(0, Some(sample(vec![screen(1, "a", 1)])));
     assert_eq!(heard().len(), usize::from(accepted.is_some()));
-    for (event, held) in [
+    for (event, holds) in [
         (Event::SessionDidResignActive, true),
         (Event::SystemWillSleep, true),
-        (Event::SystemDidWake, true),
+        (Event::SystemDidWake, false),
         (Event::SessionDidBecomeActive, false),
     ] {
         rig.event(event);
-        assert_eq!(heard(), [format!("Held({held})")]);
+        assert_eq!(heard(), if holds { vec!["Held"] } else { vec![] });
     }
+}
+
+/// The merge behind the real feed, on a Mac with the desktops 1 and 2.
+struct MergeRig {
+    spaces: Rig,
+    feed: std::sync::mpsc::Receiver<desktop_merge::Event>,
+    merge: desktop_merge::tests::Rig,
+}
+
+impl MergeRig {
+    /// Both screens are connected, and the external one shows desktop 2.
+    fn new() -> Self {
+        let (tx, feed) = std::sync::mpsc::channel();
+        let mut spaces = Rig::new();
+        spaces.actor.desktop_merge_tx = Some(tx);
+        let merge = desktop_merge::tests::Rig::with_desktops(&[1, 2]);
+        let mut rig = Self { spaces, feed, merge };
+        assert!(rig.accepts(Self::both()));
+        rig
+    }
+
+    fn both() -> NativeSnapshot { sample(vec![screen(1, "built-in", 1), screen(2, "external", 2)]) }
+
+    fn unplugged() -> NativeSnapshot {
+        let mut snapshot = sample(vec![screen(1, "built-in", 1)]);
+        let desktops = vec![SpaceId::new(1), SpaceId::new(2)];
+        snapshot.inventory.insert("built-in".into(), desktops);
+        snapshot
+    }
+
+    fn event(&mut self, event: Event) {
+        self.spaces.event(event);
+        self.pass_on();
+    }
+
+    /// Samples the screens until the snapshot is accepted, or for a whole batch of retries.
+    fn accepts(&mut self, snapshot: NativeSnapshot) -> bool {
+        let accepted = (0..=REFRESH_MAX_RETRIES)
+            .any(|attempt| self.spaces.tick(attempt, Some(snapshot.clone())).is_some());
+        self.pass_on();
+        accepted
+    }
+
+    fn pass_on(&mut self) {
+        for event in self.feed.try_iter() {
+            self.merge.send(event);
+        }
+    }
+}
+
+#[test]
+fn a_screen_unplugged_while_locked_or_asleep_merges_afterwards_and_one_before_does_not() {
+    for sleeps in [false, true] {
+        let leave = || match sleeps {
+            true => Event::SystemWillSleep,
+            false => Event::SessionDidResignActive,
+        };
+        let back = || match sleeps {
+            true => Event::SystemDidWake,
+            false => Event::SessionDidBecomeActive,
+        };
+
+        let mut rig = MergeRig::new();
+        rig.event(leave());
+        assert!(!rig.accepts(MergeRig::unplugged()));
+        rig.merge.wait(60.);
+        rig.event(back());
+        assert!(rig.accepts(MergeRig::unplugged()));
+        rig.merge.wait(2.9);
+        assert_eq!(rig.merge.toggles(), 0, "sleeps: {sleeps}, let it settle");
+        assert_eq!(rig.merge.finish(), [1], "sleeps: {sleeps}");
+
+        let mut rig = MergeRig::new();
+        assert!(rig.accepts(MergeRig::unplugged()));
+        rig.merge.wait(1.);
+        rig.event(leave());
+        rig.merge.wait(60.);
+        rig.event(back());
+        assert!(rig.accepts(MergeRig::unplugged()));
+        assert!(rig.merge.finish().is_empty(), "sleeps: {sleeps}");
+        assert_eq!(rig.merge.toggles(), 0, "sleeps: {sleeps}");
+    }
+}
+
+#[test]
+fn a_screen_that_comes_and_goes_unaccepted_restarts_the_wait_of_the_merge() {
+    let mut rig = MergeRig::new();
+    assert!(rig.accepts(MergeRig::unplugged()));
+    rig.merge.wait(3.65);
+    rig.event(Event::DisplayReconfigured {
+        display_id: 2,
+        flags: DisplayReconfigFlags::ADD,
+    });
+    assert!(rig.spaces.tick(0, Some(MergeRig::both())).is_none());
+    rig.merge.wait(0.15);
+    assert!(rig.accepts(MergeRig::unplugged()));
+    rig.merge.wait(3.9);
+    assert_eq!(rig.merge.toggles(), 0);
+    assert_eq!(rig.merge.finish(), [1]);
 }

@@ -63,7 +63,7 @@ impl Mac for Fake {
         world.open = !world.open && world.opens;
     }
 
-    fn still_open(&mut self) -> bool { self.0.borrow().open }
+    fn is_open(&mut self) -> bool { self.0.borrow().open }
 
     fn close(&mut self, button: &Option<u64>) -> bool {
         let mut world = self.0.borrow_mut();
@@ -85,7 +85,7 @@ impl Mac for Fake {
 
 const NONE: [u64; 0] = [];
 
-struct Rig {
+pub(crate) struct Rig {
     merger: Merger<Fake>,
     world: Rc<RefCell<World>>,
     now: Instant,
@@ -102,6 +102,10 @@ fn screen(uuid: &str, x: f64, shown: u64, desktops: &[u64]) -> Screen {
 }
 
 impl Rig {
+    pub(crate) fn with_desktops(ids: &[u64]) -> Self {
+        Self::new(&ids.iter().map(|&id| (id, User)).collect::<Vec<_>>())
+    }
+
     /// The built-in screen shows desktop 1, and the external one, to its right, desktop 2.
     /// macOS then puts `spaces` on the built-in one.
     fn new(spaces: &[(u64, Kind)]) -> Self {
@@ -132,14 +136,14 @@ impl Rig {
         rig
     }
 
-    fn send(&mut self, event: Event) { self.merger.handle(event, self.now); }
+    pub(crate) fn send(&mut self, event: Event) { self.merger.handle(event, self.now); }
 
     fn screens(&mut self, screens: Vec<Screen>) { self.send(Event::Screens(screens)); }
 
     fn unplug(&mut self) { self.screens(vec![screen("built-in", 0., 1, &[1, 2, 3])]); }
 
     /// Lets time pass, running every step that becomes due.
-    fn wait(&mut self, seconds: f64) {
+    pub(crate) fn wait(&mut self, seconds: f64) {
         let until = self.now + Duration::from_secs_f64(seconds);
         while let Some(at) = self.merger.next().filter(|&at| at <= until) {
             self.now = self.now.max(at);
@@ -148,8 +152,10 @@ impl Rig {
         self.now = until;
     }
 
+    pub(crate) fn toggles(&self) -> usize { self.world.borrow().toggles }
+
     /// Runs until nothing is left to do, and returns the desktops closed.
-    fn finish(&mut self) -> Vec<u64> {
+    pub(crate) fn finish(&mut self) -> Vec<u64> {
         self.wait(120.);
         assert!(self.merger.next().is_none(), "the merge must come to an end");
         assert!(
@@ -200,6 +206,12 @@ fn which_desktop_stays() {
             vec![built_in(), screen("a", 1000., 0, &[3, 2])],
             1,
             2,
+        ),
+        (
+            "shown one closed since",
+            vec![built_in(), screen("a", 1000., 7, &[2, 3, 7])],
+            4,
+            4,
         ),
         ("none found", vec![built_in(), screen("a", 1000., 7, &[7])], 4, 4),
         (
@@ -303,22 +315,33 @@ fn turning_the_setting_off_lets_a_merge_under_way_finish() {
 }
 
 #[test]
-fn a_held_session_delays_a_merge_that_has_not_begun() {
-    for held_first in [true, false] {
-        let mut rig = Rig::new(&[(1, User), (2, User)]);
-        if held_first {
-            rig.send(Event::Held(true));
+fn a_lock_during_the_wait_cancels_the_merge() {
+    let mut rig = Rig::new(&[(1, User), (2, User)]);
+    rig.unplug();
+    rig.wait(1.);
+    rig.send(Event::Held);
+    assert_eq!(rig.finish(), NONE);
+    // The screens are the same after the unlock.
+    rig.unplug();
+    assert_eq!(rig.finish(), NONE);
+    assert_eq!(rig.toggles(), 0);
+}
+
+#[test]
+fn a_screen_connected_during_the_wait_ends_it_and_one_that_goes_again_restarts_it() {
+    for stays in [true, false] {
+        let mut rig = Rig::new(&[(1, User), (2, User), (3, User)]);
+        rig.unplug();
+        rig.wait(3.65);
+        rig.send(Event::Connected);
+        rig.wait(0.2);
+        if !stays {
             rig.unplug();
-        } else {
-            rig.unplug();
-            rig.send(Event::Held(true));
         }
-        rig.wait(600.);
-        assert_eq!(rig.world.borrow().toggles, 0);
-        rig.send(Event::Held(false));
-        rig.wait(2.9);
-        assert_eq!(rig.world.borrow().toggles, 0, "wait for the unlock to settle");
-        assert_eq!(rig.finish(), [1]);
+        rig.wait(3.9);
+        assert_eq!(rig.toggles(), 0, "stays: {stays}");
+        let closed = if stays { vec![] } else { vec![3, 1] };
+        assert_eq!(rig.finish(), closed, "stays: {stays}");
     }
 }
 
@@ -328,19 +351,18 @@ const SETTLING: f64 = 4.3;
 
 #[test]
 fn locking_or_connecting_a_screen_stops_a_merge_until_the_screens_change_again() {
-    for locked in [true, false] {
+    for case in ["locked", "connected", "connected, not told yet"] {
         for at in [OPENING, SETTLING] {
             let mut rig = Rig::new(&[(1, User), (2, User), (3, User)]);
             rig.unplug();
             rig.wait(at);
             assert_eq!(rig.world.borrow().toggles, 1);
-            if locked {
-                rig.send(Event::Held(true));
-                rig.send(Event::Held(false));
-            } else {
-                rig.world.borrow_mut().screens = vec!["built-in", "external"];
+            match case {
+                "locked" => rig.send(Event::Held),
+                "connected" => rig.send(Event::Connected),
+                _ => rig.world.borrow_mut().screens = vec!["built-in", "external"],
             }
-            assert_eq!(rig.finish(), NONE, "locked: {locked}, at {at}");
+            assert_eq!(rig.finish(), NONE, "{case}, at {at}");
             assert_eq!(rig.world.borrow().toggles, 2, "Mission Control closes again");
             // Later changes count again.
             rig.world.borrow_mut().screens = vec!["built-in"];
@@ -380,7 +402,7 @@ fn mission_control_that_appears_after_a_cancel_is_closed() {
     rig.world.borrow_mut().opens = false;
     rig.unplug();
     rig.wait(OPENING);
-    rig.send(Event::Held(true));
+    rig.send(Event::Held);
     rig.wait(1.);
     rig.world.borrow_mut().open = true;
     assert_eq!(rig.finish(), NONE);
@@ -388,15 +410,20 @@ fn mission_control_that_appears_after_a_cancel_is_closed() {
 
 #[test]
 fn the_merge_waits_until_the_user_leaves_mission_control() {
-    let mut rig = Rig::new(&[(1, User), (2, User), (3, User)]);
-    rig.world.borrow_mut().open = true;
-    rig.unplug();
-    rig.wait(60.);
-    assert_eq!(rig.world.borrow().toggles, 0);
-    // The condition is read again: the user closed one of the three there.
-    rig.world.borrow_mut().spaces.pop();
-    rig.world.borrow_mut().open = false;
-    assert_eq!(rig.finish(), [1]);
+    for row_found in [true, false] {
+        let mut rig = Rig::new(&[(1, User), (2, User), (3, User)]);
+        rig.world.borrow_mut().open = true;
+        rig.world.borrow_mut().row_found = row_found;
+        rig.unplug();
+        rig.wait(60.);
+        assert_eq!(rig.toggles(), 0, "row found: {row_found}");
+        assert_eq!(rig.world.borrow().closed, NONE);
+        // The condition is read again: the user closed one of the three there.
+        rig.world.borrow_mut().spaces.pop();
+        rig.world.borrow_mut().open = false;
+        rig.world.borrow_mut().row_found = true;
+        assert_eq!(rig.finish(), [1]);
+    }
 }
 
 #[test]

@@ -1,6 +1,7 @@
 // Modified in the Hajarat/rift fork, December 2026: run_about checks the About and Licenses
 // pages; the update check is removed.
 // Also three layouts (bsp, master_stack, scrolling) and a workspace floating flag.
+// Also the two General switches for screens, the next screen and following a moved window.
 use cgs::controls::SheetActions;
 use cgs::layout::VStack;
 use cgs::settings::Section;
@@ -68,11 +69,15 @@ fn tile(view: &NSView, title: &str) -> Option<Retained<NSButton>> {
     named::<NSButton>(view, title).or_else(|| named::<NSButton>(view, &format!("{title}, default")))
 }
 
+/// Submit what a control shows as a click would.
+fn submit(control: &NSControl) {
+    assert!(unsafe { control.sendAction_to(control.action(), control.target().as_deref()) });
+}
+
 /// Choose `index` in a native popup as a click would.
 fn choose(popup: &NSPopUpButton, index: isize) {
     popup.selectItemAtIndex(index);
-    let control: &NSControl = popup;
-    assert!(unsafe { control.sendAction_to(control.action(), control.target().as_deref()) });
+    submit(popup);
 }
 
 fn root_window(settings: &Settings) -> Retained<NSView> {
@@ -1619,6 +1624,26 @@ fn keyboard_controls(
             follow: false
         }))
     );
+    let content = || {
+        let field = options::<objc2_app_kit::NSTextField>(ui, "System window ID");
+        field.window().unwrap().contentView().unwrap()
+    };
+    let display = named::<NSPopUpButton>(&content(), "Display").unwrap();
+    let next = objc2_foundation::NSString::from_str("Next screen");
+    choose(&display, display.indexOfItemWithTitle(&next));
+    apply(pending);
+    let follow = named::<NSSwitch>(&content(), "Follow the window").unwrap();
+    follow.setState(1);
+    submit(&follow);
+    let edited = apply(pending);
+    assert_eq!(
+        edited.keys["Alt + D"],
+        WmCommand::ReactorCommand(Command::Reactor(R::MoveWindowToDisplay {
+            selector: DisplaySelector::Next,
+            window_id: Some(123),
+            follow: true
+        }))
+    );
     // Multi-parameter drafts preserve both choices when recorded directly from All Actions.
     click(&named::<NSButton>(root, "Edit Toggle floating options").unwrap());
     choose(&options::<NSPopUpButton>(ui, "Floating placement"), 1);
@@ -1933,6 +1958,19 @@ fn interface_controls(
         control.setState(if value { 1 } else { 0 });
         assert!(unsafe { control.sendAction_to(control.action(), control.target().as_deref()) });
     };
+    settings.router.navigate(Category::General);
+    toggle("Open new apps on the screen you’re using", false);
+    commit(&mut source, pending);
+    assert!(!source.settings.open_apps_on_focused_display);
+    let merge = "Merge desktops when you unplug a screen";
+    let supported = crate::actor::desktop_merge::supported();
+    assert_eq!(named::<NSSwitch>(&root, merge).is_some(), supported);
+    if supported {
+        toggle(merge, false);
+        commit(&mut source, pending);
+        assert!(!source.settings.merge_desktops_on_unplug);
+    }
+
     settings.router.navigate(Category::MenuBar);
     toggle("Show menu bar indicator", true);
     commit(&mut source, pending);

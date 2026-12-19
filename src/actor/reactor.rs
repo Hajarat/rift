@@ -2651,6 +2651,13 @@ impl Reactor {
                     warn!("Move workspace to display ignored: source space unavailable");
                     return Ok(());
                 };
+                // Behind a full-screen app, `source_space` is on a display that isn't in use.
+                if selector == DisplaySelector::Next
+                    && self.focused_screen().is_none_or(|screen| screen.space != Some(source_space))
+                {
+                    warn!("Move workspace to display ignored: no workspace on the display in use");
+                    return Ok(());
+                }
                 let origin = self
                     .space_state
                     .screen_by_space(source_space)
