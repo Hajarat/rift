@@ -519,6 +519,289 @@ fn late_identification_matches_known_bundle_across_signal_combinations() {
     }
 }
 
+fn attach_pid(
+    pid: pid_t,
+    bundle: Option<&str>,
+    apps: &mut Apps,
+    reactor: &mut Reactor,
+    windows: Vec<WindowInfo>,
+) {
+    let main = (!windows.is_empty()).then(|| WindowId::new(pid, 1));
+    let front = reactor.main_window_tracker.is_globally_frontmost(pid);
+    let mut events = apps.make_app_with_opts(pid, windows, main, front, true);
+    if let Event::ApplicationLaunched { info, .. } = &mut events[0] {
+        info.bundle_id = bundle.map(str::to_owned);
+    }
+    reactor.handle_events(events);
+}
+
+#[test]
+fn reactivated_bundleless_app_honors_both_first_window_and_expiry_clocks() {
+    for known in [true, false] {
+        for wait in [4, 30] {
+            let (mut apps, mut reactor, a, b) = displays();
+            attach_pid(APP, known.then_some(BUNDLE), &mut apps, &mut reactor, vec![]);
+            reactor.handle_event(Event::ApplicationGloballyActivated(APP));
+            let w1 = open(&mut reactor, 1, window(1200.));
+            assert_eq!(shown_on(&reactor, w1), Some(a), "w1 known={known} wait={wait}");
+            reactor.handle_event(Event::WindowDestroyed(w1));
+            reactor.handle_event(Event::ApplicationGloballyActivated(1));
+            reactor.launches.age(Duration::from_secs(wait));
+            reactor.space_state.command_space = Some(a);
+            reactor.handle_event(Event::ApplicationGloballyActivated(APP));
+            let w2 = open(&mut reactor, 2, window(1200.));
+            assert_eq!(shown_on(&reactor, w2), Some(a), "w2 known={known} wait={wait}");
+            reactor.launches.age(Duration::from_secs(4));
+            let w3 = open(&mut reactor, 3, window(1200.));
+            assert_eq!(shown_on(&reactor, w3), Some(b), "w3 known={known} wait={wait}");
+        }
+
+        // Reactivating on B within the 1.5 s follow-up window must not replace A or extend 1.5 s.
+        let (mut apps, mut reactor, a, b) = displays();
+        attach_pid(APP, known.then_some(BUNDLE), &mut apps, &mut reactor, vec![]);
+        reactor.handle_event(Event::ApplicationGloballyActivated(APP));
+        let w1 = open(&mut reactor, 1, window(1200.));
+        assert_eq!(shown_on(&reactor, w1), Some(a));
+        reactor.handle_event(Event::WindowDestroyed(w1));
+        reactor.handle_event(Event::ApplicationGloballyActivated(1));
+        reactor.launches.age(Duration::from_secs(1));
+        reactor.space_state.command_space = Some(b);
+        reactor.handle_event(Event::ApplicationGloballyActivated(APP));
+        reactor.launches.age(Duration::from_millis(200));
+        let w2 = open(&mut reactor, 2, window(1200.));
+        assert_eq!(shown_on(&reactor, w2), Some(a), "in-window known={known}");
+        reactor.launches.age(Duration::from_millis(800));
+        let w3 = open(&mut reactor, 3, window(1200.));
+        assert_eq!(shown_on(&reactor, w3), Some(b), "post-1.5s known={known}");
+    }
+
+    // Same reactivation cycle when a bundle-less app starts via PID-only Carbon first.
+    for wait in [4, 30] {
+        let (mut apps, mut reactor, a, b) = displays();
+        reactor.handle_event(Event::ApplicationStarted { pid: APP, bundle_id: None });
+        attach_pid(APP, None, &mut apps, &mut reactor, vec![]);
+        let w1 = open(&mut reactor, 1, window(1200.));
+        assert_eq!(shown_on(&reactor, w1), Some(a));
+        reactor.handle_event(Event::WindowDestroyed(w1));
+        reactor.handle_event(Event::ApplicationGloballyActivated(1));
+        reactor.launches.age(Duration::from_secs(wait));
+        reactor.space_state.command_space = Some(a);
+        reactor.handle_event(Event::ApplicationGloballyActivated(APP));
+        let w2 = open(&mut reactor, 2, window(1200.));
+        assert_eq!(shown_on(&reactor, w2), Some(a), "carbon-first w2 wait={wait}");
+        reactor.launches.age(Duration::from_secs(4));
+        let w3 = open(&mut reactor, 3, window(1200.));
+        assert_eq!(shown_on(&reactor, w3), Some(b), "carbon-first w3 wait={wait}");
+    }
+}
+
+#[test]
+fn registration_without_bundle_preserves_unbound_announcement_for_carbon() {
+    for early in [false, true] {
+        for has_bundle in [true, false] {
+            let (mut apps, mut reactor, a, b) = displays();
+            announce(&mut reactor);
+            reactor.space_state.command_space = Some(b);
+            reactor.handle_event(Event::ApplicationGloballyActivated(APP));
+            if early {
+                attach_pid(
+                    APP,
+                    has_bundle.then_some(BUNDLE),
+                    &mut apps,
+                    &mut reactor,
+                    vec![],
+                );
+            }
+            start(&mut reactor);
+            if !early {
+                attach_pid(
+                    APP,
+                    has_bundle.then_some(BUNDLE),
+                    &mut apps,
+                    &mut reactor,
+                    vec![],
+                );
+            }
+            let w1 = open(&mut reactor, 1, window(1200.));
+            assert_eq!(
+                shown_on(&reactor, w1),
+                Some(a),
+                "early={early} has_bundle={has_bundle}"
+            );
+            assert_eq!(reactor.raw_command_space(), Some(a));
+            assert_eq!(
+                reactor.focus.pending().map(|intent| (intent.window, intent.space)),
+                Some((w1, Some(a))),
+                "follow early={early} has_bundle={has_bundle}"
+            );
+        }
+    }
+
+    // Delayed Carbon at 16 s or 121 s after early bundle-less registration must not renew expiry.
+    for delay in [16, 121] {
+        let (mut apps, mut reactor, _, b) = displays();
+        announce(&mut reactor);
+        reactor.space_state.command_space = Some(b);
+        reactor.handle_event(Event::ApplicationGloballyActivated(APP));
+        attach_pid(APP, None, &mut apps, &mut reactor, vec![]);
+        reactor.launches.age(Duration::from_secs(delay));
+        start(&mut reactor);
+        let w1 = open(&mut reactor, 1, window(1200.));
+        assert_eq!(shown_on(&reactor, w1), Some(b), "delayed carbon {delay}s");
+    }
+}
+
+#[test]
+fn second_start_replaces_earlier_claim_across_all_identification_orders() {
+    #[derive(Clone, Copy, Debug)]
+    enum Variant {
+        Direct,
+        PendingActivation,
+        PidOnly,
+        Announced,
+        DifferentBundle,
+        MereActivationAttached,
+        MereActivationUnattached,
+    }
+
+    let next: pid_t = 99;
+    for variant in [
+        Variant::Direct,
+        Variant::PendingActivation,
+        Variant::PidOnly,
+        Variant::Announced,
+        Variant::DifferentBundle,
+        Variant::MereActivationAttached,
+        Variant::MereActivationUnattached,
+    ] {
+        let (mut apps, mut reactor, a, b) = displays();
+        start(&mut reactor);
+        attach(&mut apps, &mut reactor, vec![]);
+        reactor.space_state.command_space = Some(b);
+        let next_bundle = if matches!(variant, Variant::DifferentBundle) {
+            "org.other"
+        } else {
+            BUNDLE
+        };
+        match variant {
+            Variant::Announced => {
+                announce(&mut reactor);
+                reactor.handle_event(Event::ApplicationStarted {
+                    pid: next,
+                    bundle_id: Some(next_bundle.into()),
+                });
+                attach_pid(next, Some(next_bundle), &mut apps, &mut reactor, vec![]);
+            }
+            Variant::PendingActivation => {
+                reactor.handle_event(Event::ApplicationGloballyActivated(next));
+                reactor.handle_event(Event::ApplicationStarted {
+                    pid: next,
+                    bundle_id: Some(next_bundle.into()),
+                });
+                attach_pid(next, Some(next_bundle), &mut apps, &mut reactor, vec![]);
+            }
+            Variant::PidOnly => {
+                reactor.handle_event(Event::ApplicationStarted { pid: next, bundle_id: None });
+                attach_pid(next, Some(next_bundle), &mut apps, &mut reactor, vec![]);
+            }
+            Variant::Direct | Variant::DifferentBundle => {
+                reactor.handle_event(Event::ApplicationStarted {
+                    pid: next,
+                    bundle_id: Some(next_bundle.into()),
+                });
+                attach_pid(next, Some(next_bundle), &mut apps, &mut reactor, vec![]);
+            }
+            Variant::MereActivationAttached => {
+                attach_pid(next, Some(next_bundle), &mut apps, &mut reactor, vec![]);
+                reactor.handle_event(Event::ApplicationGloballyActivated(next));
+            }
+            Variant::MereActivationUnattached => {
+                reactor.handle_event(Event::ApplicationGloballyActivated(next));
+                attach_pid(next, Some(next_bundle), &mut apps, &mut reactor, vec![]);
+            }
+        }
+        let w1 = open(&mut reactor, 1, window(1200.));
+        let keeps_a = matches!(
+            variant,
+            Variant::DifferentBundle
+                | Variant::MereActivationAttached
+                | Variant::MereActivationUnattached
+        );
+        assert_eq!(
+            shown_on(&reactor, w1),
+            Some(if keeps_a { a } else { b }),
+            "variant={variant:?}"
+        );
+    }
+
+    // An older unidentified start identifying after a newer start must not kill the newer start.
+    {
+        let (mut apps, mut reactor, _, b) = displays();
+        reactor.handle_event(Event::ApplicationStarted { pid: APP, bundle_id: None });
+        reactor.space_state.command_space = Some(b);
+        reactor.handle_event(Event::ApplicationStarted {
+            pid: next,
+            bundle_id: Some(BUNDLE.into()),
+        });
+        attach_pid(next, Some(BUNDLE), &mut apps, &mut reactor, vec![]);
+        attach_pid(APP, Some(BUNDLE), &mut apps, &mut reactor, vec![]);
+        let w_old = open(&mut reactor, 1, window(1200.));
+        assert_eq!(
+            shown_on(&reactor, w_old),
+            Some(b),
+            "superseded older pid stays put"
+        );
+        let w_new = WindowId::new(next, 1);
+        reactor.handle_event(Event::WindowCreated(w_new, window(200.), None, None));
+        assert_eq!(
+            shown_on(&reactor, w_new),
+            Some(b),
+            "newer pid keeps its display B"
+        );
+    }
+
+    // A stale Carbon report for a superseded unreported PID must not renew or kill the newer start.
+    {
+        let (mut apps, mut reactor, _, b) = displays();
+        reactor.handle_event(Event::ApplicationStarting {
+            pid: Some(APP),
+            bundle_id: Some(BUNDLE.into()),
+        });
+        reactor.space_state.command_space = Some(b);
+        reactor.handle_event(Event::ApplicationStarted {
+            pid: next,
+            bundle_id: Some(BUNDLE.into()),
+        });
+        attach_pid(next, Some(BUNDLE), &mut apps, &mut reactor, vec![]);
+        start(&mut reactor);
+        attach_pid(APP, Some(BUNDLE), &mut apps, &mut reactor, vec![]);
+        let w_old = open(&mut reactor, 1, window(1200.));
+        assert_eq!(shown_on(&reactor, w_old), Some(b));
+        let w_new = WindowId::new(next, 1);
+        reactor.handle_event(Event::WindowCreated(w_new, window(200.), None, None));
+        assert_eq!(shown_on(&reactor, w_new), Some(b));
+    }
+
+    // Independent post-expiry activation of an older unidentified PID after a newer start still
+    // keeps its own post-expiry activation display once identified.
+    {
+        let (mut apps, mut reactor, a, b) = displays();
+        reactor.handle_event(Event::ApplicationStarted { pid: APP, bundle_id: None });
+        reactor.launches.age(Duration::from_secs(1));
+        reactor.space_state.command_space = Some(b);
+        reactor.handle_event(Event::ApplicationStarted {
+            pid: next,
+            bundle_id: Some(BUNDLE.into()),
+        });
+        reactor.launches.age(Duration::from_secs(16));
+        reactor.space_state.command_space = Some(a);
+        reactor.handle_event(Event::ApplicationGloballyActivated(APP));
+        attach_pid(APP, Some(BUNDLE), &mut apps, &mut reactor, vec![]);
+        let w_old = open(&mut reactor, 1, window(1200.));
+        assert_eq!(shown_on(&reactor, w_old), Some(a));
+    }
+}
+
 #[test]
 fn a_late_report_gives_a_start_no_new_time() {
     for (case, placed) in [
