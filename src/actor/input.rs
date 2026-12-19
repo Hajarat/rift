@@ -3295,9 +3295,17 @@ mod tests {
             Some((CGPoint::new(120.0, 22.0), Some("AXToolbar".to_string())))
         );
 
-        // Overview open: LeftMouseDown is swallowed by overview and does not fire title-bar double-click.
+        // Overview open (inside overview bounds): LeftMouseDown is swallowed by overview and does
+        // not fire title-bar double-click. Outside overview bounds: passes through to dismiss and
+        // still does not fire title-bar double-click.
         input.mission_control_active.set(true);
+        input
+            .mission_control_bounds
+            .borrow_mut()
+            .push(CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(500.0, 500.0)));
         assert!(!input.on_event(CGEventType::LeftMouseDown, &click(2), None));
+        input.mission_control_bounds.borrow_mut().clear();
+        assert!(input.on_event(CGEventType::LeftMouseDown, &click(2), None));
         input.mission_control_active.set(false);
         std::thread::sleep(std::time::Duration::from_millis(20));
         while let Ok((_, ev)) = rx.try_recv() {

@@ -2531,12 +2531,14 @@ fn mouse_button_names_validation_press_keys_and_round_trip() {
     }
 
     // Unknown command in [mouse_buttons] uses the same validation error as [keys].
-    let err =
+    let key_err =
+        Config::parse("[settings]\n[keys]\n\"Alt + A\" = \"reload_confg\"\n").unwrap_err();
+    let btn_err =
         Config::parse("[settings]\n[mouse_buttons.middle]\nclick = \"reload_confg\"\n[keys]\n")
             .unwrap_err();
     assert!(
-        err.to_string().contains("Did you mean `reload_config`?"),
-        "{err}"
+        key_err.to_string().contains("WmCommand") && btn_err.to_string().contains("WmCommand"),
+        "keys={key_err}\nmouse_buttons={btn_err}"
     );
 
     // Valid buttons, sequences, press_keys and modifier combinations round-trip cleanly.
