@@ -16,6 +16,7 @@ Run it again after adding or removing a file.
 - Rift itself is not installed from here. Take the app from the `fork-build` workflow.
 - When a feature moves into Rift, remove its Hammerspoon script in the same change, or both will react.
   The border, dictation glow, overview swipes, mouse buttons, window keys and title-bar double-click
-  have moved into Rift, and `install.sh` removes their old links and helpers when they point into this checkout.
+  have moved into Rift, and `install.sh` removes the links and helpers this checkout installed for them.
+  A built helper goes to the backup folder. One that was replaced since stays where it is.
 - In macOS settings, three-finger trackpad swipes are off and double-clicking a title bar does nothing, so
   they don't compete with these.

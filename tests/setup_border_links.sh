@@ -271,6 +271,88 @@ for helper in miclevel trackswipe; do
   rm -rf "$hdir"
 done
 
+# What the old installer left is cleaned up; whatever it can't be shown to have made stays in place.
+older="$fixture/elsewhere/older-build"
+printf 'independent older build\n' > "$older"
+touch -t 202001010000 "$older"
+put_old_helper() { # put_old_helper <link target>: what the previous installer left, in the order it wrote it
+  rm -rf "$hdir" "$HOME/.local/state/rift-setup"
+  mkdir -p "$hdir"
+  ln -s "$1" "$hdir/$helper.swift"
+  printf 'our build\n' > "$hdir/$helper"
+  printf '%s\n' "$valid_stamp" > "$hdir/.built-from"
+  # Keep later changes out of the same clock tick.
+  sleep 0.05
+}
+holds() { [ -f "$1" ] && [ "$(cat "$1")" = "$2" ]; } # holds <file> <content>
+gone() { [ ! -e "$1" ] && [ ! -L "$1" ]; }
+backed_up() { holds "$(echo "$HOME/.local/state/rift-setup"/backup-*/hammerspoon/"$helper/$helper")" 'our build'; }
+whole() { [ -L "$hdir/$helper.swift" ] && holds "$hdir/$helper" 'our build' && [ -f "$hdir/.built-from" ]; }
+expect() { # expect <case> <condition...>: run the installer, then check
+  local name="$1-$helper"
+  shift
+  ln -s "$other" "$rc"
+  check "$name" link "$installer"
+  if ! "$@"; then
+    echo "$name: wrong files removed or kept" >&2
+    find "$hdir" "$HOME/.local/state/rift-setup" -ls >&2 || true
+    failed=1
+  fi
+}
+for helper in miclevel trackswipe; do
+  hdir="$HOME/.hammerspoon/$helper"
+  ours="$setup/hammerspoon/$helper/$helper.swift"
+
+  put_old_helper "$ours"
+  cleaned() { gone "$hdir" && backed_up; }
+  expect owned-helper-cleaned cleaned
+  expect second-run-changes-nothing cleaned
+
+  # An earlier run can stop after moving the binary.
+  put_old_helper "$ours"
+  rm "$hdir/$helper"
+  expect half-cleaned-helper-finished gone "$hdir"
+
+  put_old_helper "$ours"
+  printf 'staged by hand\n' > "$hdir/$helper.new"
+  staged_kept() { holds "$hdir/$helper.new" 'staged by hand' && gone "$hdir/$helper" && backed_up; }
+  expect staged-build-kept staged_kept
+
+  # Both leave a modification time older than the stamp.
+  replacement_kept() { holds "$hdir/$helper" 'independent older build' && gone "$hdir/$helper.swift"; }
+  put_old_helper "$ours"
+  cp -p "$older" "$hdir/$helper"
+  expect copied-over-with-old-date-kept replacement_kept
+  put_old_helper "$ours"
+  cp -p "$older" "$fixture/elsewhere/to-move"
+  mv "$fixture/elsewhere/to-move" "$hdir/$helper"
+  expect moved-over-with-old-date-kept replacement_kept
+  put_old_helper "$ours"
+  cp -p "$older" "$hdir/$helper"
+  touch -t 203001010000 "$hdir/.built-from"
+  expect replaced-then-stamp-redated-kept replacement_kept
+
+  # A folder the user linked in from elsewhere is theirs to clean.
+  put_old_helper "$ours"
+  mv "$hdir" "$fixture/elsewhere/linked-helper"
+  ln -s "$fixture/elsewhere/linked-helper" "$hdir"
+  expect linked-helper-folder-kept whole
+  rm -rf "$hdir" "$fixture/elsewhere/linked-helper"
+
+  # Two setups can reach one file. The folder named in the link is the one that installed it.
+  mkdir -p "$setup/hammerspoon" "$fixture/elsewhere/third"
+  ln -s "$nested/hammerspoon/$helper" "$setup/hammerspoon/$helper"
+  put_old_helper "$nested/hammerspoon/$helper/$helper.swift"
+  expect other-setup-reached-from-here-kept whole
+  put_old_helper "$ours"
+  expect own-link-through-other-setup-cleaned cleaned
+  rm "$setup/hammerspoon/$helper"
+  ln -s "$setup/hammerspoon" "$fixture/elsewhere/third/hammerspoon"
+  put_old_helper "$fixture/elsewhere/third/hammerspoon/$helper/$helper.swift"
+  expect other-setup-leading-here-kept whole
+  rm -rf "$hdir" "$fixture/elsewhere/third"
+done
+
 # The installer must not mistake a different config link for the current one either.
 config="$HOME/.config/rift/config.toml"
 rm "$config"

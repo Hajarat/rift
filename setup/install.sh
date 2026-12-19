@@ -5,7 +5,7 @@
 set -euo pipefail
 installer=$(perl -MCwd=abs_path -e 'print(abs_path(shift) // die $!)' -- "$0")
 here=${installer%/*}
-backup="$HOME/.local/state/rift-setup/backup-$(date +%Y%m%d-%H%M%S)"
+backup="$HOME/.local/state/rift-setup/backup-$(date +%Y%m%d-%H%M%S)-$$" # one per run
 
 link() { # link <file in setup/> <where the app looks>
   local from="$here/$1" to="$2"
@@ -24,103 +24,83 @@ link() { # link <file in setup/> <where the app looks>
   echo "linked $to"
 }
 
-points_to_former_target() {
-  # points_to_former_target <link> <relative path under setup/>
-  # Keep link bytes out of shell command substitution (it drops trailing newlines).
-  # Follow links even at the leaf: the old target itself can already be gone.
-  perl -MCwd=abs_path -MErrno=ENOENT -e '
-    sub resolve_path {
-      my ($path) = @_;
-      if ($path =~ m{^/}) { chdir "/" or return () }
-      my @parts = split m{/}, $path, -1;
-      my @tail;
-      my $hops = 0;
-      while (@parts) {
-        my $part = shift @parts;
-        next if $part eq "" || $part eq ".";
-        if (@tail) {
-          return () if $part eq "..";
-          push @tail, $part;
-          next;
-        }
-        unless (lstat $part) {
-          return () unless $! == ENOENT;
-          push @tail, $part;
-          next;
-        }
-        if (-l _) {
-          return () if ++$hops > 40;
-          my $to = readlink($part) // return ();
-          if ($to =~ m{^/}) { chdir "/" or return () }
-          unshift @parts, split m{/}, $to, -1;
-        } elsif (-d _) {
-          chdir $part or return ();
-        } else {
-          return () if @parts;
-          push @tail, $part;
-        }
+installed_from_here() { # installed_from_here <link> <former path under setup/>
+  # The installer writes links as <setup folder>/<path>, so the first hop that ends in <path> names
+  # the folder that installed it. Only that folder is compared: another setup whose files happen to
+  # lead here, or whose folders are reached from here, keeps its own links.
+  perl -e '
+    my ($link, $rel, $setup) = @ARGV;
+    my @here = stat $setup or exit 1;
+    for (1 .. 40) {
+      my $to = readlink($link) // exit 1;
+      $to = ($link =~ s{[^/]*\z}{}r) . $to unless $to =~ m{^/};
+      if ($to =~ s{/\Q$rel\E\z}{}) {
+        my @there = stat $to or exit 1;
+        exit($here[0] == $there[0] && $here[1] == $there[1] ? 0 : 1);
       }
-      my $base = abs_path(".") // return ();
-      return ($base, @tail);
+      $link = $to;
     }
-    my ($setup_dir, $rel, $link) = @ARGV;
-    my @got = resolve_path($link);
-    my @want = resolve_path("$setup_dir/$rel");
-    exit(@got && @want && join("/", @got) eq join("/", @want) ? 0 : 1);
-  ' -- "$here" "$2" "$1"
+    exit 1;
+  ' -- "$1" "$2" "$here"
 }
 
-remove_old_link() { # remove_old_link <installed link> <former relative path under setup/>
-  local old="$1" rel="$2"
-  if [ -L "$old" ] && points_to_former_target "$old" "$rel"; then
-    rm -f "$old"
-    echo "removed old link $old"
+remove_old_link() { # remove_old_link <installed link> <former path under setup/>
+  if [ -L "$1" ] && installed_from_here "$1" "$2"; then
+    rm -f "$1"
+    echo "removed old link $1"
   fi
 }
 
+is_stamp() { [ -f "$1" ] && [ ! -L "$1" ] && grep -Eq '^[0-9a-f]{64}$' "$1"; }
+
+built_with_stamp() { # built_with_stamp <binary> <stamp>
+  # The old installer put the binary in place and wrote the stamp straight after. Replacing or editing
+  # the binary moves its change time past the stamp, also with cp -p, mv or touch, which keep or set
+  # only the modification time. A stamp touched later no longer follows the binary closely.
+  perl -MTime::HiRes=lstat -e '
+    my @bin = lstat $ARGV[0] or exit 1;
+    -f _ or exit 1;
+    my @stamp = lstat $ARGV[1] or exit 1;
+    my $gap = $stamp[9] - $bin[10];
+    exit($gap >= 0 && $gap <= 5 ? 0 : 1);
+  ' -- "$1" "$2"
+}
+
 remove_old_helper() { # remove_old_helper <miclevel|trackswipe>
-  local helper="$1"
-  local old="$HOME/.hammerspoon/$helper"
-  local stamp="$old/.built-from"
-  local bin="$old/$helper"
-  local removed_bin=0
-  if [ -L "$old/$helper.swift" ] && points_to_former_target "$old/$helper.swift" "hammerspoon/$helper/$helper.swift"; then
-    # Remove the compiled binary only when .built-from proves this installer built it
-    # and the binary is a regular file not replaced after the stamp was written.
-    if [ -f "$stamp" ] && [ ! -L "$stamp" ] && grep -Eq '^[0-9a-f]{64}$' "$stamp"; then
-      if [ ! -e "$bin" ] && [ ! -L "$bin" ]; then
-        rm -f "$stamp"
-      elif [ -f "$bin" ] && [ ! -L "$bin" ] && [ ! "$bin" -nt "$stamp" ]; then
-        mkdir -p "$backup/hammerspoon/$helper"
-        cp -p "$bin" "$backup/hammerspoon/$helper/$helper"
-        rm -f "$bin" "$stamp"
-        removed_bin=1
-        if [ -f "$old/$helper.new" ] && [ ! -L "$old/$helper.new" ]; then
-          rm -f "$old/$helper.new"
-        fi
-      fi
-    fi
-    # Remove the .swift link last so an interrupted backup can be retried cleanly.
-    rm -f "$old/$helper.swift"
-    rmdir "$old" 2>/dev/null || true
-    if [ "$removed_bin" -eq 1 ]; then
-      echo "removed old helper $old (backed up to $backup/hammerspoon/$helper/$helper)"
-    else
-      echo "removed old link $old/$helper.swift"
-    fi
+  local dir="$HOME/.hammerspoon/$1" rel="hammerspoon/$1"
+  local link="$dir/$1.swift" bin="$dir/$1" stamp="$dir/.built-from"
+  [ -L "$link" ] && installed_from_here "$link" "$rel/$1.swift" || return 0
+  if [ -L "$dir" ]; then
+    echo "kept $dir: it is a link to another folder. Delete the old helper there yourself if you don't need it"
+    return
+  fi
+  if is_stamp "$stamp" && built_with_stamp "$bin" "$stamp"; then
+    mkdir -p "$backup/$rel"
+    mv "$bin" "$backup/$rel/"
+  fi
+  # Also reached when an earlier run stopped right after moving the binary.
+  if is_stamp "$stamp" && [ ! -e "$bin" ] && [ ! -L "$bin" ]; then
+    mkdir -p "$backup/$rel"
+    mv "$stamp" "$backup/$rel/"
+  fi
+  # The link is what proves the rest is ours, so it goes last.
+  rm -f "$link"
+  if rmdir "$dir" 2>/dev/null; then
+    echo "removed old helper $dir"
+  else
+    echo "kept $dir: it holds files this script can't tell it made. Delete them yourself if you don't need them"
   fi
 }
 
 for f in config.toml other-screen.sh; do link "rift/$f" "$HOME/.config/rift/$f"; done
 # Rift draws the border, dictation glow, mouse buttons and overview swipes itself now.
-# Remove each old link and built helper only when it belongs to this exact checkout.
+# Remove each old link and built helper only when this checkout put it there.
 remove_old_link "$HOME/.config/borders/bordersrc" "borders/bordersrc"
 remove_old_link "$HOME/.config/rift/mouse.sh" "rift/mouse.sh"
 remove_old_link "$HOME/.hammerspoon/dictation-glow.lua" "hammerspoon/dictation-glow.lua"
 remove_old_link "$HOME/.hammerspoon/trackpad-swipe.lua" "hammerspoon/trackpad-swipe.lua"
-for helper in miclevel trackswipe; do
-  remove_old_helper "$helper"
-done
+remove_old_helper miclevel
+remove_old_helper trackswipe
 for f in "$here"/hammerspoon/*.lua; do link "hammerspoon/${f##*/}" "$HOME/.hammerspoon/${f##*/}"; done
 
 [ -d "$backup" ] && echo "previous files kept in $backup"
