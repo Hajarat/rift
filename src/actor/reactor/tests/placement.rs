@@ -46,13 +46,7 @@ fn attach(apps: &mut Apps, reactor: &mut Reactor, windows: Vec<WindowInfo>) {
 }
 
 fn attach_as(bundle: &str, apps: &mut Apps, reactor: &mut Reactor, windows: Vec<WindowInfo>) {
-    let main = (!windows.is_empty()).then(|| WindowId::new(APP, 1));
-    let front = reactor.main_window_tracker.is_globally_frontmost(APP);
-    let mut events = apps.make_app_with_opts(APP, windows, main, front, true);
-    if let Event::ApplicationLaunched { info, .. } = &mut events[0] {
-        info.bundle_id = Some(bundle.into());
-    }
-    reactor.handle_events(events);
+    attach_pid(APP, Some(bundle), apps, reactor, windows);
 }
 
 /// `APP`, known as `bundle`, attaches with its first window, or opens it just after.
@@ -325,12 +319,7 @@ fn post_expiry_activation_is_not_suppressed_by_provisional_carbon() {
                         } else {
                             vec![]
                         };
-                        let main = (!initial.is_empty()).then(|| WindowId::new(pid, 1));
-                        let mut events = apps.make_app_with_opts(pid, initial, main, false, true);
-                        if let Event::ApplicationLaunched { info, .. } = &mut events[0] {
-                            info.bundle_id = Some(target_bundle.into());
-                        }
-                        reactor.handle_events(events);
+                        attach_pid(pid, Some(target_bundle), &mut apps, &mut reactor, initial);
                     }
                     if matches!(mode, "pre_expiry" | "pre_expiry_in_window") {
                         reactor.launches.age(Duration::from_secs(12 - report));
@@ -354,12 +343,7 @@ fn post_expiry_activation_is_not_suppressed_by_provisional_carbon() {
                         }
                     }
                     if !attached_before {
-                        let front = reactor.main_window_tracker.is_globally_frontmost(pid);
-                        let mut events = apps.make_app_with_opts(pid, vec![], None, front, true);
-                        if let Event::ApplicationLaunched { info, .. } = &mut events[0] {
-                            info.bundle_id = Some(target_bundle.into());
-                        }
-                        reactor.handle_events(events);
+                        attach_pid(pid, Some(target_bundle), &mut apps, &mut reactor, vec![]);
                     }
                     let next_idx = if mode == "known_window" && attached_before {
                         2
@@ -486,11 +470,13 @@ fn late_identification_matches_known_bundle_across_signal_combinations() {
         reactor.handle_event(Event::ApplicationGloballyActivated(other_pid));
         reactor.handle_event(Event::ApplicationGloballyActivated(APP));
 
-        let mut other_events = apps.make_app_with_opts(other_pid, vec![], None, false, true);
-        if let Event::ApplicationLaunched { info, .. } = &mut other_events[0] {
-            info.bundle_id = Some("org.example.other".into());
-        }
-        reactor.handle_events(other_events);
+        attach_pid(
+            other_pid,
+            Some("org.example.other"),
+            &mut apps,
+            &mut reactor,
+            vec![],
+        );
         let other_win = WindowId::new(other_pid, 1);
         reactor.handle_event(Event::WindowCreated(other_win, window(200.), None, None));
         assert_eq!(shown_on(&reactor, other_win), Some(b));
@@ -683,42 +669,25 @@ fn second_start_replaces_earlier_claim_across_all_identification_orders() {
         } else {
             BUNDLE
         };
-        match variant {
-            Variant::Announced => {
-                announce(&mut reactor);
-                reactor.handle_event(Event::ApplicationStarted {
-                    pid: next,
-                    bundle_id: Some(next_bundle.into()),
-                });
-                attach_pid(next, Some(next_bundle), &mut apps, &mut reactor, vec![]);
-            }
-            Variant::PendingActivation => {
-                reactor.handle_event(Event::ApplicationGloballyActivated(next));
-                reactor.handle_event(Event::ApplicationStarted {
-                    pid: next,
-                    bundle_id: Some(next_bundle.into()),
-                });
-                attach_pid(next, Some(next_bundle), &mut apps, &mut reactor, vec![]);
-            }
-            Variant::PidOnly => {
-                reactor.handle_event(Event::ApplicationStarted { pid: next, bundle_id: None });
-                attach_pid(next, Some(next_bundle), &mut apps, &mut reactor, vec![]);
-            }
-            Variant::Direct | Variant::DifferentBundle => {
-                reactor.handle_event(Event::ApplicationStarted {
-                    pid: next,
-                    bundle_id: Some(next_bundle.into()),
-                });
-                attach_pid(next, Some(next_bundle), &mut apps, &mut reactor, vec![]);
-            }
-            Variant::MereActivationAttached => {
-                attach_pid(next, Some(next_bundle), &mut apps, &mut reactor, vec![]);
-                reactor.handle_event(Event::ApplicationGloballyActivated(next));
-            }
-            Variant::MereActivationUnattached => {
-                reactor.handle_event(Event::ApplicationGloballyActivated(next));
-                attach_pid(next, Some(next_bundle), &mut apps, &mut reactor, vec![]);
-            }
+        if matches!(variant, Variant::Announced) {
+            announce(&mut reactor);
+        }
+        if matches!(
+            variant,
+            Variant::PendingActivation | Variant::MereActivationUnattached
+        ) {
+            reactor.handle_event(Event::ApplicationGloballyActivated(next));
+        }
+        if !matches!(
+            variant,
+            Variant::MereActivationAttached | Variant::MereActivationUnattached
+        ) {
+            let bundle_id = (!matches!(variant, Variant::PidOnly)).then(|| next_bundle.into());
+            reactor.handle_event(Event::ApplicationStarted { pid: next, bundle_id });
+        }
+        attach_pid(next, Some(next_bundle), &mut apps, &mut reactor, vec![]);
+        if matches!(variant, Variant::MereActivationAttached) {
+            reactor.handle_event(Event::ApplicationGloballyActivated(next));
         }
         let w1 = open(&mut reactor, 1, window(1200.));
         let keeps_a = matches!(
@@ -822,7 +791,7 @@ fn earlier_process_registration_does_not_consume_later_bundle_announcement() {
                 reactor.launches.age(Duration::from_millis(delay_ms));
                 reactor.space_state.command_space = Some(a);
                 announce(&mut reactor);
-                // An unrelated start forces drop_old before the earlier process attaches.
+                // An unrelated start forces pruning before the earlier process attaches.
                 reactor.handle_event(Event::ApplicationStarted {
                     pid: 77,
                     bundle_id: Some("org.unrelated".into()),
@@ -958,7 +927,7 @@ fn late_second_start_preserves_newer_activation_and_retires_older_claim() {
 #[test]
 fn old_unattached_process_retried_on_activation_does_not_steal_new_launch() {
     let next: pid_t = 99;
-    // 1. Round 6.1: an unattached Carbon-reported process retried on activation must never claim
+    // 1. An unattached Carbon-reported process retried on activation must never claim
     // a later bundle-only announcement, even past the 120 s abandoned-announcement bound.
     for wait in [16, 119, 121, 300] {
         for known in [true, false] {
@@ -1058,9 +1027,8 @@ fn old_unattached_process_retried_on_activation_does_not_steal_new_launch() {
 fn activation_after_overlapping_start_matches_same_and_different_bundle_rules() {
     let next: pid_t = 99;
     let other_pid: pid_t = 55;
-    // Covers Round 6.2, the full Red Team matrix (age, bundle-known, attach order, foreground,
-    // open delay), and paired different-bundle controls proving the original 15 s deadline holds
-    // when the overlapping start is an unrelated app.
+    // Covers overlapping starts across age, bundle-known, attach order, foreground, and open delay,
+    // plus paired different-bundle controls proving the original 15 s deadline holds for unrelated apps.
     for same_bundle in [true, false] {
         let next_bundle = if same_bundle {
             BUNDLE
@@ -1128,7 +1096,7 @@ fn activation_after_overlapping_start_matches_same_and_different_bundle_rules() 
     }
 
     // Paired fast-exit control: if the superseding process identifies and exits before the older
-    // process opens its window, the superseding event at seq 2 must still preserve the activation.
+    // process opens its window, the superseded launch must still preserve the later activation.
     {
         let (mut apps, mut reactor, a, b) = displays();
         reactor.space_state.command_space = Some(b);
@@ -1187,12 +1155,11 @@ fn launch_tracking_matches_executable_event_order_model() {
         first_seen: Option<usize>,
         last_report: Option<usize>,
         started: bool,
-        carbon_reported: bool,
-        had_claim: bool,
         window: Option<OracleWin>,
     }
 
-    // Ground-truth executable event-order oracle where every PID's true bundle is known upfront.
+    // Minimal upfront-bundle spec simulator: every PID's bundle is known from t = 0, so late
+    // identification must match this single-pass chronological evaluation.
     fn run_oracle(
         steps: &[Step],
         true_bundles: &[(pid_t, &'static str)],
@@ -1209,32 +1176,32 @@ fn launch_tracking_matches_executable_event_order_model() {
             std::collections::HashMap::new();
         let mut front_pid: Option<pid_t> = None;
         let mut out = Vec::new();
+        let supersede = |procs: &mut std::collections::HashMap<pid_t, OracleProc>,
+                         exclude: Option<pid_t>,
+                         bundle: &'static str| {
+            for (&p, st) in procs.iter_mut() {
+                if Some(p) != exclude && bundle_of(p) == Some(bundle) {
+                    st.window = None;
+                }
+            }
+        };
 
         for (idx, &step) in steps.iter().enumerate() {
             match step {
                 Step::AgeMs(ms) => now_ms += ms,
                 Step::WillLaunchBundle(b, d) => {
                     unbound.insert(b, (idx, now_ms, d));
-                    for (&p, st) in &mut procs {
-                        if bundle_of(p) == Some(b) {
-                            st.window = None;
-                        }
-                    }
+                    supersede(&mut procs, None, b);
                 }
                 Step::WillLaunchPid(pid, _, d) => {
                     if let Some(b) = bundle_of(pid) {
                         unbound.remove(b);
-                        for (&p, st) in &mut procs {
-                            if p != pid && bundle_of(p) == Some(b) {
-                                st.window = None;
-                            }
-                        }
+                        supersede(&mut procs, Some(pid), b);
                     }
                     let st = procs.entry(pid).or_default();
                     st.first_seen.get_or_insert(idx);
                     st.started = true;
-                    st.carbon_reported = false;
-                    st.had_claim = true;
+                    st.last_report = None;
                     st.window = Some(OracleWin {
                         disp: d,
                         since_ms: now_ms,
@@ -1244,15 +1211,15 @@ fn launch_tracking_matches_executable_event_order_model() {
                 }
                 Step::Carbon(pid, _, d) => {
                     let b = bundle_of(pid);
-                    let st = procs.entry(pid).or_default();
-                    let prior_seen = st.first_seen;
-                    let prior_report = st.last_report;
-                    st.first_seen.get_or_insert(idx);
-                    st.last_report = Some(idx);
+                    let prior = procs.get(&pid).cloned();
                     let bound = b.and_then(|b| {
                         let &(a_idx, a_ms, a_d) = unbound.get(b)?;
-                        let brand_new = prior_seen.is_none_or(|s| s > a_idx) && !st.started;
-                        let reused = prior_report.is_some_and(|r| r < a_idx);
+                        let brand_new = prior.as_ref().is_none_or(|st| {
+                            st.first_seen.is_none_or(|s| s > a_idx) && !st.started
+                        });
+                        let reused = prior
+                            .as_ref()
+                            .is_some_and(|st| st.last_report.is_some_and(|r| r < a_idx));
                         if brand_new || reused {
                             unbound.remove(b);
                             (now_ms - a_ms <= 120_000).then_some((a_ms, a_d))
@@ -1262,57 +1229,44 @@ fn launch_tracking_matches_executable_event_order_model() {
                     });
                     if let Some((a_ms, a_d)) = bound {
                         if let Some(b) = b {
-                            for (&p, other) in &mut procs {
-                                if p != pid && bundle_of(p) == Some(b) {
-                                    other.window = None;
-                                }
-                            }
+                            supersede(&mut procs, Some(pid), b);
                         }
                         let st = procs.entry(pid).or_default();
+                        st.first_seen.get_or_insert(idx);
+                        st.last_report = Some(idx);
                         st.started = true;
-                        st.carbon_reported = true;
-                        st.had_claim = true;
                         st.window = Some(OracleWin {
                             disp: a_d,
                             since_ms: a_ms,
                             first_ms: None,
                             from_activation: false,
                         });
-                    } else {
-                        let first_report = !st.carbon_reported;
+                    } else if let Some(st) = procs.get_mut(&pid) {
                         let was_started = st.started;
-                        let had_claim = st.had_claim;
-                        st.carbon_reported = true;
-                        if first_report && !was_started && !had_claim {
-                            st.started = true;
-                            st.had_claim = true;
-                            st.window = Some(OracleWin {
+                        let had_win = st.window.is_some();
+                        st.started = true;
+                        st.last_report = Some(idx);
+                        if !was_started
+                            && had_win
+                            && let Some(b) = b
+                        {
+                            supersede(&mut procs, Some(pid), b);
+                        }
+                    } else {
+                        if let Some(b) = b {
+                            supersede(&mut procs, Some(pid), b);
+                        }
+                        procs.insert(pid, OracleProc {
+                            first_seen: Some(idx),
+                            last_report: Some(idx),
+                            started: true,
+                            window: Some(OracleWin {
                                 disp: d,
                                 since_ms: now_ms,
                                 first_ms: None,
                                 from_activation: false,
-                            });
-                            if let Some(b) = b {
-                                for (&p, other) in &mut procs {
-                                    if p != pid && bundle_of(p) == Some(b) {
-                                        other.window = None;
-                                    }
-                                }
-                            }
-                        } else if first_report {
-                            let still_has_win = st.window.is_some();
-                            st.started = true;
-                            if !was_started
-                                && still_has_win
-                                && let Some(b) = b
-                            {
-                                for (&p, other) in &mut procs {
-                                    if p != pid && bundle_of(p) == Some(b) {
-                                        other.window = None;
-                                    }
-                                }
-                            }
-                        }
+                            }),
+                        });
                     }
                 }
                 Step::Activate(pid, d) => {
@@ -1325,7 +1279,6 @@ fn launch_tracking_matches_executable_event_order_model() {
                     let st = procs.entry(pid).or_default();
                     st.first_seen.get_or_insert(idx);
                     if st.window.as_ref().is_none_or(|w| !w.current(now_ms)) {
-                        st.had_claim = true;
                         st.window = Some(OracleWin {
                             disp: d,
                             since_ms: now_ms,
@@ -1335,23 +1288,18 @@ fn launch_tracking_matches_executable_event_order_model() {
                     }
                 }
                 Step::Identify(pid, b) => {
-                    let st = procs.entry(pid).or_default();
-                    let prior_seen = st.first_seen;
-                    st.first_seen.get_or_insert(idx);
+                    let prior = procs.get(&pid).cloned();
                     if let Some(&(a_idx, a_ms, a_d)) = unbound.get(b)
-                        && prior_seen.is_none_or(|s| s > a_idx)
-                        && !st.started
+                        && prior
+                            .as_ref()
+                            .is_none_or(|st| st.first_seen.is_none_or(|s| s > a_idx) && !st.started)
                     {
                         unbound.remove(b);
                         if now_ms - a_ms <= 120_000 {
-                            for (&p, other) in &mut procs {
-                                if p != pid && bundle_of(p) == Some(b) {
-                                    other.window = None;
-                                }
-                            }
+                            supersede(&mut procs, Some(pid), b);
                             let st = procs.entry(pid).or_default();
+                            st.first_seen.get_or_insert(idx);
                             st.started = true;
-                            st.had_claim = true;
                             st.window = Some(OracleWin {
                                 disp: a_d,
                                 since_ms: a_ms,
@@ -1542,6 +1490,39 @@ fn launch_tracking_matches_executable_event_order_model() {
             Step::Activate(p3, Disp::B),
             Step::AgeMs(1_000),
             Step::OpenWindow(p1, 1),
+        ],
+    ));
+    scenarios.push((
+        "gc-retires-superseding-proc-preserving-activation",
+        vec![(p1, BUNDLE), (p2, BUNDLE), (p3, other)],
+        vec![
+            Step::Carbon(p1, Some(BUNDLE), Disp::B),
+            Step::Identify(p1, BUNDLE),
+            Step::AgeMs(2_000),
+            Step::Carbon(p2, None, Disp::B),
+            Step::AgeMs(300),
+            Step::Activate(p1, Disp::A),
+            Step::Identify(p2, BUNDLE),
+            Step::OpenWindow(p2, 1),
+            Step::AgeMs(2_000),
+            Step::Carbon(p3, Some(other), Disp::B),
+            Step::OpenWindow(p1, 1),
+        ],
+    ));
+    scenarios.push((
+        "announced-by-pid-clears-last-report-across-pruning",
+        vec![(p1, BUNDLE), (p2, BUNDLE)],
+        vec![
+            Step::Carbon(p1, Some(BUNDLE), Disp::B),
+            Step::Identify(p1, BUNDLE),
+            Step::WillLaunchPid(p1, Some(BUNDLE), Disp::B),
+            Step::AgeMs(20_000),
+            Step::WillLaunchBundle(BUNDLE, Disp::A),
+            Step::Carbon(p1, Some(BUNDLE), Disp::B),
+            Step::OpenWindow(p1, 1),
+            Step::Carbon(p2, Some(BUNDLE), Disp::B),
+            Step::Identify(p2, BUNDLE),
+            Step::OpenWindow(p2, 1),
         ],
     ));
 
