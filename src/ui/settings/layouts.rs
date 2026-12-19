@@ -298,6 +298,7 @@ impl Inspector {
                     inspector.synchronize();
                 }
             })],
+            live_refresh: Vec::new(),
             header: None,
             synced_revision: Cell::new(None),
         }

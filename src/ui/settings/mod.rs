@@ -1,10 +1,11 @@
-// Modified in the Hajarat/rift fork, December 2026: the Licenses page and open_page; the
+// Modified in the Hajarat/rift fork, December 2026: the Licenses page, the Dictation Glow page and open_page; the
 // upstream update check is removed.
 //! Lazy main-thread Settings composition. ConfigActor owns all mutations and persistence.
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::rc::{Rc, Weak};
 use std::sync::Arc;
+use std::time::Duration;
 
 use cgs::app::ApplicationIcons;
 use cgs::controls::{
@@ -27,6 +28,7 @@ use objc2_app_kit::{
     NSScroller, NSScrollerStyle,
 };
 use rift_protocol::ApplicationData;
+use tokio::sync::Notify;
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::actor::config::SourceEdit;
@@ -37,6 +39,7 @@ mod applications;
 mod border;
 mod commands;
 mod editors;
+mod glow;
 mod interface;
 mod interface_preview;
 mod layouts;
@@ -76,6 +79,7 @@ pub(super) enum Category {
     Overview,
     StackTabs,
     Border,
+    DictationGlow,
     Advanced,
     About,
     Licenses,
@@ -85,7 +89,7 @@ impl Category {
 
     fn title(self) -> &'static str { CATEGORIES[self.index()].1 }
 }
-pub(super) const CATEGORIES: [(Category, &str, &str); 13] = [
+pub(super) const CATEGORIES: [(Category, &str, &str); 14] = [
     (Category::General, "General", "gearshape"),
     (Category::Layouts, "Layouts", "rectangle.split.2x2"),
     (Category::Workspaces, "Workspaces", "square.grid.2x2"),
@@ -96,6 +100,7 @@ pub(super) const CATEGORIES: [(Category, &str, &str); 13] = [
     (Category::Overview, "Overview", "rectangle.3.group"),
     (Category::StackTabs, "Stack Tabs", "square.stack.3d.up"),
     (Category::Border, "Border", "square.dashed"),
+    (Category::DictationGlow, "Dictation Glow", "waveform"),
     (Category::Advanced, "Advanced", "slider.horizontal.3"),
     (Category::About, "About", "info.circle"),
     (Category::Licenses, "Licenses", "doc.text"),
@@ -186,9 +191,11 @@ struct Model {
 }
 
 type SyncControl = Box<dyn Fn(&ConfigSource)>;
+type LiveRefresh = Box<dyn Fn()>;
 pub(super) struct Page {
     view: Rc<dyn NativeView>,
     sync: Vec<SyncControl>,
+    live_refresh: Vec<LiveRefresh>,
     header: Option<Rc<HeaderControls>>,
     synced_revision: Cell<Option<u64>>,
 }
@@ -276,6 +283,57 @@ impl Page {
         model.syncing.set(syncing);
         self.synced_revision.set(Some(revision));
     }
+
+    fn refresh_live(&self) {
+        for refresh in &self.live_refresh {
+            refresh();
+        }
+    }
+}
+
+/// How often the page on screen re-reads what macOS changes without telling anyone.
+const LIVE_POLL_INTERVAL: Duration = Duration::from_secs(1);
+
+/// The page on screen, and every re-read of its live macOS status, such as the microphone
+/// permission: when the page opens, when Settings is refocused, and once a second while the
+/// page shows any. It needs no window, so tests drive it through the real session.
+#[derive(Default)]
+struct LivePage {
+    page: RefCell<Weak<Page>>,
+    opened: Notify,
+}
+
+// A refresh that nothing calls any more must fail the build, not go stale unnoticed.
+#[deny(dead_code)]
+impl LivePage {
+    /// Makes `page` the one on screen, with its live status up to date, and returns its view.
+    fn open(&self, page: &Rc<Page>) -> Rc<dyn NativeView> {
+        *self.page.borrow_mut() = Rc::downgrade(page);
+        page.refresh_live();
+        self.opened.notify_one();
+        page.view.clone()
+    }
+
+    fn current(&self) -> Option<Rc<Page>> { self.page.borrow().upgrade() }
+
+    fn refresh(&self) {
+        if let Some(page) = self.current() {
+            page.refresh_live();
+        }
+    }
+
+    /// Never returns. Sleeps only while the page on screen has live status, and otherwise waits
+    /// for the next page to open.
+    async fn poll<F: Future<Output = ()>>(&self, sleep: impl Fn(Duration) -> F) {
+        loop {
+            if self.current().is_some_and(|page| !page.live_refresh.is_empty()) {
+                sleep(LIVE_POLL_INTERVAL).await;
+                self.refresh();
+            } else {
+                self.opened.notified().await;
+            }
+        }
+    }
 }
 
 /// Lazy top-level pages and the chrome that follows the sidebar selection.
@@ -284,7 +342,8 @@ struct Router {
     model: Rc<Model>,
     host: Rc<PageHost>,
     /// Built lazily and kept while the window is open.
-    pages: RefCell<Vec<Option<Page>>>,
+    pages: RefCell<Vec<Option<Rc<Page>>>>,
+    live: Rc<LivePage>,
     selected: Cell<Category>,
     history: RefCell<SettingsHistory<Category>>,
     layouts: std::cell::OnceCell<Rc<layouts::Inspector>>,
@@ -349,7 +408,7 @@ impl Router {
             } else {
                 pages::build(self.ui, &self.model, id)
             };
-            self.pages.borrow_mut()[id.index()] = Some(page);
+            self.pages.borrow_mut()[id.index()] = Some(Rc::new(page));
             if id == Category::General {
                 timing::finish(page_timing, "initial page construction");
             }
@@ -357,7 +416,7 @@ impl Router {
         let pages = self.pages.borrow();
         let page = pages[id.index()].as_ref().unwrap();
         page.synchronize(&self.model);
-        self.host.set_cached_page(page.view.clone());
+        self.host.set_cached_page(self.live.open(page));
         if let Some(toolbar) = self.toolbar.borrow().upgrade() {
             toolbar.set_page_controls(&self.ui, page.header.as_deref());
             let trailing = (id == Category::Layouts).then(|| self.layouts().default_control());
@@ -442,6 +501,7 @@ impl Settings {
             model: Model::new(env.clone(), source, None),
             host: host.clone(),
             pages: RefCell::new((0..CATEGORIES.len()).map(|_| None).collect()),
+            live: Rc::default(),
             selected: Cell::new(Category::General),
             history: RefCell::new(SettingsHistory::new(Category::General)),
             layouts: std::cell::OnceCell::new(),
@@ -622,6 +682,7 @@ pub(super) struct FormBuilder {
     model: Weak<Model>,
     draft: bool,
     sync: Vec<SyncControl>,
+    live_refresh: Vec<LiveRefresh>,
     live_preview: Option<Preview>,
     /// Explain settings with help tags rather than inline info buttons.
     tooltips: bool,
@@ -633,6 +694,7 @@ impl FormBuilder {
             model: Rc::downgrade(model),
             draft: model.is_draft(),
             sync: Vec::new(),
+            live_refresh: Vec::new(),
             live_preview: None,
             tooltips: false,
         }
@@ -642,6 +704,7 @@ impl FormBuilder {
         Page {
             view: Rc::new(view),
             sync: self.sync,
+            live_refresh: self.live_refresh,
             header: None,
             synced_revision: Cell::new(None),
         }
@@ -673,6 +736,17 @@ impl FormBuilder {
         self.sync.push(Box::new(move |source| {
             if let Some(input) = weak.upgrade() {
                 update(&input, source);
+            }
+        }));
+    }
+
+    /// Registers status that only a fresh read can keep true, for [`LivePage`] to refresh.
+    #[deny(dead_code)]
+    fn on_live_refresh<C: NativeView>(&mut self, view: &Rc<C>, update: impl Fn(&C) + 'static) {
+        let weak = Rc::downgrade(view);
+        self.live_refresh.push(Box::new(move || {
+            if let Some(view) = weak.upgrade() {
+                update(&view);
             }
         }));
     }

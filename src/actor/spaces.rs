@@ -1,4 +1,4 @@
-// Modified in the Hajarat/rift fork, December 2026: notify reactor on session lock and overlay on active space changes.
+// Modified in the Hajarat/rift fork, December 2026: notify reactor on session lock and overlay on active space changes; tell shown fullscreen Spaces apart.
 //! Authoritative native display/space state for Rift.
 //!
 //! This actor is the only place that should translate macOS display, space, and
@@ -117,7 +117,10 @@ pub struct ForwardedSpaceState {
     /// False when membership was carried forward from an inconclusive query.
     pub membership_complete: bool,
     pub screens: Vec<ScreenInfo>,
+    /// Every known fullscreen Space, whether or not a display shows it.
     pub fullscreen_spaces: HashSet<SpaceId>,
+    /// The fullscreen Spaces on a display now; `screens` gives those displays no Space.
+    pub shown_fullscreen_spaces: HashSet<SpaceId>,
     /// Positive native destruction deltas, forwarded only with accepted topology.
     pub destroyed_spaces: HashSet<SpaceId>,
     pub active_spaces: HashSet<SpaceId>,
@@ -562,12 +565,18 @@ impl SpacesActor {
             })
             .collect();
         let previous_screens = self.state.screens.clone();
-        // Positive presence only: inactive fullscreen enumeration may be incomplete.
-        let fullscreen_spaces: HashSet<SpaceId> = screens
+        let shown_fullscreen_spaces: HashSet<SpaceId> = screens
             .iter()
             .filter_map(|screen| screen.space)
-            .chain(inventory.values().flatten().copied())
             .filter(|space| Self::is_fullscreen_space(*space))
+            .collect();
+        // Positive presence only: inactive fullscreen enumeration may be incomplete.
+        let fullscreen_spaces: HashSet<SpaceId> = inventory
+            .values()
+            .flatten()
+            .copied()
+            .filter(|space| Self::is_fullscreen_space(*space))
+            .chain(shown_fullscreen_spaces.iter().copied())
             .collect();
         let mut screens = screens;
         // Only user desktops are presentation contexts; fullscreen shows none.
@@ -687,6 +696,7 @@ impl SpacesActor {
             membership_complete,
             screens,
             fullscreen_spaces,
+            shown_fullscreen_spaces,
             destroyed_spaces,
             active_spaces: self.state.screens.iter().filter_map(|screen| screen.space).collect(),
             menu_bar_space,

@@ -1,4 +1,4 @@
-// Modified in the Hajarat/rift fork, December 2026: the crash guard, safe mode for startup errors, and the private symbol check.
+// Modified in the Hajarat/rift fork, December 2026: the crash guard, safe mode for startup errors, and the private symbol check; the dictation glow actor.
 use std::future::Future;
 use std::path::PathBuf;
 use std::process;
@@ -10,6 +10,7 @@ use objc2::MainThreadMarker;
 use objc2_application_services::AXUIElement;
 use rift_wm::actor::config::ConfigActor;
 use rift_wm::actor::config_watcher::ConfigWatcher;
+use rift_wm::actor::dictation::Dictation;
 use rift_wm::actor::input::Input;
 use rift_wm::actor::menu_bar::Menu;
 use rift_wm::actor::mission_control::MissionControlActor;
@@ -252,6 +253,7 @@ Control), then choose Restart."
     let (menu_tx, menu_rx) = rift_wm::actor::channel();
     let (stack_line_tx, stack_line_rx) = rift_wm::actor::channel();
     let (overlay_tx, overlay_rx) = rift_wm::actor::channel();
+    let (dictation_tx, dictation_rx) = rift_wm::actor::channel();
     let (wnd_tx, wnd_rx) = rift_wm::actor::channel();
     let window_tx_store = WindowTxStore::new();
     let native_motion_active: std::sync::Arc<std::sync::atomic::AtomicBool> = Default::default();
@@ -388,10 +390,19 @@ Control), then choose Restart."
     let overlay = Overlay::new(
         config.settings.ui.border.clone(),
         config.settings.layout.gaps.clone(),
+        config.settings.ui.glow.clone(),
         overlay_rx,
         overlay_tx.clone(),
+        dictation_tx.clone(),
         mtm,
         CoordinateConverter::default(),
+    );
+
+    let dictation = Dictation::new(
+        config.settings.ui.glow.clone(),
+        dictation_rx,
+        dictation_tx,
+        overlay_tx.clone(),
     );
 
     let mission_control = mc_channel.map(|(tx, rx)| {
@@ -454,6 +465,7 @@ Control), then choose Restart."
             supervise("menu", menu.run()),
             supervise("stack_line", stack_line.run()),
             supervise("overlay", overlay.run()),
+            supervise("dictation", dictation.run()),
             supervise("window_notify", wn_actor.run()),
             supervise("mc_native", mission_control_native.run()),
             async move {

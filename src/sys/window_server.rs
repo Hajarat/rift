@@ -1,5 +1,5 @@
 // Modified in the Hajarat/rift fork, December 2026: reasons on its allow attributes, for the lint
-// gates; window queries switched off when macOS lacks part of their functions.
+// gates; window queries switched off when macOS lacks part of their functions; window corner radii.
 #[cfg(test)]
 use std::cell::RefCell;
 use std::ffi::{CStr, c_int};
@@ -219,6 +219,22 @@ impl WindowIterator {
     #[inline]
     #[allow(dead_code, reason = "iterator accessor kept for debugging")]
     pub fn attributes(&self) -> u64 { unsafe { SLSWindowIteratorGetAttributes(self.iter) } }
+
+    /// The window's corner radius, or `None` when this macOS does not report it. The four
+    /// corners can differ; the largest is used, so anything clipped to it stays inside the
+    /// window and a ring's hole stays hidden behind it.
+    pub fn corner_radius(&self) -> Option<f64> {
+        if private_api::WINDOW_CORNERS.address() == 0 {
+            return None;
+        }
+        // SAFETY: `self.iter` is a live window iterator positioned on a window, and the
+        // function only reads it.
+        let radii = NonNull::new(unsafe { SLSWindowIteratorGetCornerRadii(self.iter) })?;
+        // SAFETY: the array belongs to the iterator (no Copy or Create in the name), so it is
+        // retained here before it is read.
+        let radii = unsafe { CFRetained::retain(radii) };
+        largest_corner_radius(radii.iter().map(|radius| radius.as_f64()))
+    }
 
     #[inline]
     pub fn constraints(&self) -> (CGSize, CGSize) {
@@ -545,6 +561,18 @@ pub fn window_ordered_in(id: WindowServerId) -> Option<bool> {
 
 pub fn window_is_ordered_in(id: WindowServerId) -> bool { window_ordered_in(id).unwrap_or(false) }
 
+/// The largest of a window's four corner radii; `None` unless all four are present and valid.
+pub(crate) fn largest_corner_radius(radii: impl Iterator<Item = Option<f64>>) -> Option<f64> {
+    let mut largest: Option<f64> = None;
+    let mut count = 0;
+    for radius in radii {
+        let radius = radius.filter(|r| r.is_finite() && *r >= 0.0)?;
+        count += 1;
+        largest = Some(largest.map_or(radius, |l| l.max(radius)));
+    }
+    if count == 4 { largest } else { None }
+}
+
 /// Live WindowServer properties read by the overlay right before placing a ring.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LiveWindowInfo {
@@ -569,9 +597,7 @@ pub fn live_window_info(id: WindowServerId) -> Option<LiveWindowInfo> {
         level: query.level(),
         alpha: query.alpha(),
         ordered_in: window_is_ordered_in(id),
-        // SLSWindowIteratorGetCornerRadii's return type is unsettled; use fallback corners
-        // until hardware probe output confirms it.
-        corner_radius: None,
+        corner_radius: query.corner_radius(),
     })
 }
 
@@ -1307,4 +1333,22 @@ pub fn set_space_membership_query_failed(space: u64, failed: bool) {
             spaces.borrow_mut().remove(&space);
         }
     });
+}
+
+#[cfg(test)]
+mod corner_tests {
+    use super::largest_corner_radius;
+
+    #[test]
+    fn the_largest_of_four_corners_is_used_and_anything_else_reads_as_unknown() {
+        let read = |radii: &[Option<f64>]| largest_corner_radius(radii.iter().copied());
+        assert_eq!(read(&[Some(16.0); 4]), Some(16.0));
+        assert_eq!(read(&[Some(0.0); 4]), Some(0.0));
+        assert_eq!(read(&[Some(0.0), Some(0.0), Some(12.0), Some(12.0)]), Some(12.0));
+        assert_eq!(read(&[Some(16.0); 3]), None, "three corners");
+        assert_eq!(read(&[]), None);
+        assert_eq!(read(&[Some(16.0), None, Some(16.0), Some(16.0)]), None);
+        assert_eq!(read(&[Some(f64::NAN), Some(1.0), Some(1.0), Some(1.0)]), None);
+        assert_eq!(read(&[Some(-1.0), Some(1.0), Some(1.0), Some(1.0)]), None);
+    }
 }

@@ -1158,3 +1158,41 @@ fn every_space_change_reaches_the_overlay_once_with_the_topology_revoked() {
         reactor::Event::TopologyInvalidated(_)
     ]));
 }
+
+#[test]
+fn the_snapshot_tells_shown_fullscreen_spaces_from_hidden_ones() {
+    let (first, second, third) = (
+        SpaceId::new(0x400000002),
+        SpaceId::new(0x400000003),
+        SpaceId::new(0x400000004),
+    );
+    let mut rig = Rig::new();
+    let mut base = sample(vec![screen(1, "left", 1), screen(2, "right", 2)]);
+    // Every fullscreen Space exists throughout; only which one is on a display changes.
+    base.inventory.get_mut("left").unwrap().push(first);
+    base.inventory.get_mut("right").unwrap().extend([second, third]);
+    rig.tick(0, Some(base.clone())).unwrap();
+    let user = (SpaceId::new(1), SpaceId::new(2));
+    for (left, right, shown) in [
+        (first, user.1, vec![first]),
+        (first, second, vec![first, second]),
+        // One fullscreen Space to another on the same display: nothing else differs.
+        (first, third, vec![first, third]),
+        (first, user.1, vec![first]),
+        (user.0, third, vec![third]),
+        (user.0, user.1, vec![]),
+    ] {
+        let mut next = base.clone();
+        next.screens[0].space = Some(left);
+        next.screens[1].space = Some(right);
+        let state = rig.tick(0, Some(next)).unwrap();
+        assert_eq!(state.shown_fullscreen_spaces, shown.iter().copied().collect());
+        assert_eq!(
+            state.fullscreen_spaces,
+            [first, second, third].into_iter().collect()
+        );
+        for (screen, space) in state.screens.iter().zip([left, right]) {
+            assert_eq!(screen.space, (!shown.contains(&space)).then_some(space));
+        }
+    }
+}

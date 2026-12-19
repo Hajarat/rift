@@ -2862,6 +2862,7 @@ impl Reactor {
             && let Err(error) = tx.try_send(overlay::Event::ConfigUpdated {
                 border: config.settings.ui.border.clone(),
                 gaps: config.settings.layout.gaps.clone(),
+                glow: config.settings.ui.glow.clone(),
             })
         {
             warn!(%error, "failed to update overlay config");
@@ -3542,6 +3543,7 @@ impl Reactor {
         let ForwardedSpaceState {
             screens,
             fullscreen_spaces,
+            shown_fullscreen_spaces,
             destroyed_spaces,
             active_spaces,
             menu_bar_space,
@@ -3589,6 +3591,7 @@ impl Reactor {
             },
         );
         self.space_state.fullscreen_spaces = fullscreen_spaces;
+        self.space_state.shown_fullscreen_spaces = shown_fullscreen_spaces;
         self.space_state.active_spaces = active_spaces;
         if command_space_only_update {
             self.space_state.menu_bar_space = menu_bar_space;

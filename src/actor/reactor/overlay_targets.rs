@@ -1,17 +1,75 @@
-//! Pure computation of overlay focus-ring targets from reactor state.
+//! Pure computation of overlay focus-ring and glow targets from reactor state.
 
 use super::Reactor;
 use crate::actor::app::WindowId;
-use crate::actor::overlay::{OverlayTargets, RingTarget};
+use crate::actor::overlay::{GlowTarget, GlowWindow, OverlayTargets, RingTarget};
 use crate::sys::screen::SpaceId;
 use crate::sys::window_server::WindowServerId;
 
 impl Reactor {
-    /// Computes the desired overlay rings from the current reactor state.
+    /// Computes the desired overlay rings and glow placement from the current reactor state.
     pub(crate) fn compute_overlay_targets(&self) -> OverlayTargets {
+        OverlayTargets {
+            rings: self.compute_ring_targets(),
+            glow: self.compute_glow_target(),
+        }
+    }
+
+    /// Where the dictation glow may go. Unlike the rings it shows in fullscreen. While the glow
+    /// is off, `focused` stays `None` so focus changes send nothing new, but `hidden` still
+    /// tracks Mission Control and topology invalidation so a Space change always publishes a
+    /// clearing update once it settles.
+    fn compute_glow_target(&self) -> GlowTarget {
+        if self.is_mission_control_active() || self.refreshes_blocked() {
+            return GlowTarget { focused: None, hidden: true };
+        }
+        if !self.config.settings.ui.glow.is_active() {
+            return GlowTarget::default();
+        }
+        GlowTarget {
+            focused: self.glow_window(),
+            hidden: false,
+        }
+    }
+
+    /// The focused window, if its Space is on a display now, a macOS fullscreen Space included.
+    /// Only recorded facts name that Space: guessing one from the window's frame would always
+    /// name a shown Space, and so accept a window nobody can see.
+    fn glow_window(&self) -> Option<GlowWindow> {
+        let wid = self.main_window()?;
+        let sampled_space = (self.main_window_tracker.window_server_focus() == Some(wid))
+            .then(|| self.main_window_tracker.native_space())
+            .flatten();
+        let (window_server_id, space) = if let Some(window) = self.windows.window(wid) {
+            if !window.info.is_standard || window.info.is_minimized {
+                return None;
+            }
+            let space = self
+                .windows
+                .native_space(wid)
+                .or_else(|| self.assigned_space_for_window_id(wid))
+                .or(sampled_space)?;
+            (window.info.sys_id?, space)
+        } else {
+            (WindowServerId::from(wid), sampled_space?)
+        };
+        let shown = self.space_state.screens.iter().any(|screen| screen.space == Some(space))
+            || self.space_state.shown_fullscreen_spaces.contains(&space);
+        if !shown {
+            return None;
+        }
+        let bundle_id = self.apps.get(&wid.pid).and_then(|app| app.info.bundle_id.clone());
+        Some(GlowWindow {
+            window_server_id,
+            bundle_id,
+            space,
+        })
+    }
+
+    fn compute_ring_targets(&self) -> Vec<RingTarget> {
         let border = &self.config.settings.ui.border;
         if !border.enabled || self.is_mission_control_active() || self.refreshes_blocked() {
-            return OverlayTargets::default();
+            return Vec::new();
         }
 
         let move_dragged = self
@@ -73,7 +131,7 @@ impl Reactor {
             rings.extend(unfocused);
         }
 
-        OverlayTargets { rings }
+        rings
     }
 
     fn space_allows_overlay_rings(&self, space: SpaceId) -> bool {
@@ -239,6 +297,56 @@ mod tests {
         while rx.try_recv().is_ok() {}
         reactor.publish_overlay_targets();
         assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn the_glow_target_follows_the_focused_window_even_in_fullscreen_and_hides_in_mission_control()
+    {
+        let (mut apps, mut reactor, _) = setup_reactor();
+        let space = SpaceId::new(1);
+        reactor.handle_event(space_state_event(
+            vec![CGRect::new(CGPoint::ZERO, CGSize::new(1000.0, 800.0))],
+            vec![Some(space)],
+        ));
+        reactor.handle_event(Event::ApplicationGloballyActivated(1));
+        reactor.handle_events(apps.make_app_with_opts(
+            1,
+            make_windows(2),
+            Some(WindowId::new(1, 1)),
+            true,
+            true,
+        ));
+        let w1 = reactor.test_window_server_id(WindowId::new(1, 1));
+
+        // Off: nothing changes for the glow, so focus changes send nothing new.
+        assert_eq!(
+            reactor.compute_overlay_targets().glow,
+            overlay::GlowTarget::default()
+        );
+
+        reactor.config.settings.ui.glow = crate::common::config::GlowSettings {
+            enabled: true,
+            tools: vec!["com.superduper.superwhisper".into()],
+        };
+        let glow = reactor.compute_overlay_targets().glow;
+        assert!(!glow.hidden);
+        assert_eq!(glow.focused.map(|w| w.window_server_id), Some(w1));
+
+        // Unlike the rings, the glow stays in fullscreen.
+        reactor.handle_event(Event::Command(Command::Layout(LayoutCommand::ToggleFullscreen)));
+        assert!(reactor.compute_overlay_targets().rings.is_empty());
+        let glow = reactor.compute_overlay_targets().glow;
+        assert_eq!(glow.focused.map(|w| w.window_server_id), Some(w1));
+
+        // The border's switch does not affect it either.
+        reactor.config.settings.ui.border.enabled = false;
+        assert!(reactor.compute_overlay_targets().glow.focused.is_some());
+
+        reactor.handle_event(Event::MissionControlNativeEntered);
+        let glow = reactor.compute_overlay_targets().glow;
+        assert!(glow.hidden && glow.focused.is_none());
+        reactor.handle_event(Event::MissionControlNativeExited);
+        assert!(!reactor.compute_overlay_targets().glow.hidden);
     }
 
     #[test]
@@ -483,6 +591,242 @@ mod tests {
             assert_eq!(rings(&reactor), remaining);
             reactor.windows.window_mut(window).unwrap().info.is_minimized = false;
             assert_eq!(rings(&reactor), all);
+        }
+    }
+
+    #[test]
+    fn glow_switched_on_after_a_space_change_with_nothing_focused_shows() {
+        for border_enabled in [false, true] {
+            let (_, mut reactor, mut rx) = setup_reactor();
+            reactor.config.settings.ui.border.enabled = border_enabled;
+            let space1 = SpaceId::new(1);
+            let space2 = SpaceId::new(2);
+            let mut state = crate::actor::spaces::ForwardedSpaceState::default();
+            state.revision = 1;
+            state.authoritative = true;
+            state.membership_complete = true;
+            state.screens = vec![screen(1, 0.0, "uuid-1", Some(space1))];
+            state.active_spaces.insert(space1);
+            reactor.handle_event(Event::SpaceStateChanged(state));
+            while rx.try_recv().is_ok() {}
+
+            // Space switch while glow is off and no window is focused: invalidation publishes
+            // hidden = true, and the settled sample publishes hidden = false so the overlay
+            // clears ActiveSpaceChanged even when no window has focus.
+            reactor.handle_event(Event::TopologyInvalidated(2));
+            let mut settled = crate::actor::spaces::ForwardedSpaceState::default();
+            settled.revision = 2;
+            settled.authoritative = true;
+            settled.membership_complete = true;
+            settled.screens = vec![screen(1, 0.0, "uuid-1", Some(space2))];
+            settled.active_spaces.insert(space2);
+            reactor.handle_event(Event::SpaceStateChanged(settled));
+
+            let mut last_glow = None;
+            while let Ok((_, overlay::Event::TargetsUpdated(targets))) = rx.try_recv() {
+                last_glow = Some(targets.glow);
+            }
+            assert_eq!(
+                last_glow,
+                Some(GlowTarget { focused: None, hidden: false }),
+                "border={border_enabled}: reactor must clear glow.hidden after Space settles"
+            );
+
+            // Turning the glow on afterwards keeps hidden = false.
+            reactor.config.settings.ui.glow = crate::common::config::GlowSettings {
+                enabled: true,
+                tools: vec!["com.superduper.superwhisper".into()],
+            };
+            let glow = reactor.compute_overlay_targets().glow;
+            assert!(!glow.hidden && glow.focused.is_none());
+        }
+    }
+
+    #[test]
+    fn stale_focus_on_a_non_visible_space_does_not_get_a_glow_window() {
+        let (mut apps, mut reactor, _) = setup_reactor();
+        let space1 = SpaceId::new(1);
+        let space2 = SpaceId::new(2);
+        reactor.handle_event(space_state_event(
+            vec![CGRect::new(CGPoint::ZERO, CGSize::new(1000.0, 800.0))],
+            vec![Some(space1)],
+        ));
+        reactor.handle_event(Event::ApplicationGloballyActivated(1));
+        reactor.handle_events(apps.make_app_with_opts(
+            1,
+            make_windows(1),
+            Some(WindowId::new(1, 1)),
+            true,
+            true,
+        ));
+        reactor.config.settings.ui.glow = crate::common::config::GlowSettings {
+            enabled: true,
+            tools: vec!["com.superduper.superwhisper".into()],
+        };
+        assert!(reactor.compute_overlay_targets().glow.focused.is_some());
+
+        // Switch to empty Space 2 while main_window() still points to the window on Space 1.
+        reactor.handle_event(space_state_event(
+            vec![CGRect::new(CGPoint::ZERO, CGSize::new(1000.0, 800.0))],
+            vec![Some(space2)],
+        ));
+        let glow = reactor.compute_overlay_targets().glow;
+        assert!(!glow.hidden);
+        assert_eq!(glow.focused, None);
+    }
+
+    #[test]
+    fn native_fullscreen_space_keeps_the_focused_glow_target_while_hiding_rings() {
+        let (mut apps, mut reactor, _) = setup_reactor();
+        let space1 = SpaceId::new(1);
+        let space2 = SpaceId::new(2);
+        let fullscreen_space = SpaceId::new(90);
+        reactor.handle_event(space_state_event(
+            vec![
+                CGRect::new(CGPoint::ZERO, CGSize::new(1920.0, 1080.0)),
+                CGRect::new(CGPoint::new(1920.0, 0.0), CGSize::new(1920.0, 1080.0)),
+            ],
+            vec![Some(space1), Some(space2)],
+        ));
+        reactor.handle_event(Event::ApplicationGloballyActivated(1));
+        reactor.handle_events(apps.make_app_with_opts(
+            1,
+            make_windows(1),
+            Some(WindowId::new(1, 1)),
+            true,
+            true,
+        ));
+        let wid = WindowId::new(1, 1);
+        let wsid = reactor.test_window_server_id(wid);
+        reactor.config.settings.ui.glow = crate::common::config::GlowSettings {
+            enabled: true,
+            tools: vec!["com.superduper.superwhisper".into()],
+        };
+
+        // Display 1 enters macOS native fullscreen: spaces.rs strips screen.space to None
+        // and records the fullscreen Space in fullscreen_spaces.
+        reactor.windows.set_window_server_space(wsid, Some(fullscreen_space));
+        let mut fs_state = crate::actor::spaces::ForwardedSpaceState::default();
+        fs_state.revision = 2;
+        fs_state.authoritative = true;
+        fs_state.membership_complete = true;
+        fs_state.screens = vec![
+            screen(1, 0.0, "uuid-1", None),
+            screen(2, 1920.0, "uuid-2", Some(space2)),
+        ];
+        fs_state.active_spaces.insert(space2);
+        fs_state.fullscreen_spaces.insert(fullscreen_space);
+        fs_state.shown_fullscreen_spaces.insert(fullscreen_space);
+        reactor.handle_event(Event::SpaceStateChanged(fs_state));
+
+        let targets = reactor.compute_overlay_targets();
+        assert!(targets.rings.is_empty(), "native fullscreen hides rings");
+        assert!(!targets.glow.hidden);
+        let focused = targets.glow.focused.expect("glow still targets native fullscreen window");
+        assert_eq!(focused.window_server_id, wsid);
+        assert_eq!(focused.space, fullscreen_space);
+    }
+
+    /// What one display shows: a user Space or a macOS fullscreen Space.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Shows {
+        User(u64),
+        Fullscreen(u64),
+    }
+
+    /// A settled sample at the current revision. Fullscreen Spaces 90 to 92 always exist.
+    fn shows(reactor: &mut Reactor, displays: &[Shows]) {
+        let screens = displays.iter().zip(1..).map(|(shows, id)| {
+            let space = match shows {
+                Shows::User(space) => Some(SpaceId::new(*space)),
+                Shows::Fullscreen(_) => None,
+            };
+            screen(id, f64::from(id - 1) * 1000.0, &format!("uuid-{id}"), space)
+        });
+        let mut state = crate::actor::reactor::testing::forwarded_space_state(screens.collect());
+        state.fullscreen_spaces = (90..=92).map(SpaceId::new).collect();
+        state.shown_fullscreen_spaces = displays
+            .iter()
+            .filter_map(|shows| match shows {
+                Shows::Fullscreen(space) => Some(SpaceId::new(*space)),
+                Shows::User(_) => None,
+            })
+            .collect();
+        reactor.handle_event(Event::SpaceStateChanged(state));
+    }
+
+    /// The boundary of the glow's contract: the focused window is framed exactly when its
+    /// recorded Space is on a display now, whatever the other display shows.
+    #[test]
+    fn the_glow_targets_the_focused_window_exactly_when_its_space_is_shown() {
+        use Shows::{Fullscreen, User};
+
+        let (mut reactor, left, _) = two_display_reactor();
+        reactor.config.settings.ui.glow = crate::common::config::GlowSettings {
+            enabled: true,
+            tools: vec!["com.superduper.superwhisper".into()],
+        };
+        let (wid, wsid) = (WindowId::new(1, 1), WindowServerId::new(101));
+        reactor.handle_event(Event::ApplicationGloballyActivated(1));
+        reactor.handle_event(Event::WindowServerFocusChanged(wid, left, None));
+
+        let all = [
+            User(1),
+            User(2),
+            User(3),
+            Fullscreen(90),
+            Fullscreen(91),
+            Fullscreen(92),
+        ];
+        let mut layouts: Vec<Vec<Shows>> = all.iter().map(|shows| vec![*shows]).collect();
+        for first in all {
+            layouts.extend(all.iter().filter(|s| **s != first).map(|second| vec![first, *second]));
+        }
+        // Each layout follows the last without a Space change signal, so a switch from one
+        // fullscreen Space to another has to arrive through the sample alone.
+        for layout in &layouts {
+            shows(&mut reactor, layout);
+            for home in all {
+                let (User(space) | Fullscreen(space)) = home;
+                let space = SpaceId::new(space);
+                reactor.windows.set_window_server_space(wsid, Some(space));
+                let glow = reactor.compute_overlay_targets().glow;
+                assert!(!glow.hidden);
+                assert_eq!(
+                    glow.focused.map(|window| (window.window_server_id, window.space)),
+                    layout.contains(&home).then_some((wsid, space)),
+                    "window on {home:?}, displays show {layout:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_window_with_no_recorded_space_gets_no_glow() {
+        let (mut reactor, left, _) = two_display_reactor();
+        reactor.config.settings.ui.glow = crate::common::config::GlowSettings {
+            enabled: true,
+            tools: vec!["com.superduper.superwhisper".into()],
+        };
+        reactor.config.settings.ui.border.enabled = false;
+        let (wid, wsid) = (WindowId::new(1, 1), WindowServerId::new(101));
+        let target = |reactor: &Reactor| {
+            reactor.compute_overlay_targets().glow.focused.map(|window| window.space)
+        };
+        reactor.handle_event(Event::ApplicationGloballyActivated(1));
+        reactor.handle_event(Event::WindowServerFocusChanged(wid, left, None));
+        assert_eq!(target(&reactor), Some(left));
+
+        // With nothing recorded natively, the assigned workspace decides, as for the rings.
+        reactor.windows.set_window_server_space(wsid, None);
+        assert_eq!(target(&reactor), Some(left));
+
+        // An unmanaged window has only the Space of its focus sample.
+        let unmanaged = WindowId::new(1, 77);
+        for (space, shown) in [(left, true), (SpaceId::new(9), false)] {
+            reactor.handle_event(Event::WindowServerFocusChanged(unmanaged, space, None));
+            assert_eq!(reactor.main_window(), Some(unmanaged));
+            assert_eq!(target(&reactor), shown.then_some(space));
         }
     }
 }
