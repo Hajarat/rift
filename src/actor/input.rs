@@ -3173,6 +3173,8 @@ mod tests {
             None,
             Arc::new(AtomicBool::new(false)),
         );
+        input.hotkeys_active.set(true);
+        input.rebuild_binding_maps();
         let mut bindings = input.hotkeys.borrow_mut();
         let map = bindings.get_mut(0).unwrap();
         // KeyA (0): grow -> repeats
