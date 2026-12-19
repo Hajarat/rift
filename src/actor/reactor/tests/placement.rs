@@ -283,6 +283,242 @@ fn a_new_activation_after_expiry_keeps_its_own_display() {
 }
 
 #[test]
+fn post_expiry_activation_is_not_suppressed_by_provisional_carbon() {
+    const FINDER: &str = "com.apple.finder";
+    // WillLaunch announces only a bundle on B; Carbon arrives at 10 or 16 s with or without a
+    // bundle; at 17 s focus is on A. Covers post-expiry windowless activation, no activation,
+    // pre-expiry activation, Finder (both Carbon-first and activation-first), and a known window.
+    for report in [10, 16] {
+        for carbon_bundle in [Some(BUNDLE), None] {
+            for attached_before in [true, false] {
+                for mode in [
+                    "post_expiry",
+                    "no_activation",
+                    "pre_expiry",
+                    "pre_expiry_in_window",
+                    "finder",
+                    "known_window",
+                ] {
+                    if matches!(mode, "pre_expiry" | "pre_expiry_in_window") && report > 12 {
+                        continue;
+                    }
+                    let target_bundle = if mode == "finder" { FINDER } else { BUNDLE };
+                    let report_bundle = carbon_bundle.map(|_| target_bundle.to_owned());
+                    let (mut apps, mut reactor, a, b) = displays();
+                    let pid = if mode == "known_window" && !attached_before {
+                        // The pid the test window server assigns to off-desktop windows.
+                        1234
+                    } else {
+                        APP
+                    };
+                    reactor.space_state.command_space = Some(b);
+                    reactor.handle_event(Event::ApplicationStarting {
+                        pid: None,
+                        bundle_id: Some(target_bundle.into()),
+                    });
+                    reactor.launches.age(Duration::from_secs(report));
+                    reactor
+                        .handle_event(Event::ApplicationStarted { pid, bundle_id: report_bundle });
+                    if attached_before {
+                        let initial = if mode == "known_window" {
+                            vec![window(1200.)]
+                        } else {
+                            vec![]
+                        };
+                        let main = (!initial.is_empty()).then(|| WindowId::new(pid, 1));
+                        let mut events = apps.make_app_with_opts(pid, initial, main, false, true);
+                        if let Event::ApplicationLaunched { info, .. } = &mut events[0] {
+                            info.bundle_id = Some(target_bundle.into());
+                        }
+                        reactor.handle_events(events);
+                    }
+                    if matches!(mode, "pre_expiry" | "pre_expiry_in_window") {
+                        reactor.launches.age(Duration::from_secs(12 - report));
+                        reactor.space_state.command_space = Some(a);
+                        reactor.handle_event(Event::ApplicationGloballyActivated(pid));
+                        let wait = if mode == "pre_expiry_in_window" { 2 } else { 5 };
+                        reactor.launches.age(Duration::from_secs(wait));
+                    } else {
+                        reactor.launches.age(Duration::from_secs(17 - report));
+                        reactor.space_state.command_space = Some(a);
+                        if mode != "no_activation" {
+                            if mode == "known_window" && !attached_before {
+                                crate::sys::window_server::set_space_window_list_for_connection_override(
+                                    Some(vec![77]),
+                                );
+                            }
+                            reactor.handle_event(Event::ApplicationGloballyActivated(pid));
+                            crate::sys::window_server::set_space_window_list_for_connection_override(
+                                None,
+                            );
+                        }
+                    }
+                    if !attached_before {
+                        let front = reactor.main_window_tracker.is_globally_frontmost(pid);
+                        let mut events = apps.make_app_with_opts(pid, vec![], None, front, true);
+                        if let Event::ApplicationLaunched { info, .. } = &mut events[0] {
+                            info.bundle_id = Some(target_bundle.into());
+                        }
+                        reactor.handle_events(events);
+                    }
+                    let next_idx = if mode == "known_window" && attached_before {
+                        2
+                    } else {
+                        1
+                    };
+                    let opened = WindowId::new(pid, next_idx);
+                    // Open on A when verifying that an in-window activation on A still places on B.
+                    let win_x = if mode == "pre_expiry_in_window" {
+                        200.
+                    } else {
+                        1200.
+                    };
+                    reactor.handle_event(Event::WindowCreated(opened, window(win_x), None, None));
+                    let expect_a = mode == "post_expiry";
+                    assert_eq!(
+                        shown_on(&reactor, opened),
+                        Some(if expect_a { a } else { b }),
+                        "report={report} carbon={carbon_bundle:?} before={attached_before} mode={mode}"
+                    );
+                    if expect_a {
+                        assert_eq!(reactor.raw_command_space(), Some(a));
+                        assert_eq!(
+                            reactor.focus.pending().map(|intent| (intent.window, intent.space)),
+                            Some((opened, Some(a))),
+                            "follow on A: report={report} carbon={carbon_bundle:?} before={attached_before}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    // Finder activated after expiry followed by PID-only Carbon must also stay put.
+    let (mut apps, mut reactor, a, b) = displays();
+    reactor.space_state.command_space = Some(b);
+    reactor.handle_event(Event::ApplicationStarting {
+        pid: None,
+        bundle_id: Some(FINDER.into()),
+    });
+    reactor.launches.age(Duration::from_secs(16));
+    reactor.space_state.command_space = Some(a);
+    reactor.handle_event(Event::ApplicationGloballyActivated(APP));
+    reactor.handle_event(Event::ApplicationStarted { pid: APP, bundle_id: None });
+    assert_eq!(first_window(FINDER, true, &mut apps, &mut reactor), Some(b));
+}
+
+#[test]
+fn late_identification_matches_known_bundle_across_signal_combinations() {
+    // 1. Pre-expiry activation at 10 s must not suppress a post-expiry activation at 17 s before
+    // identification, and the post-expiry activation keeps the 1.5 s follow-up window.
+    {
+        let (mut apps, mut reactor, a, b) = displays();
+        reactor.space_state.command_space = Some(b);
+        announce(&mut reactor);
+        reactor.launches.age(Duration::from_secs(10));
+        reactor.handle_event(Event::ApplicationGloballyActivated(APP));
+        reactor.launches.age(Duration::from_secs(7));
+        reactor.space_state.command_space = Some(a);
+        reactor.handle_event(Event::ApplicationGloballyActivated(APP));
+        assert_eq!(first_window(BUNDLE, false, &mut apps, &mut reactor), Some(a));
+        assert_eq!(
+            reactor.focus.pending().map(|intent| (intent.window, intent.space)),
+            Some((WindowId::new(APP, 1), Some(a)))
+        );
+        reactor.launches.age(Duration::from_millis(1400));
+        let second = open(&mut reactor, 2, window(1200.));
+        assert_eq!(shown_on(&reactor, second), Some(a));
+        reactor.launches.age(Duration::from_millis(200));
+        let third = open(&mut reactor, 3, window(1200.));
+        assert_eq!(shown_on(&reactor, third), Some(b));
+    }
+
+    // 2. Identical Carbon-at-10s + activation-at-17s events diverge at identification: an
+    // unannounced bundle started at Carbon (10 s, still active at 17 s -> stays on B and does not
+    // renew at 26 s), while the announced bundle started at 0 s (expired -> moves to A).
+    for (bundle, opens_at, expected_a) in [
+        (BUNDLE, 17, true),
+        ("org.example.other", 17, false),
+        ("org.example.other", 26, false),
+    ] {
+        let (mut apps, mut reactor, a, b) = displays();
+        reactor.space_state.command_space = Some(b);
+        announce(&mut reactor);
+        reactor.launches.age(Duration::from_secs(10));
+        reactor.handle_event(Event::ApplicationStarted { pid: APP, bundle_id: None });
+        reactor.launches.age(Duration::from_secs(7));
+        reactor.space_state.command_space = Some(a);
+        reactor.handle_event(Event::ApplicationGloballyActivated(APP));
+        reactor.launches.age(Duration::from_secs(opens_at - 17));
+        // Open on A when testing an unannounced app expected on B, so moving to B is observable.
+        let win_x = if bundle == "org.example.other" && opens_at == 17 {
+            200.
+        } else {
+            1200.
+        };
+        attach_as(bundle, &mut apps, &mut reactor, vec![]);
+        let opened = open(&mut reactor, 1, window(win_x));
+        let expected = if expected_a { a } else { b };
+        assert_eq!(
+            shown_on(&reactor, opened),
+            Some(expected),
+            "bundle={bundle} opens_at={opens_at}"
+        );
+    }
+
+    // 3. Two pending PIDs at once: an unannounced PID identifies first without disturbing the
+    // unbound announcement for the second PID.
+    {
+        let (mut apps, mut reactor, a, b) = displays();
+        let other_pid: pid_t = 99;
+        reactor.space_state.command_space = Some(b);
+        announce(&mut reactor);
+        reactor.launches.age(Duration::from_secs(5));
+        reactor.handle_event(Event::ApplicationStarted {
+            pid: other_pid,
+            bundle_id: None,
+        });
+        reactor.launches.age(Duration::from_secs(5));
+        reactor.handle_event(Event::ApplicationStarted { pid: APP, bundle_id: None });
+        reactor.launches.age(Duration::from_secs(7));
+        reactor.space_state.command_space = Some(a);
+        reactor.handle_event(Event::ApplicationGloballyActivated(other_pid));
+        reactor.handle_event(Event::ApplicationGloballyActivated(APP));
+
+        let mut other_events = apps.make_app_with_opts(other_pid, vec![], None, false, true);
+        if let Event::ApplicationLaunched { info, .. } = &mut other_events[0] {
+            info.bundle_id = Some("org.example.other".into());
+        }
+        reactor.handle_events(other_events);
+        let other_win = WindowId::new(other_pid, 1);
+        reactor.handle_event(Event::WindowCreated(other_win, window(200.), None, None));
+        assert_eq!(shown_on(&reactor, other_win), Some(b));
+
+        assert_eq!(first_window(BUNDLE, false, &mut apps, &mut reactor), Some(a));
+    }
+
+    // 4. Delayed identification past 120 s: Carbon at 119 s correlates with 0 s (so activation at
+    // 130 s is post-expiry and still live at 138 s -> moves to A); an unannounced bundle started
+    // at 119 s (so activation at 130 s was in-window and expired by 138 s -> stays on B).
+    for (bundle, expect_a) in [(BUNDLE, true), ("org.example.other", false)] {
+        let (mut apps, mut reactor, a, b) = displays();
+        reactor.space_state.command_space = Some(b);
+        announce(&mut reactor);
+        reactor.launches.age(Duration::from_secs(119));
+        reactor.handle_event(Event::ApplicationStarted { pid: APP, bundle_id: None });
+        reactor.launches.age(Duration::from_secs(11));
+        reactor.space_state.command_space = Some(a);
+        reactor.handle_event(Event::ApplicationGloballyActivated(APP));
+        reactor.launches.age(Duration::from_secs(8));
+        assert_eq!(
+            first_window(bundle, true, &mut apps, &mut reactor),
+            Some(if expect_a { a } else { b }),
+            "delayed 119s/130s/138s bundle={bundle}"
+        );
+    }
+}
+
+#[test]
 fn a_late_report_gives_a_start_no_new_time() {
     for (case, placed) in [
         ("announced", false),
