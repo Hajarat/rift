@@ -220,6 +220,29 @@ impl LayoutConstraints {
         }
     }
 
+    fn add_window(
+        &self,
+        system: &mut LayoutSystemKind,
+        layout: LayoutId,
+        window: WindowId,
+        direction: Option<Direction>,
+    ) {
+        match system {
+            LayoutSystemKind::Bsp(bsp) if direction.is_none() => {
+                bsp.insert_with_constraints(layout, window, &self.windows);
+            }
+            LayoutSystemKind::Scrolling(scrolling) => {
+                scrolling.insert_with_constraints(
+                    layout,
+                    window,
+                    &self.windows,
+                    Some(self.revision),
+                );
+            }
+            _ => system.update(WindowChange::Add(layout, window, direction)),
+        }
+    }
+
     fn prepare(
         &self,
         system: &mut LayoutSystemKind,
@@ -484,7 +507,7 @@ impl LayoutEngine {
         let mut tree = self.workspaces[workspace].layout_system.clone();
         let before = tree.window_slot(layout, source);
         if before.is_none() {
-            tree.update(WindowChange::Add(layout, source, None));
+            self.window_layout_constraints.add_window(&mut tree, layout, source, None);
         }
         let changed = tree.edit(layout, LayoutEdit::Drop { source, target, action }).changed();
         changed.then_some((tree, before))
@@ -634,11 +657,7 @@ impl LayoutEngine {
                 let _ = system.focus(layout, Focus::Select(anchor));
             }
         }
-        if let LayoutSystemKind::Bsp(bsp) = system {
-            bsp.insert_with_constraints(layout, wid, &self.window_layout_constraints.windows);
-        } else {
-            system.update(WindowChange::Add(layout, wid, None));
-        }
+        self.window_layout_constraints.add_window(system, layout, wid, None);
     }
 
     /// Put `system` in place of a workspace's layout system, holding `order`, each window taking
@@ -4312,7 +4331,7 @@ impl LayoutEngine {
                 // A window moved onto a floating workspace goes after its selection and is
                 // selected, so windows moved there in a row keep their order.
                 let system = &mut self.workspaces[destination].layout_system;
-                system.update(WindowChange::Add(layout, window, directional));
+                self.window_layout_constraints.add_window(system, layout, window, directional);
                 if target_floating_layout {
                     let _ = system.focus(layout, Focus::Select(window)).handled;
                 }
@@ -5376,6 +5395,61 @@ mod tests {
         // Leaving the layout for good still isn't the window's end.
         let _ = engine.handle_event(&mut window_store, LayoutEvent::WindowRemoved(fixed));
         assert!(engine.window_layout_constraints.windows.contains_key(&fixed));
+    }
+
+    #[test]
+    fn scrolling_window_observed_then_focused_reveals_preserved_width() {
+        let mut settings = LayoutSettings {
+            mode: LayoutMode::Scrolling,
+            ..LayoutSettings::default()
+        };
+        settings.scrolling.column_width_ratio = 0.7;
+        settings.scrolling.preserve_window_sizes = true;
+        settings.scrolling.max_column_width_ratio = 1.0;
+
+        let mut engine = LayoutEngine::new(&VirtualWorkspaceSettings::default(), &settings);
+        let mut store = WindowStore::default();
+        let space = SpaceId::new(1);
+        let screen = CGRect::new(CGPoint::new(0.0, 40.0), CGSize::new(1800.0, 1129.0));
+        let gaps = crate::common::config::GapSettings::default();
+        let _ = engine.handle_event(&mut store, LayoutEvent::SpaceExposed(space, screen.size));
+
+        let mut open = |wid: WindowId, width: f64| {
+            let size = CGSize::new(width, 1121.0);
+            store.insert_window(wid, live_window(size));
+            let _ = engine.handle_event(
+                &mut store,
+                LayoutEvent::windows_observed(
+                    space,
+                    wid.pid,
+                    vec![window_layout_info(wid, size)],
+                    None,
+                ),
+            );
+            let _ = engine.handle_event(&mut store, LayoutEvent::WindowFocused(space, wid));
+            engine
+                .calculate_layout(space, screen, &gaps, Default::default())
+                .into_iter()
+                .find(|(w, _)| *w == wid)
+                .unwrap()
+                .1
+        };
+
+        assert_eq!(open(WindowId::new(1, 1), 1548.0).size.width, 1548.0);
+        let wide = open(WindowId::new(2, 1), 1548.0);
+        assert_eq!((wide.size.width, wide.max().x), (1548.0, screen.max().x));
+        let narrow = open(WindowId::new(3, 1), 919.0);
+        assert_eq!((narrow.size.width, narrow.max().x), (919.0, screen.max().x));
+
+        // Preserved pixel width stays locked after moving to a wider display.
+        let wider = CGRect::new(CGPoint::new(0.0, 40.0), CGSize::new(2400.0, 1129.0));
+        let moved = engine
+            .calculate_layout(space, wider, &gaps, Default::default())
+            .into_iter()
+            .find(|(w, _)| *w == WindowId::new(3, 1))
+            .unwrap()
+            .1;
+        assert_eq!(moved.size.width, 919.0);
     }
 }
 
