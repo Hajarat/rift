@@ -110,8 +110,9 @@ impl Launches {
 
 #[cfg(test)]
 thread_local! {
-    pub(super) static TEST_UPTIME: std::cell::Cell<f64> =
-        const { std::cell::Cell::new(LOGIN_ITEMS + 1.0) };
+    /// Tests begin as if the Mac had just started, so only those that raise this move windows.
+    /// The others often activate an app before its windows, which the window server would list.
+    pub(super) static TEST_UPTIME: std::cell::Cell<f64> = const { std::cell::Cell::new(0.0) };
 }
 
 /// Seconds since the Mac started.

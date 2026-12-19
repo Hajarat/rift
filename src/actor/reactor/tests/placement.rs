@@ -16,6 +16,7 @@ fn window(x: f64) -> WindowInfo { make_window_info(frame(x), None, "New", None) 
 /// App 1 is in use on the left display; `APP` reopens on the right one.
 fn displays() -> (Apps, Reactor, SpaceId, SpaceId) {
     crate::sys::screen::TEST_ACTIVE_DISPLAY.with(|display| display.take());
+    TEST_UPTIME.with(|uptime| uptime.set(181.));
     let context = two_displays(Default::default());
     assert_eq!(context.1.raw_command_space(), Some(context.2));
     context
@@ -268,7 +269,6 @@ fn no_display_is_remembered_when_the_rule_does_not_apply() {
         announce(&mut reactor);
         start(&mut reactor);
         reactor.handle_event(Event::ApplicationGloballyActivated(APP));
-        TEST_UPTIME.with(|uptime| uptime.set(181.));
         assert!(reactor.launches.is_empty(), "{case}");
     }
 }
