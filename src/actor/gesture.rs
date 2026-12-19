@@ -163,10 +163,7 @@ impl OverviewScrollBlock {
     /// settle/momentum window survives even if another overlapping device later cancels sideways.
     fn end(&mut self, device_id: u64, now: Instant) {
         if self.blocking_devices.remove(&device_id) {
-            self.lifted_at = Some(match self.lifted_at {
-                Some(prev) => prev.max(now),
-                None => now,
-            });
+            self.lifted_at = self.lifted_at.max(Some(now));
         }
     }
 

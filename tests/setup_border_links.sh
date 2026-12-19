@@ -116,12 +116,17 @@ mic="$HOME/.hammerspoon/miclevel"
 mkdir -p "$mic"
 ln -s "$setup/hammerspoon/dictation-glow.lua" "$glow"
 ln -s "$setup/hammerspoon/miclevel/miclevel.swift" "$mic/miclevel.swift"
-touch "$mic/miclevel"
+printf 'built-miclevel-bytes\n' > "$mic/miclevel"
 printf '%s\n' "$valid_stamp" > "$mic/.built-from"
+rm -rf "$HOME/.local/state/rift-setup"
 ln -s "$other" "$rc"
 check old-glow-removed link "$installer"
 if [ -e "$glow" ] || [ -L "$glow" ] || [ -e "$mic" ]; then
   echo "old-glow-removed: the old glow link or mic helper is still there" >&2
+  failed=1
+fi
+if ! grep -rqx 'built-miclevel-bytes' "$HOME/.local/state/rift-setup"/backup-*/hammerspoon/miclevel/miclevel 2>/dev/null; then
+  echo "old-glow-removed: compiled miclevel binary was not backed up before removal" >&2
   failed=1
 fi
 mkdir -p "$mic"
@@ -143,12 +148,41 @@ mkdir -p "$trackswipe"
 ln -s "$setup/rift/mouse.sh" "$mouse"
 ln -s "$setup/hammerspoon/trackpad-swipe.lua" "$swipe"
 ln -s "$setup/hammerspoon/trackswipe/trackswipe.swift" "$trackswipe/trackswipe.swift"
-touch "$trackswipe/trackswipe"
+printf 'built-trackswipe-bytes\n' > "$trackswipe/trackswipe"
 printf '%s\n' "$valid_stamp" > "$trackswipe/.built-from"
+rm -rf "$HOME/.local/state/rift-setup"
 ln -s "$other" "$rc"
 check old-input-helpers-removed link "$installer"
 if [ -e "$mouse" ] || [ -L "$mouse" ] || [ -e "$swipe" ] || [ -L "$swipe" ] || [ -e "$trackswipe" ]; then
   echo "old-input-helpers-removed: an old mouse or swipe link or helper is still there" >&2
+  failed=1
+fi
+if ! grep -rqx 'built-trackswipe-bytes' "$HOME/.local/state/rift-setup"/backup-*/hammerspoon/trackswipe/trackswipe 2>/dev/null; then
+  echo "old-input-helpers-removed: compiled trackswipe binary was not backed up before removal" >&2
+  failed=1
+fi
+
+# An interrupted helper backup keeps the .swift link so a retry cleans up and backs up.
+mkdir -p "$trackswipe"
+ln -s "$setup/hammerspoon/trackswipe/trackswipe.swift" "$trackswipe/trackswipe.swift"
+printf 'retry-trackswipe-bytes\n' > "$trackswipe/trackswipe"
+printf '%s\n' "$valid_stamp" > "$trackswipe/.built-from"
+rm -rf "$HOME/.local/state/rift-setup"
+mkdir -p "$HOME/.local/state"
+printf 'block\n' > "$HOME/.local/state/rift-setup"
+if "$installer" >/dev/null 2>&1; then
+  echo "interrupted-helper-backup-retry: installer should fail when backup dir is blocked" >&2
+  failed=1
+fi
+if [ ! -L "$trackswipe/trackswipe.swift" ] || [ ! -f "$trackswipe/trackswipe" ]; then
+  echo "interrupted-helper-backup-retry: ownership link or binary lost before backup succeeded" >&2
+  failed=1
+fi
+rm -f "$HOME/.local/state/rift-setup"
+ln -s "$other" "$rc"
+check interrupted-helper-backup-retry link "$installer"
+if [ -e "$trackswipe" ] || ! grep -rqx 'retry-trackswipe-bytes' "$HOME/.local/state/rift-setup"/backup-*/hammerspoon/trackswipe/trackswipe 2>/dev/null; then
+  echo "interrupted-helper-backup-retry: retry did not back up and remove old helper" >&2
   failed=1
 fi
 mkdir -p "$trackswipe"

@@ -4142,6 +4142,9 @@ impl LayoutEngine {
         self.workspaces[id].ensure_layout_for_size(size);
         for &window in &members {
             self.evicted.remove(&window);
+            if source != target {
+                self.floating.clear_placed_half(window);
+            }
         }
 
         EventResponse {
@@ -4435,12 +4438,14 @@ impl LayoutEngine {
                 .or_else(|| self.floating_positions.get(workspace_id, wid));
             let already_fills = self.floating.fullscreen_kind(wid).is_none()
                 && (current_frame.is_some_and(|frame| frame_fills_half(frame, target_half))
-                    || self.floating.placed_half(wid) == Some((space, side)));
+                    || self.floating.placed_half(wid).is_some_and(|(s, placed)| {
+                        s == space && frame_fills_half(placed, target_half)
+                    }));
             if !already_fills {
                 window_store.clear_floating_display_geometry(wid);
                 self.floating.set_fullscreen(wid, None);
                 self.floating_positions.store(workspace_id, wid, target_half);
-                self.floating.set_placed_half(wid, space, side);
+                self.floating.set_placed_half(wid, space, target_half);
                 return EventResponse {
                     changed: true,
                     layout_space: Some(space),
@@ -4474,7 +4479,7 @@ impl LayoutEngine {
                 let dest_side = side.opposite();
                 let dest_half = half_frame(dest_usable, dest_gaps.inner.horizontal, dest_side);
                 self.floating_positions.store(dest_workspace, wid, dest_half);
-                self.floating.set_placed_half(wid, dest_space, dest_side);
+                self.floating.set_placed_half(wid, dest_space, dest_half);
             }
         }
         EventResponse {
@@ -4569,8 +4574,15 @@ impl LayoutEngine {
         response
     }
 
-    pub(crate) fn has_placed_half_on_space(&self, window: WindowId, space: SpaceId) -> bool {
-        self.floating.placed_half(window).is_some_and(|(s, _)| s == space)
+    pub(crate) fn has_placed_half_frame(
+        &self,
+        window: WindowId,
+        space: SpaceId,
+        frame: CGRect,
+    ) -> bool {
+        self.floating
+            .placed_half(window)
+            .is_some_and(|(s, placed)| s == space && frame_fills_half(frame, placed))
     }
 
     /// Requested geometry is presentation intent, never native membership evidence.
@@ -9555,6 +9567,7 @@ mod verify_11_focus_repros {
         store: WindowStore,
         left: SpaceId,
         right: SpaceId,
+        gaps: GapSettings,
     }
 
     impl Rig {
@@ -9566,15 +9579,31 @@ mod verify_11_focus_repros {
         }
 
         fn with_settings(settings: LayoutSettings) -> Self {
-            let mut engine = LayoutEngine::new(&VirtualWorkspaceSettings::default(), &settings);
+            Self::with_workspace_settings(VirtualWorkspaceSettings::default(), settings)
+        }
+
+        fn with_workspace_settings(
+            workspaces: VirtualWorkspaceSettings,
+            settings: LayoutSettings,
+        ) -> Self {
+            let gaps = settings.gaps.clone();
+            let mut engine = LayoutEngine::new(&workspaces, &settings);
             let mut store = WindowStore::default();
             let (left, right) = (SpaceId::new(1), SpaceId::new(2));
             engine.workspaces.ensure_visible_spaces(&[left, right], 2, |_| None);
+            engine.update_space_display(left, Some("disp-left"));
+            engine.update_space_display(right, Some("disp-right"));
             for space in [left, right] {
                 let _ = engine
                     .handle_event(&mut store, LayoutEvent::SpaceExposed(space, CGSize::new(W, H)));
             }
-            Self { engine, store, left, right }
+            Self {
+                engine,
+                store,
+                left,
+                right,
+                gaps,
+            }
         }
 
         fn screens(&self) -> [(SpaceId, CGRect); 2] {
@@ -9625,6 +9654,8 @@ mod verify_11_focus_repros {
         fn layout(&mut self) {
             let all: Vec<CGRect> = self.screens().iter().map(|(_, screen)| *screen).collect();
             for (space, screen) in self.screens() {
+                let display = self.engine.display_uuid_for_space(space);
+                let effective_gaps = self.gaps.effective_for_display(display);
                 let store = &self.store;
                 let frames: Vec<(WindowId, CGRect)> = self
                     .engine
@@ -9632,7 +9663,7 @@ mod verify_11_focus_repros {
                         store,
                         space,
                         screen,
-                        &Default::default(),
+                        &effective_gaps,
                         Default::default(),
                         |window| store.window(window).map(|state| state.frame_monotonic),
                         &all,
@@ -9643,6 +9674,10 @@ mod verify_11_focus_repros {
                     self.store.window_mut(window).unwrap().frame_monotonic = frame;
                 }
             }
+        }
+
+        fn frame_of(&self, idx: u32) -> CGRect {
+            self.store.window(w(idx)).unwrap().frame_monotonic
         }
 
         fn space_of(&self, idx: u32) -> SpaceId {
@@ -10300,23 +10335,12 @@ mod verify_11_focus_repros {
     }
 
     mod stage4_floating_window_keys_tests {
-        use objc2_core_foundation::{CGPoint, CGRect, CGSize};
-
         use super::*;
         use crate::common::config::{
             GapOverride, GapSettings, InnerGaps, LayoutMode, LayoutSettings, OuterGaps,
             VirtualWorkspaceSettings, WorkspaceLayoutRule,
         };
-        use crate::model::reactor::WindowState;
-        use crate::model::virtual_workspace::WorkspaceContext;
 
-        const W: f64 = 1440.;
-        const H: f64 = 900.;
-        const MODES: [LayoutMode; 3] = [
-            LayoutMode::Bsp,
-            LayoutMode::MasterStack,
-            LayoutMode::Scrolling,
-        ];
         const STARTS: [Start; 3] = [Start::Command, Start::Default, Start::Rule];
 
         #[derive(Clone, Copy, Debug, PartialEq)]
@@ -10326,201 +10350,46 @@ mod verify_11_focus_repros {
             Rule,
         }
 
-        fn rect(x: f64, y: f64, w: f64, h: f64) -> CGRect {
-            CGRect::new(CGPoint::new(x, y), CGSize::new(w, h))
-        }
-
-        fn w(idx: u32) -> WindowId { WindowId::new(1, idx) }
-
-        fn id(window: Option<WindowId>) -> Option<u32> { window.map(|window| window.idx.get()) }
-
-        struct Rig {
-            engine: LayoutEngine,
-            store: WindowStore,
-            left: SpaceId,
-            right: SpaceId,
-            gaps: GapSettings,
-        }
-
-        impl Rig {
-            fn new_with_gaps(mode: LayoutMode, start: Start, gaps: GapSettings) -> Self {
-                let settings = VirtualWorkspaceSettings {
-                    workspace_rules: if start == Start::Rule {
-                        vec![WorkspaceLayoutRule {
-                            workspace: WorkspaceSelector::Index(0),
-                            layout: Some(mode),
-                            display: None,
-                            floating: Some(true),
-                        }]
-                    } else {
-                        Vec::new()
-                    },
-                    ..VirtualWorkspaceSettings::default()
-                };
-                let layout = LayoutSettings {
-                    mode,
-                    floating: start == Start::Default,
-                    gaps: gaps.clone(),
-                    ..LayoutSettings::default()
-                };
-                let mut engine = LayoutEngine::new(&settings, &layout);
-                let mut store = WindowStore::default();
-                let (left, right) = (SpaceId::new(1), SpaceId::new(2));
-                engine.workspaces.ensure_visible_spaces(&[left, right], 2, |_| None);
-                engine.update_space_display(left, Some("disp-left"));
-                engine.update_space_display(right, Some("disp-right"));
-                for space in [left, right] {
-                    let _ = engine.handle_event(
-                        &mut store,
-                        LayoutEvent::SpaceExposed(space, CGSize::new(W, H)),
-                    );
-                }
-                let mut rig = Self {
-                    engine,
-                    store,
-                    left,
-                    right,
-                    gaps,
-                };
-                if start == Start::Command {
-                    rig.flag(left, true);
-                }
-                rig
-            }
-
-            fn new(mode: LayoutMode, start: Start) -> Self {
-                Self::new_with_gaps(mode, start, GapSettings::default())
-            }
-
-            fn flag(&mut self, space: SpaceId, on: bool) {
-                let command = LayoutCommand::SetWorkspaceFloating { workspace: None, floating: on };
-                let _ = self.engine.handle_virtual_workspace_command(
-                    &mut self.store,
-                    WorkspaceContext {
-                        space,
-                        visible: &[self.left, self.right],
-                    },
-                    &command,
-                );
-            }
-
-            fn screens(&self) -> [(SpaceId, CGRect); 2] {
-                [
-                    (self.left, rect(0., 0., W, H)),
-                    (self.right, rect(W, 0., W, H)),
-                ]
-            }
-
-            fn open(&mut self, space: SpaceId, idx: u32) {
-                let x = if space == self.left { 0. } else { W };
-                let frame = rect(x + 30. + 170. * idx as f64, 30. + 90. * idx as f64, 280., 300.);
-                let mut state: WindowState =
-                    crate::actor::reactor::testing::make_window_info(frame, None, "Window", None)
-                        .into();
-                state.is_manageable = true;
-                self.store.insert_window(w(idx), state);
-                let info = WindowLayoutInfo {
-                    window_id: w(idx),
-                    title: None,
-                    ax_role: None,
-                    ax_subrole: None,
-                    is_resizable: true,
-                    current_size: frame.size,
-                    min_size: None,
-                    max_size: None,
-                };
-                let _ = self.engine.handle_event(
-                    &mut self.store,
-                    LayoutEvent::windows_observed(space, 1, vec![info], None),
-                );
-                self.layout();
-                if self.engine.active_workspace_floating_at(space) {
-                    let workspace = self.store.workspace_for_window(w(idx)).unwrap();
-                    self.store.window_mut(w(idx)).unwrap().frame_monotonic = frame;
-                    self.engine.store_floating_position(workspace, w(idx), frame);
-                    self.layout();
-                }
-                self.focus(idx);
-            }
-
-            fn layout(&mut self) {
-                let all: Vec<CGRect> = self.screens().iter().map(|(_, screen)| *screen).collect();
-                for (space, screen) in self.screens() {
-                    let display = self.engine.display_uuid_for_space(space);
-                    let effective_gaps = self.gaps.effective_for_display(display);
-                    let store = &self.store;
-                    let frames: Vec<(WindowId, CGRect)> = self
-                        .engine
-                        .calculate_layout_with_virtual_workspaces(
-                            store,
-                            space,
-                            screen,
-                            &effective_gaps,
-                            Default::default(),
-                            |window| store.window(window).map(|state| state.frame_monotonic),
-                            &all,
-                        )
-                        .into_iter()
-                        .collect();
-                    for (window, frame) in frames {
-                        self.store.window_mut(window).unwrap().frame_monotonic = frame;
-                    }
-                }
-            }
-
-            fn space_of(&self, idx: u32) -> SpaceId {
-                let workspace = self.store.workspace_for_window(w(idx)).unwrap();
-                self.engine.workspaces[workspace].space
-            }
-
-            fn frame_of(&self, idx: u32) -> CGRect {
-                self.store.window(w(idx)).unwrap().frame_monotonic
-            }
-
-            fn focus(&mut self, idx: u32) {
-                let space = self.space_of(idx);
-                let _ = self
-                    .engine
-                    .handle_event(&mut self.store, LayoutEvent::WindowFocused(space, w(idx)));
-            }
-
-            fn leaves(&mut self, idx: u32, how: &str) {
-                if how == "closes" {
-                    let _ = self
-                        .engine
-                        .handle_event(&mut self.store, LayoutEvent::WindowRemoved(w(idx)));
-                    self.store.remove_window(w(idx));
+        fn stage4_rig(mode: LayoutMode, start: Start, gaps: GapSettings) -> Rig {
+            let workspaces = VirtualWorkspaceSettings {
+                workspace_rules: if start == Start::Rule {
+                    vec![WorkspaceLayoutRule {
+                        workspace: WorkspaceSelector::Index(0),
+                        layout: Some(mode),
+                        display: None,
+                        floating: Some(true),
+                    }]
                 } else {
-                    self.store.window_mut(w(idx)).unwrap().info.is_minimized = true;
-                    let _ = self
-                        .engine
-                        .handle_event(&mut self.store, LayoutEvent::WindowSuspended(w(idx)));
-                }
-                self.layout();
+                    Vec::new()
+                },
+                ..VirtualWorkspaceSettings::default()
+            };
+            let layout = LayoutSettings {
+                mode,
+                floating: start == Start::Default,
+                gaps,
+                ..LayoutSettings::default()
+            };
+            let mut rig = Rig::with_workspace_settings(workspaces, layout);
+            if start == Start::Command {
+                let left = rig.left;
+                rig.flag(left, true);
             }
-
-            fn command(&mut self, space: SpaceId, command: LayoutCommand) -> EventResponse {
-                let frames: HashMap<SpaceId, CGRect> = self.screens().into_iter().collect();
-                let response = self.engine.handle_command(
-                    &mut self.store,
-                    Some(space),
-                    &[self.left, self.right],
-                    &frames,
-                    command,
-                );
-                self.layout();
-                response
-            }
+            rig
         }
 
         fn after_departure(mode: LayoutMode, start: Start, how: &str) -> Rig {
-            let mut rig = Rig::new(mode, start);
+            let mut rig = stage4_rig(mode, start, GapSettings::default());
             let left = rig.left;
             for idx in 1..=4 {
-                rig.open(left, idx);
+                rig.open(left, idx, true);
             }
             rig.focus(2);
-            rig.leaves(2, how);
+            if how == "closes" {
+                rig.close(2);
+            } else {
+                rig.minimise(2);
+            }
             rig
         }
 
@@ -10574,13 +10443,13 @@ mod verify_11_focus_repros {
                     }
 
                     // Focus on the other display, command aimed at left floating workspace.
-                    let mut rig = Rig::new(mode, start);
+                    let mut rig = stage4_rig(mode, start, GapSettings::default());
                     let (left, right) = (rig.left, rig.right);
                     for idx in 1..=3 {
-                        rig.open(left, idx);
+                        rig.open(left, idx, true);
                     }
                     rig.focus(2);
-                    rig.open(right, 5);
+                    rig.open(right, 5, true);
                     let first = rig.command(left, LayoutCommand::MoveNode(Direction::Right));
                     assert!(first.transferred_windows.is_empty());
                     assert_eq!(rig.frame_of(2), rect(W / 2., 0., W / 2., H));
@@ -10639,9 +10508,9 @@ mod verify_11_focus_repros {
                 inner: InnerGaps { horizontal: 8., vertical: 8. },
                 per_display,
             };
-            let mut rig = Rig::new_with_gaps(LayoutMode::Bsp, Start::Default, gaps);
+            let mut rig = stage4_rig(LayoutMode::Bsp, Start::Default, gaps);
             let (left, right) = (rig.left, rig.right);
-            rig.open(left, 1);
+            rig.open(left, 1, true);
 
             // Right half on left display (8 px outer + 8 px inner -> width = (1424 - 8)/2 = 708).
             let _ = rig.command(left, LayoutCommand::MoveNode(Direction::Right));
@@ -10695,9 +10564,9 @@ mod verify_11_focus_repros {
                 inner: InnerGaps { horizontal: 8., vertical: 8. },
                 per_display: HashMap::default(),
             };
-            let mut rig = Rig::new_with_gaps(LayoutMode::Bsp, Start::Command, gaps);
+            let mut rig = stage4_rig(LayoutMode::Bsp, Start::Command, gaps);
             let left = rig.left;
-            rig.open(left, 1);
+            rig.open(left, 1, true);
 
             // Half -> full size within gaps -> back to half.
             let _ = rig.command(left, LayoutCommand::MoveNode(Direction::Left));
@@ -10749,7 +10618,7 @@ mod verify_11_focus_repros {
 
             // Hand-floated window on a tiled workspace gets the same halves & resize rules.
             let right = rig.right;
-            rig.open(right, 2);
+            rig.open(right, 2, true);
             let _ = rig.command(right, LayoutCommand::ToggleWindowFloating);
             assert!(rig.engine.is_window_floating(w(2)));
             let _ = rig.command(right, LayoutCommand::MoveNode(Direction::Left));
@@ -10764,10 +10633,10 @@ mod verify_11_focus_repros {
         #[test]
         fn toggle_fullscreen_within_gaps_for_window_targets_by_id() {
             // Tiled workspace: window 2 is focused, toggle window 1 by ID.
-            let mut rig = Rig::new(LayoutMode::Bsp, Start::Command);
+            let mut rig = stage4_rig(LayoutMode::Bsp, Start::Command, GapSettings::default());
             let right = rig.right;
-            rig.open(right, 1);
-            rig.open(right, 2);
+            rig.open(right, 1, true);
+            rig.open(right, 2, true);
             rig.focus(2);
             let resp = rig.engine.toggle_fullscreen_within_gaps_for_window(&rig.store, right, w(1));
             assert!(resp.changed);
@@ -10776,8 +10645,8 @@ mod verify_11_focus_repros {
 
             // Floating workspace: window 4 is focused, toggle window 3 by ID.
             let left = rig.left;
-            rig.open(left, 3);
-            rig.open(left, 4);
+            rig.open(left, 3, true);
+            rig.open(left, 4, true);
             rig.focus(4);
             let before_4 = rig.frame_of(4);
             let resp = rig.engine.toggle_fullscreen_within_gaps_for_window(&rig.store, left, w(3));

@@ -4196,8 +4196,9 @@ impl Reactor {
             .workspace_for_window(window)
             .filter(|_| engine.is_window_floating(window))
             .and_then(|workspace| engine.get_floating_position(workspace, window));
-        let frame = if engine.has_placed_half_on_space(window, target) {
-            self.windows.clear_floating_display_geometry(window);
+        let frame = if floating_frame
+            .is_some_and(|frame| engine.has_placed_half_frame(window, target, frame))
+        {
             floating_frame
         } else {
             None

@@ -13776,6 +13776,44 @@ fn floating_display_transfer_round_trip_preserves_user_geometry() {
 }
 
 #[test]
+fn placed_half_window_returns_to_origin_display_after_workspace_round_trip() {
+    let (mut apps, mut reactor, _, _) = two_displays(shared_settings());
+    let window = WindowId::new(1, 1);
+    reactor.handle_test_layout_command(LayoutCommand::ToggleWindowFloating);
+    // Place the floating window in the left half of display 0 (x in [0, 1000)).
+    reactor.handle_test_layout_command(LayoutCommand::MoveNode(Direction::Left));
+    apps.simulate_until_quiet(&mut reactor);
+    let left_half = apps.windows[&window].frame;
+    assert_eq!(
+        left_half,
+        CGRect::new(CGPoint::new(0., 0.), CGSize::new(500., 800.))
+    );
+
+    let move_ws_to = |index| {
+        Event::Command(Command::Reactor(ReactorCommand::MoveWorkspaceToDisplay {
+            selector: DisplaySelector::Index(index),
+            wrap_around: false,
+        }))
+    };
+    // Send its workspace to display 1 (x in [1000, 3000)) and back to display 0.
+    reactor.handle_event(move_ws_to(1));
+    apps.simulate_until_quiet(&mut reactor);
+    assert!(
+        apps.windows[&window].frame.origin.x >= 1000.,
+        "window should move onto display 1: {:?}",
+        apps.windows[&window].frame
+    );
+
+    reactor.handle_event(move_ws_to(0));
+    apps.simulate_until_quiet(&mut reactor);
+    let returned = apps.windows[&window].frame;
+    assert!(
+        returned.origin.x >= 0. && returned.max().x <= 1000.,
+        "half-placed window must return onto display 0 after workspace round trip: {returned:?}"
+    );
+}
+
+#[test]
 fn window_moves_never_relocate_workspaces_or_strand_layout_members() {
     let (a, b) = (SpaceId::new(1), SpaceId::new(2));
     let windows = [1, 2, 3].map(|idx| WindowId::new(1, idx));

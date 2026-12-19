@@ -45,7 +45,6 @@ points_to_former_target() {
         }
         unless (lstat $part) {
           return () unless $! == ENOENT;
-          return () if $part eq "..";
           push @tail, $part;
           next;
         }
@@ -65,17 +64,9 @@ points_to_former_target() {
       return ($base, @tail);
     }
     my ($setup_dir, $rel, $link) = @ARGV;
-    my $orig = abs_path(".") // exit 1;
     my @got = resolve_path($link);
-    exit 1 unless @got;
-    chdir $orig or exit 1;
     my @want = resolve_path("$setup_dir/$rel");
-    exit 1 unless @want;
-    exit 1 unless @got == @want;
-    for my $i (0 .. $#got) {
-      exit 1 unless $got[$i] eq $want[$i];
-    }
-    exit 0;
+    exit(@got && @want && join("/", @got) eq join("/", @want) ? 0 : 1);
   ' -- "$here" "$2" "$1"
 }
 
@@ -92,8 +83,8 @@ remove_old_helper() { # remove_old_helper <miclevel|trackswipe>
   local old="$HOME/.hammerspoon/$helper"
   local stamp="$old/.built-from"
   local bin="$old/$helper"
+  local removed_bin=0
   if [ -L "$old/$helper.swift" ] && points_to_former_target "$old/$helper.swift" "hammerspoon/$helper/$helper.swift"; then
-    rm -f "$old/$helper.swift"
     # Remove the compiled binary only when .built-from proves this installer built it
     # and the binary is a regular file not replaced after the stamp was written.
     if [ -f "$stamp" ] && [ ! -L "$stamp" ] && grep -Eq '^[0-9a-f]{64}$' "$stamp"; then
@@ -103,13 +94,20 @@ remove_old_helper() { # remove_old_helper <miclevel|trackswipe>
         mkdir -p "$backup/hammerspoon/$helper"
         cp -p "$bin" "$backup/hammerspoon/$helper/$helper"
         rm -f "$bin" "$stamp"
+        removed_bin=1
         if [ -f "$old/$helper.new" ] && [ ! -L "$old/$helper.new" ]; then
           rm -f "$old/$helper.new"
         fi
       fi
     fi
+    # Remove the .swift link last so an interrupted backup can be retried cleanly.
+    rm -f "$old/$helper.swift"
     rmdir "$old" 2>/dev/null || true
-    echo "removed old helper $old"
+    if [ "$removed_bin" -eq 1 ]; then
+      echo "removed old helper $old (backed up to $backup/hammerspoon/$helper/$helper)"
+    else
+      echo "removed old link $old/$helper.swift"
+    fi
   fi
 }
 

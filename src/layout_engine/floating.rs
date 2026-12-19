@@ -39,7 +39,7 @@ pub(crate) struct FloatingManager {
     /// Last half the app placed each floating window into without an external move since.
     /// Lets a second half press cross screens even when the app refused to shrink to half width.
     #[serde(skip)]
-    placed_half: HashMap<WindowId, (SpaceId, HalfSide)>,
+    placed_half: HashMap<WindowId, (SpaceId, CGRect)>,
     /// Floating windows the user floated by hand that no floating workspace has laid out since.
     /// Saved with the rest; on loading, each saved window's entry carries it (see
     /// `take_persisted_windows`), so no saved identity keeps a record here.
@@ -199,11 +199,11 @@ impl FloatingManager {
         }
     }
 
-    pub(crate) fn set_placed_half(&mut self, window_id: WindowId, space: SpaceId, side: HalfSide) {
-        self.placed_half.insert(window_id, (space, side));
+    pub(crate) fn set_placed_half(&mut self, window_id: WindowId, space: SpaceId, target: CGRect) {
+        self.placed_half.insert(window_id, (space, target));
     }
 
-    pub(crate) fn placed_half(&self, window_id: WindowId) -> Option<(SpaceId, HalfSide)> {
+    pub(crate) fn placed_half(&self, window_id: WindowId) -> Option<(SpaceId, CGRect)> {
         self.placed_half.get(&window_id).copied()
     }
 
@@ -319,11 +319,7 @@ const FLOATING_MIN_WIDTH: f64 = 200.0;
 const FLOATING_MIN_HEIGHT: f64 = 150.0;
 
 fn is_valid_rect(rect: CGRect) -> bool {
-    rect.origin.x.is_finite()
-        && rect.origin.y.is_finite()
-        && rect.size.width.is_finite()
-        && rect.size.height.is_finite()
-        && rect.size.width >= 0.0
+    rect.size.width >= 0.0
         && rect.size.height >= 0.0
         && rect.max().x.is_finite()
         && rect.max().y.is_finite()
@@ -336,26 +332,14 @@ fn clamp_interval_with_min(
     bound_end: f64,
     min_span: f64,
 ) -> (f64, f64) {
-    let effective_min = min_span.min(bound_end - bound_start);
-    let mut s = start.clamp(bound_start, bound_end);
-    let mut e = end.clamp(s, bound_end);
-    if e - s < effective_min {
-        if s <= bound_start {
-            e = (s + effective_min).min(bound_end);
-        } else if e >= bound_end {
-            s = (e - effective_min).max(bound_start);
-        }
-    }
-    (s, e)
+    let min = min_span.min(end - start).min(bound_end - bound_start);
+    let s = start.min(bound_end - min).max(bound_start);
+    (s, end.max(s + min).min(bound_end))
 }
 
 /// The left or right half of `usable`, leaving `inner_horizontal_gap` between the two halves.
 pub(crate) fn half_frame(usable: CGRect, inner_horizontal_gap: f64, side: HalfSide) -> CGRect {
-    let gap = if inner_horizontal_gap.is_finite() {
-        inner_horizontal_gap.max(0.0)
-    } else {
-        0.0
-    };
+    let gap = inner_horizontal_gap.max(0.0);
     let width = ((usable.size.width - gap) / 2.0).max(0.0);
     let x = match side {
         HalfSide::Left => usable.origin.x,
@@ -369,9 +353,7 @@ pub(crate) fn half_frame(usable: CGRect, inner_horizontal_gap: f64, side: HalfSi
 
 /// Whether `frame` already fills `target` within the 4 pt tolerance.
 pub(crate) fn frame_fills_half(frame: CGRect, target: CGRect) -> bool {
-    is_valid_rect(frame)
-        && is_valid_rect(target)
-        && (frame.origin.x - target.origin.x).abs() <= HALF_TOLERANCE
+    (frame.origin.x - target.origin.x).abs() <= HALF_TOLERANCE
         && (frame.origin.y - target.origin.y).abs() <= HALF_TOLERANCE
         && (frame.size.width - target.size.width).abs() <= HALF_TOLERANCE
         && (frame.size.height - target.size.height).abs() <= HALF_TOLERANCE
@@ -882,6 +864,14 @@ mod tests {
                 );
             }
         }
+
+        // Small windows flush against an edge never enlarge on shrink, and grow by 30 pt only.
+        let tiny_flush = rect(8., 8., 120., 100.);
+        assert_eq!(resize_floating_frame(tiny_flush, usable, false), None);
+        assert_eq!(
+            resize_floating_frame(tiny_flush, usable, true),
+            Some(rect(8., 8., 150., 130.))
+        );
 
         // Non-finite or degenerate bounds never panic and return None.
         for bad_usable in [
