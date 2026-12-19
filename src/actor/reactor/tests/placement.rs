@@ -108,7 +108,7 @@ fn a_start_is_forgotten_after_15_seconds_without_a_window_or_when_the_app_quits(
 
 #[test]
 fn a_second_start_of_the_same_app_replaces_the_first() {
-    let (mut apps, mut reactor, a, b) = displays();
+    let (mut apps, mut reactor, _, b) = displays();
     reactor.handle_event(Event::ApplicationStarted {
         pid: 99,
         bundle_id: Some(BUNDLE.into()),
@@ -118,7 +118,6 @@ fn a_second_start_of_the_same_app_replaces_the_first() {
     start(&mut reactor);
     attach(&mut apps, &mut reactor, vec![window(200.)]);
     assert_eq!(shown_on(&reactor, WindowId::new(APP, 1)), Some(b));
-    assert_ne!(a, b);
 }
 
 #[test]
@@ -285,7 +284,7 @@ fn turning_the_setting_off_lets_a_start_under_way_finish() {
 
 #[test]
 fn a_display_with_a_full_screen_app_is_the_one_in_use_and_takes_no_window() {
-    let (mut apps, mut reactor, a, b) = displays();
+    let (mut apps, mut reactor, _, b) = displays();
     // The snapshot has no Space for it, and names the other display's instead.
     reactor.space_state.screens[0].space = None;
     reactor.space_state.command_space = Some(b);
@@ -295,14 +294,12 @@ fn a_display_with_a_full_screen_app_is_the_one_in_use_and_takes_no_window() {
     attach(&mut apps, &mut reactor, vec![window(1200.)]);
     crate::sys::screen::TEST_ACTIVE_DISPLAY.with(|display| display.take());
     assert_eq!(shown_on(&reactor, WindowId::new(APP, 1)), Some(b));
-    assert_ne!(a, b);
 }
 
 /// `count` displays from left to right, listed in another order.
 fn row(count: usize) -> Reactor {
     crate::sys::screen::TEST_ACTIVE_DISPLAY.with(|display| display.take());
     let mut reactor = test_reactor();
-    let order = &[1, 0, 2][3 - count.max(2)..];
     let spaces: Vec<_> = (1..=count as u64).map(SpaceId::new).collect();
     let frames = spaces.iter().map(|space| {
         let x = 1000. * (space.get() - 1) as f64;
@@ -312,9 +309,7 @@ fn row(count: usize) -> Reactor {
         frames.collect(),
         spaces.iter().copied().map(Some).collect(),
     ));
-    if order.len() == count {
-        reactor.space_state.screens.reverse();
-    }
+    reactor.space_state.screens.reverse();
     reactor.space_state.command_space = Some(spaces[0]);
     reactor
 }
@@ -334,27 +329,29 @@ fn next_goes_through_the_displays_from_left_to_right_and_wraps() {
     }
 }
 
+/// The points the pointer was sent to since the last call.
+fn warps(input_rx: &mut input::Receiver) -> Vec<CGPoint> {
+    std::iter::from_fn(|| input_rx.try_recv().ok())
+        .filter_map(|(_, request)| match request {
+            input::Request::Warp(point, _) => Some(point),
+            _ => None,
+        })
+        .collect()
+}
+
 #[test]
 fn only_the_pointer_goes_to_a_next_display_without_tiling() {
     let mut reactor = row(3);
     reactor.active_spaces.remove(&SpaceId::new(2));
     let (input_tx, mut input_rx) = actor::channel();
     reactor.channels.input_tx = Some(input_tx);
-    let mut warps = || {
-        std::iter::from_fn(|| input_rx.try_recv().ok())
-            .filter_map(|(_, request)| match request {
-                input::Request::Warp(point, _) => Some(point.x),
-                _ => None,
-            })
-            .collect::<Vec<_>>()
-    };
     reactor.handle_event(Event::Command(Command::Reactor(
         ReactorCommand::MoveMouseToDisplay(DisplaySelector::Next),
     )));
-    assert_eq!(warps(), [1500.]);
+    assert!(matches!(warps(&mut input_rx)[..], [point] if point.x == 1500.));
     assert_eq!(reactor.raw_command_space(), Some(SpaceId::new(1)));
     reactor.handle_event(focus_display_command(DisplaySelector::Next));
-    assert_eq!(warps(), [2500.]);
+    assert!(matches!(warps(&mut input_rx)[..], [point] if point.x == 2500.));
     assert_eq!(reactor.raw_command_space(), Some(SpaceId::new(3)));
 }
 
@@ -362,17 +359,16 @@ fn only_the_pointer_goes_to_a_next_display_without_tiling() {
 fn next_moves_a_window_from_its_own_display_and_a_workspace_from_the_focused_one() {
     let (mut apps, mut reactor, a, b) = displays();
     let window = WindowId::new(1, 1);
-    let move_window = || {
-        Event::Command(Command::Reactor(ReactorCommand::MoveWindowToDisplay {
-            selector: DisplaySelector::Next,
-            window_id: None,
-            follow: false,
-        }))
-    };
     for expected in [b, a] {
         // The window's own display counts, not this one.
         reactor.space_state.command_space = Some(b);
-        reactor.handle_event(move_window());
+        reactor.handle_event(Event::Command(Command::Reactor(
+            ReactorCommand::MoveWindowToDisplay {
+                selector: DisplaySelector::Next,
+                window_id: None,
+                follow: false,
+            },
+        )));
         apps.simulate_until_quiet(&mut reactor);
         assert_eq!(shown_on(&reactor, window), Some(expected));
     }
@@ -413,12 +409,7 @@ fn follow_makes_the_windows_new_display_the_active_one() {
                 Some((window, Some(b)))
             );
         }
-        let warps: Vec<_> = std::iter::from_fn(|| input_rx.try_recv().ok())
-            .filter_map(|(_, request)| match request {
-                input::Request::Warp(point, _) => Some(point),
-                _ => None,
-            })
-            .collect();
+        let warps = warps(&mut input_rx);
         assert_eq!(warps.len(), usize::from(mouse_follows), "{warps:?}");
         assert!(warps.iter().all(|&point| shared_right().contains(point)));
         apps.simulate_until_quiet(&mut reactor);

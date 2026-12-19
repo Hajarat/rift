@@ -1578,7 +1578,6 @@ impl Reactor {
                 return Ok(());
             }
             Event::ApplicationTerminated(pid) => {
-                self.launches.forget(pid);
                 self.send_app_request(pid, Request::Terminate);
                 return Ok(());
             }

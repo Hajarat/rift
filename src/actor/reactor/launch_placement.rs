@@ -7,7 +7,7 @@
 
 use std::time::{Duration, Instant};
 
-use super::{Changes, Reactor, ScreenInfo};
+use super::{Changes, Reactor};
 use crate::actor::app::{WindowId, pid_t};
 use crate::common::config::WorkspaceMode;
 use crate::model::app_rules::AppRuleEffects;
@@ -52,8 +52,7 @@ impl Launches {
         now: Instant,
     ) {
         self.0.retain(|launch| {
-            launch.is_current(now)
-                && !(pid.is_some() && launch.pid == pid)
+            !(pid.is_some() && launch.pid == pid)
                 && !(bundle_id.is_some() && launch.bundle_id == bundle_id)
         });
         self.0.push(Launch {
@@ -215,7 +214,7 @@ impl Reactor {
                 .filter(|&space| self.is_space_active(space));
             let target = (self.space_state.screens.iter())
                 .find(|screen| screen.display_uuid == display)
-                .and_then(|screen: &ScreenInfo| screen.space)
+                .and_then(|screen| screen.space)
                 .filter(|&space| self.is_space_active(space));
             let (Some(source), Some(target)) = (source, target) else {
                 continue;

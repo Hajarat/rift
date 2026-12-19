@@ -220,7 +220,6 @@ fn which_desktop_stays() {
         ),
     ] {
         let mut rig = Rig::new(&all);
-        rig.world.borrow_mut().screens = vec!["built-in"];
         rig.world.borrow_mut().shown = shown;
         rig.merger.screens = before;
         rig.unplug();
@@ -249,22 +248,32 @@ fn nothing_happens_when_the_condition_is_not_met() {
         "macOS not confirmed",
         "shared desktops",
         "one desktop",
-        "two screens left",
     ] {
         let mut rig = Rig::new(&[(1, User), (2, User)]);
         match case {
             "setting off" => rig.send(Event::Enabled(false)),
             "macOS not confirmed" => rig.merger.supported = false,
             "shared desktops" => rig.world.borrow_mut().separate = false,
-            "one desktop" => {
-                rig.world.borrow_mut().spaces = vec![(1, User), (8, FullScreen)];
-            }
-            _ => rig.world.borrow_mut().screens = vec!["built-in", "other"],
+            _ => rig.world.borrow_mut().spaces = vec![(1, User), (8, FullScreen)],
         }
         rig.unplug();
         assert_eq!(rig.finish(), NONE, "{case}");
         assert_eq!(rig.world.borrow().toggles, 0, "{case}");
     }
+}
+
+#[test]
+fn two_screens_left_are_not_merged() {
+    let mut rig = Rig::new(&[(1, User), (2, User)]);
+    let left = [
+        screen("built-in", 0., 1, &[1, 3]),
+        screen("external", 1000., 2, &[2]),
+    ];
+    let mut before = left.to_vec();
+    before.push(screen("third", 2000., 3, &[3]));
+    rig.screens(before);
+    rig.screens(left.to_vec());
+    assert!(rig.merger.next().is_none());
 }
 
 #[test]
@@ -286,7 +295,6 @@ fn another_change_restarts_the_wait() {
 fn turning_the_setting_off_lets_a_merge_under_way_finish() {
     let mut rig = Rig::new(&[(1, User), (2, User), (3, User)]);
     rig.world.borrow_mut().refuses = vec![1];
-    rig.world.borrow_mut().shown = 1;
     rig.unplug();
     rig.wait(4.);
     assert_eq!(rig.world.borrow().toggles, 1);
@@ -314,7 +322,7 @@ fn a_held_session_delays_a_merge_that_has_not_begun() {
     }
 }
 
-/// Seconds after unplugging: Mission Control is opening, settling, and open with the closes due.
+/// Seconds after unplugging: Mission Control is opening, then settling.
 const OPENING: f64 = 4.1;
 const SETTLING: f64 = 4.3;
 
