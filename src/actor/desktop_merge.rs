@@ -157,8 +157,8 @@ enum Step<B> {
 
 struct Job<B> {
     screen: String,
-    /// The screens that went away, in physical order, as they last were.
-    removed: Vec<Screen>,
+    /// The first screen removed in physical order, as it was before the change.
+    removed: Screen,
     passes: u8,
     refused: bool,
     step: Step<B>,
@@ -235,11 +235,10 @@ impl<M: Mac> Merger<M> {
         let [screen] = self.screens.as_slice() else {
             return;
         };
-        let mut removed: Vec<_> =
-            before.into_iter().filter(|old| old.uuid != screen.uuid).collect();
-        removed.sort_by(|a, b| {
+        let removed = before.into_iter().filter(|old| old.uuid != screen.uuid).min_by(|a, b| {
             (a.origin.x.total_cmp(&b.origin.x)).then(a.origin.y.total_cmp(&b.origin.y))
         });
+        let Some(removed) = removed else { return };
         self.job = Some(Job {
             screen: screen.uuid.clone(),
             removed,
@@ -351,8 +350,15 @@ impl<M: Mac> Merger<M> {
         if !self.supported
             || (job.passes == 0 && !self.enabled)
             || self.mac.screens() != [job.screen.as_str()]
-            || !self.mac.separate_spaces()
         {
+            return None;
+        }
+        if self.mac.is_open() {
+            // The user is in Mission Control. Start over once they leave it.
+            job.at = Some(now + POLL);
+            return Some(job);
+        }
+        if !self.mac.separate_spaces() {
             return None;
         }
         let spaces = self.mac.spaces(&job.screen);
@@ -368,11 +374,6 @@ impl<M: Mac> Merger<M> {
                 "Gave up merging desktops until the screens change again"
             );
             return None;
-        }
-        if self.mac.is_open() {
-            // The user is in Mission Control. Start over once they leave it.
-            job.at = Some(now + POLL);
-            return Some(job);
         }
         if self.desktop_to_keep(&job, &spaces).is_none() {
             warn!("macOS refused to close a desktop, and a full-screen app is on show");
@@ -430,13 +431,11 @@ impl<M: Mac> Merger<M> {
             return shown;
         }
         // The removed screen's desktop stays, so that its windows can go back with it.
-        let removed = job.removed.iter().find_map(|screen| {
-            match screen.shown {
-                Some(shown) => Some(shown).filter(exists),
-                // It showed a full-screen app.
-                None => user_desktops(spaces).find(|desktop| screen.desktops.contains(desktop)),
-            }
-        });
+        let removed = match job.removed.shown {
+            Some(shown) => Some(shown).filter(exists),
+            // It showed a full-screen app.
+            None => user_desktops(spaces).find(|desktop| job.removed.desktops.contains(desktop)),
+        };
         removed.or(shown).or_else(|| user_desktops(spaces).next())
     }
 }

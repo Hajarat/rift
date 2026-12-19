@@ -47,7 +47,8 @@ fn attach(apps: &mut Apps, reactor: &mut Reactor, windows: Vec<WindowInfo>) {
 
 fn attach_as(bundle: &str, apps: &mut Apps, reactor: &mut Reactor, windows: Vec<WindowInfo>) {
     let main = (!windows.is_empty()).then(|| WindowId::new(APP, 1));
-    let mut events = apps.make_app_with_opts(APP, windows, main, false, true);
+    let front = reactor.main_window_tracker.is_globally_frontmost(APP);
+    let mut events = apps.make_app_with_opts(APP, windows, main, front, true);
     if let Event::ApplicationLaunched { info, .. } = &mut events[0] {
         info.bundle_id = Some(bundle.into());
     }
@@ -176,6 +177,108 @@ fn an_app_in_front_before_it_is_identified_keeps_its_earliest_start() {
             let expected = if follows { a } else { b };
             assert_eq!(shown, Some(expected), "{bundle}, starts: {starts}");
         }
+    }
+}
+
+#[test]
+fn first_inventory_can_identify_a_start_before_activation_or_carbon() {
+    for with_it in [true, false] {
+        for pid in [None, Some(APP)] {
+            let (mut apps, mut reactor, a, b) = displays();
+            reactor.handle_event(Event::ApplicationStarting {
+                pid,
+                bundle_id: Some(BUNDLE.into()),
+            });
+            reactor.space_state.command_space = Some(b);
+            let first = first_window(BUNDLE, with_it, &mut apps, &mut reactor);
+            assert_eq!(first, Some(a));
+            assert!(reactor.focus.pending().is_none());
+            start(&mut reactor);
+            reactor.launches.age(Duration::from_millis(1600));
+            let second = open(&mut reactor, 2, window(1200.));
+            assert_eq!(shown_on(&reactor, second), Some(b));
+        }
+    }
+}
+
+#[test]
+fn a_bundle_announcement_belongs_only_to_a_new_matching_process() {
+    for attached_before in [true, false] {
+        let (mut apps, mut reactor, _, b) = displays();
+        if attached_before {
+            attach(&mut apps, &mut reactor, vec![]);
+        }
+        announce(&mut reactor);
+        if !attached_before {
+            attach_as("org.example.other", &mut apps, &mut reactor, vec![]);
+        }
+        let first = open(&mut reactor, 1, window(1200.));
+        assert_eq!(shown_on(&reactor, first), Some(b));
+    }
+    let (mut apps, mut reactor, _, b) = displays();
+    announce(&mut reactor);
+    attach(&mut apps, &mut reactor, vec![]);
+    reactor.handle_event(Event::ApplicationThreadTerminated(APP));
+    assert_eq!(first_window(BUNDLE, true, &mut apps, &mut reactor), Some(b));
+}
+
+#[test]
+fn identification_does_not_restart_the_launch_clock() {
+    for pid in [None, Some(APP)] {
+        for activated in [true, false] {
+            for bundle in [None, Some(BUNDLE)] {
+                for (report, admission) in [
+                    (14, 14),
+                    (14, 16),
+                    (16, 16),
+                    (119, 119),
+                    (119, 121),
+                    (121, 121),
+                ] {
+                    let (mut apps, mut reactor, a, b) = displays();
+                    reactor.handle_event(Event::ApplicationStarting {
+                        pid,
+                        bundle_id: Some(BUNDLE.into()),
+                    });
+                    reactor.launches.age(Duration::from_secs(10));
+                    if activated {
+                        reactor.handle_event(Event::ApplicationGloballyActivated(APP));
+                    }
+                    reactor.launches.age(Duration::from_secs(report - 10));
+                    reactor.handle_event(Event::ApplicationStarted {
+                        pid: APP,
+                        bundle_id: bundle.map(str::to_owned),
+                    });
+                    reactor.launches.age(Duration::from_secs(admission - report));
+                    let shown = first_window(BUNDLE, true, &mut apps, &mut reactor);
+                    // Only an unbound, abandoned announcement can precede a fresh Carbon start.
+                    let new_start = pid.is_none() && !activated && report > 120;
+                    let moves = admission < 15 || new_start;
+                    assert_eq!(
+                        shown,
+                        Some(if moves { a } else { b }),
+                        "pid={pid:?} activation={activated} bundle={bundle:?} report={report} admission={admission}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_new_activation_after_expiry_keeps_its_own_display() {
+    for bundle in [None, Some(BUNDLE)] {
+        let (mut apps, mut reactor, _, b) = displays();
+        announce(&mut reactor);
+        reactor.launches.age(Duration::from_secs(16));
+        reactor.space_state.command_space = Some(b);
+        reactor.handle_event(Event::ApplicationGloballyActivated(APP));
+        reactor.handle_event(Event::ApplicationStarted {
+            pid: APP,
+            bundle_id: bundle.map(str::to_owned),
+        });
+        attach(&mut apps, &mut reactor, vec![window(200.)]);
+        assert_eq!(shown_on(&reactor, WindowId::new(APP, 1)), Some(b));
     }
 }
 
@@ -357,6 +460,69 @@ fn a_window_takes_the_focus_only_if_the_latest_evidence_has_its_app_in_front() {
         let asked = reactor.focus.pending().is_some_and(|intent| intent.window == window);
         assert_eq!(asked, focused, "{case}");
     }
+}
+
+#[test]
+fn attachment_checks_focus_again_before_moving_the_first_window() {
+    for front in [true, false] {
+        let (mut apps, mut reactor, a, b) = displays();
+        start(&mut reactor);
+        reactor.handle_event(Event::ApplicationGloballyActivated(APP));
+        reactor.space_state.command_space = Some(b);
+        reactor.handle_events(apps.make_app_with_opts(APP, vec![], None, front, true));
+        let first = open(&mut reactor, 1, window(1200.));
+        assert_eq!(shown_on(&reactor, first), Some(a));
+        assert_eq!(
+            reactor.focus.pending().is_some_and(|intent| intent.window == first),
+            front
+        );
+    }
+}
+
+#[test]
+fn deactivation_outweighs_a_native_query_already_in_flight() {
+    for other_key in [true, false] {
+        for global in [true, false] {
+            let (mut apps, mut reactor, a, b) = displays();
+            start(&mut reactor);
+            attach(&mut apps, &mut reactor, vec![]);
+            reactor.handle_event(Event::ApplicationGloballyActivated(APP));
+            let tracker = &mut reactor.main_window_tracker;
+            if other_key {
+                let _ = tracker.handle_event(&Event::WindowServerFocusChanged(
+                    WindowId::new(1, 1),
+                    a,
+                    Some(Instant::now()),
+                ));
+            }
+            let at = Instant::now();
+            let first = WindowId::new(APP, 1);
+            let _ = tracker.handle_event(&if global {
+                Event::ApplicationGloballyDeactivated(APP)
+            } else {
+                Event::ApplicationDeactivated(APP)
+            });
+            let _ = tracker.handle_event(&Event::WindowServerFocusChanged(first, b, Some(at)));
+            reactor.space_state.command_space = Some(b);
+            open(&mut reactor, 1, window(1200.));
+            assert_eq!(shown_on(&reactor, first), Some(a));
+            assert!(!reactor.focus.pending().is_some_and(|intent| intent.window == first));
+        }
+    }
+}
+
+#[test]
+fn background_evidence_for_a_third_app_does_not_hide_a_focus_change() {
+    let (mut apps, mut reactor, a, _) = displays();
+    start(&mut reactor);
+    attach(&mut apps, &mut reactor, vec![]);
+    reactor.handle_event(Event::ApplicationGloballyActivated(APP));
+    let at = Instant::now();
+    reactor.handle_events(apps.make_app_with_opts(99, vec![], None, false, true));
+    reactor.handle_event(Event::WindowServerFocusChanged(WindowId::new(1, 1), a, Some(at)));
+    let first = open(&mut reactor, 1, window(1200.));
+    assert_eq!(shown_on(&reactor, first), Some(a));
+    assert!(!reactor.focus.pending().is_some_and(|intent| intent.window == first));
 }
 
 #[test]

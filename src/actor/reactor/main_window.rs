@@ -15,12 +15,13 @@ pub(crate) struct MainWindowTracker {
     window_server_focus_authoritative: bool,
     native_space: Option<SpaceId>,
     sampled_at: Option<Instant>,
-    in_front: Option<pid_t>,
-    in_front_at: Option<Instant>,
+    in_front: Option<(pid_t, Instant)>,
 }
 
 struct AppState {
     is_frontmost: bool,
+    // A negative observation rules out older samples of this process alone.
+    last_background: Option<Instant>,
     frontmost_is_quiet: Quiet,
     main_window: Option<WindowId>,
 }
@@ -32,8 +33,13 @@ impl MainWindowTracker {
             &Event::ApplicationLaunched {
                 pid, is_frontmost, main_window, ..
             } => {
+                let now = Instant::now();
+                if is_frontmost {
+                    self.observe_front(pid, now);
+                }
                 self.apps.insert(pid, AppState {
                     is_frontmost,
+                    last_background: (!is_frontmost).then_some(now),
                     frontmost_is_quiet: Quiet::No,
                     main_window,
                 });
@@ -41,6 +47,7 @@ impl MainWindowTracker {
             }
             &Event::ApplicationThreadTerminated(pid) => {
                 self.apps.remove(&pid);
+                self.in_front = self.in_front.filter(|&(front, _)| front != pid);
                 if self.window_server_focus.is_some_and(|wid| wid.pid == pid) {
                     self.window_server_focus = None;
                 }
@@ -53,14 +60,12 @@ impl MainWindowTracker {
                 (pid, quiet)
             }
             &Event::ApplicationDeactivated(pid) => {
-                let app = self.apps.get_mut(&pid)?;
-                app.is_frontmost = false;
                 self.left_front(pid);
                 return None;
             }
             &Event::ApplicationGloballyActivated(pid) => {
                 if self.global_frontmost.replace(pid) != Some(pid) {
-                    self.observe_front(Some(pid), Instant::now());
+                    self.observe_front(pid, Instant::now());
                 }
                 let Some(app) = self.apps.get_mut(&pid) else {
                     return None;
@@ -73,9 +78,6 @@ impl MainWindowTracker {
                     self.global_frontmost = None;
                 }
                 self.left_front(pid);
-                if let Some(app) = self.apps.get_mut(&pid) {
-                    app.is_frontmost = false;
-                }
                 return None;
             }
             &Event::ApplicationMainWindowChanged(pid, wid, quiet) => {
@@ -91,7 +93,7 @@ impl MainWindowTracker {
                 self.sampled_at = at;
                 self.window_server_focus_authoritative = true;
                 self.window_server_focus = Some(wid);
-                self.observe_front(Some(wid.pid), at.unwrap_or_else(Instant::now));
+                self.observe_front(wid.pid, at.unwrap_or_else(Instant::now));
                 return None;
             }
             _ => return None,
@@ -152,22 +154,28 @@ impl MainWindowTracker {
     pub fn native_space(&self) -> Option<SpaceId> { self.native_space }
 
     fn left_front(&mut self, pid: pid_t) {
-        if self.in_front == Some(pid) {
-            self.observe_front(None, Instant::now());
+        if let Some(app) = self.apps.get_mut(&pid) {
+            app.is_frontmost = false;
+            app.last_background = Some(Instant::now());
         }
     }
 
-    fn observe_front(&mut self, pid: Option<pid_t>, at: Instant) {
-        if self.in_front_at.is_none_or(|last| at >= last) {
-            self.in_front = pid;
-            self.in_front_at = Some(at);
+    fn observe_front(&mut self, pid: pid_t, at: Instant) {
+        if self.in_front.is_none_or(|(_, last)| at >= last) {
+            self.in_front = Some((pid, at));
         }
     }
 
-    /// Whether `pid` is in front, by the latest of the app activations, the app's own word and
-    /// the window server's focus. `is_globally_frontmost` waits for the activations, which can
-    /// come after the others.
-    pub fn is_in_front(&self, pid: pid_t) -> bool { self.in_front == Some(pid) }
+    /// A native sample can arrive after the app has left the foreground.
+    pub fn is_in_front(&self, pid: pid_t) -> bool {
+        self.in_front.is_some_and(|(front, at)| {
+            front == pid
+                && self
+                    .apps
+                    .get(&pid)
+                    .is_some_and(|app| app.last_background.is_none_or(|left| at > left))
+        })
+    }
 
     pub fn is_globally_frontmost(&self, pid: pid_t) -> bool { self.global_frontmost == Some(pid) }
 
@@ -195,6 +203,7 @@ mod tests {
         tracker.global_frontmost = Some(7);
         tracker.apps.insert(7, AppState {
             is_frontmost: true,
+            last_background: None,
             frontmost_is_quiet: Quiet::No,
             main_window: Some(ax_window),
         });

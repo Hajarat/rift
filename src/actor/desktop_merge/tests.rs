@@ -427,6 +427,74 @@ fn the_merge_waits_until_the_user_leaves_mission_control() {
 }
 
 #[test]
+fn desktop_edits_are_provisional_until_mission_control_closes() {
+    for during_poll in [false, true] {
+        for add_another in [false, true] {
+            let mut rig = Rig::with_desktops(&[1, 2, 3]);
+            rig.unplug();
+            rig.world.borrow_mut().open = true;
+            rig.wait(4.1);
+            rig.world.borrow_mut().spaces.truncate(1);
+            if during_poll {
+                rig.wait(1.);
+            }
+            if add_another {
+                rig.world.borrow_mut().spaces.push((4, User));
+            }
+            rig.wait(1.);
+            assert_eq!(rig.toggles(), 0);
+            assert_eq!(rig.world.borrow().closed, NONE);
+            rig.world.borrow_mut().open = false;
+            let expected = if add_another { vec![4] } else { vec![] };
+            assert_eq!(rig.finish(), expected);
+            assert_eq!(rig.toggles(), if add_another { 2 } else { 0 });
+        }
+    }
+}
+
+#[test]
+fn interruption_while_the_user_edits_desktops_leaves_their_session_alone() {
+    for event in [Event::Held, Event::Connected] {
+        let mut rig = Rig::with_desktops(&[1, 2, 3]);
+        rig.unplug();
+        rig.world.borrow_mut().open = true;
+        rig.world.borrow_mut().row_found = false;
+        rig.wait(5.);
+        rig.send(event);
+        rig.wait(1.);
+        assert_eq!(rig.toggles(), 0);
+        rig.world.borrow_mut().open = false;
+        rig.world.borrow_mut().row_found = true;
+        assert_eq!(rig.finish(), NONE);
+        assert_eq!(rig.toggles(), 0);
+    }
+}
+
+#[test]
+fn only_the_first_removed_screen_can_supply_the_desktop_to_keep() {
+    for also_right in [false, true] {
+        for shown in [0, 2] {
+            let mut rig = Rig::with_desktops(&[1, 2, 3]);
+            let mut before = vec![screen("built-in", 0., 1, &[1])];
+            if also_right {
+                before.push(screen("right", 1000., 3, &[3]));
+            }
+            before.push(screen(
+                "left",
+                -1000.,
+                shown,
+                if also_right { &[2] } else { &[2, 3] },
+            ));
+            rig.screens(before);
+            rig.unplug();
+            rig.world.borrow_mut().spaces.retain(|(id, _)| *id != 2);
+            let keep_three = shown == 0 && !also_right;
+            assert_eq!(rig.finish(), [if keep_three { 1 } else { 3 }]);
+        }
+    }
+}
+
+#[test]
 fn three_failed_passes_are_the_last() {
     for (case, toggles) in [("does not open", 3), ("no row", 6), ("another count", 6)] {
         let mut rig = Rig::new(&[(1, User), (2, User)]);

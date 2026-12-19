@@ -1552,6 +1552,7 @@ impl Reactor {
             } => {
                 let _ = (is_frontmost, main_window);
                 self.forget_window_inventory(pid);
+                self.launches.identify(pid, info.bundle_id.as_deref(), Instant::now());
                 self.apps.insert(pid, AppState { info, handle });
                 if self.spaces_tx.is_some()
                     && let Some(app) = self.apps.get_mut(&pid)

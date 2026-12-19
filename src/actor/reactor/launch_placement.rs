@@ -17,8 +17,8 @@ use crate::sys::window_server;
 const FIRST_WINDOW: Duration = Duration::from_secs(15);
 /// How long after its first window an app may open others that belong to the same start.
 const MORE_WINDOWS: Duration = Duration::from_millis(1500);
-/// How long a start that was announced can take until macOS reports that the app has started.
-const STALLED_START: Duration = Duration::from_secs(120);
+/// Only a bundle without a process can be mistaken for an abandoned announcement.
+const UNBOUND_ANNOUNCEMENT: Duration = Duration::from_secs(120);
 /// Finder comes to the front whenever the desktop does, so that alone is not a start of it.
 const FINDER: &str = "com.apple.finder";
 /// Login items open in this time after a restart, and stay where macOS puts them.
@@ -31,6 +31,8 @@ enum Signal {
     /// The app came to the front without a window. It can have been running for long.
     Activated,
     Started,
+    /// Carbon confirmed a start, but the display and deadline came from an activation.
+    ActivatedThenStarted,
 }
 
 #[derive(Debug)]
@@ -69,7 +71,9 @@ impl Launches {
         self.drop_old(now);
         self.0.retain(|launch| {
             !(pid.is_some() && launch.pid == pid)
-                && !(bundle_id.is_some() && launch.bundle_id == bundle_id)
+                && !(signal != Signal::Activated
+                    && bundle_id.is_some()
+                    && launch.bundle_id == bundle_id)
         });
         self.0.push(Launch {
             signal,
@@ -81,32 +85,52 @@ impl Launches {
         });
     }
 
-    /// One that ran out stays while its start can still be reported, which must not give it new
-    /// time.
+    /// Keep a known process until its Carbon report or exit, even after it can no longer move
+    /// windows. An announcement with no process may be abandoned without either signal.
     fn drop_old(&mut self, now: Instant) {
-        self.0.retain(|launch| {
-            let unreported = launch.signal != Signal::Started
-                && now.saturating_duration_since(launch.since) <= STALLED_START;
-            unreported || launch.is_current(now)
+        self.0.retain(|launch| match (launch.pid, launch.signal) {
+            // A PID-only report at the limit can still be waiting for its inventory.
+            (None, _) => {
+                now.saturating_duration_since(launch.since) <= UNBOUND_ANNOUNCEMENT + FIRST_WINDOW
+            }
+            (Some(_), Signal::Started | Signal::ActivatedThenStarted) => launch.is_current(now),
+            (Some(_), _) => true,
         });
     }
 
-    /// Gives an announcement made before the process existed to that process. It is the earliest
-    /// signal of a start, so it takes the place of an activation seen since, unless only the
-    /// activation still has time.
-    fn identify(&mut self, pid: pid_t, bundle_id: Option<&str>, now: Instant) {
+    /// Only a new attachment or a process report can claim an unbound announcement.
+    /// A process that was already attached may have the same bundle.
+    pub(super) fn identify(&mut self, pid: pid_t, bundle_id: Option<&str>, now: Instant) {
         self.drop_old(now);
         let Some(at) = self.0.iter().position(|launch| {
             launch.pid.is_none() && bundle_id.is_some() && launch.bundle_id.as_deref() == bundle_id
         }) else {
             return;
         };
-        let mut announced = self.0.remove(at);
-        if announced.is_current(now) || !self.is_starting(pid, now) {
-            self.forget(pid);
-            announced.pid = Some(pid);
-            self.0.push(announced);
+        let mut announced = self.0.swap_remove(at);
+        let fallback = self.0.iter().find(|launch| launch.pid == Some(pid));
+        let first_signal = fallback.map_or(now, |launch| launch.since);
+        if first_signal.saturating_duration_since(announced.since) > UNBOUND_ANNOUNCEMENT {
+            return;
         }
+        if let Some(fallback) = fallback {
+            // An activation of a windowless app after the launch expired is its own action.
+            match fallback.signal {
+                Signal::Activated | Signal::ActivatedThenStarted
+                    if !announced.is_current(fallback.since) =>
+                {
+                    return;
+                }
+                Signal::Started | Signal::ActivatedThenStarted => {
+                    announced.signal = Signal::Started
+                }
+                _ => {}
+            }
+            announced.first_window = fallback.first_window;
+            self.forget(pid);
+        }
+        announced.pid = Some(pid);
+        self.0.push(announced);
     }
 
     fn is_starting(&self, pid: pid_t, now: Instant) -> bool {
@@ -117,10 +141,17 @@ impl Launches {
     /// even if its time has run out.
     fn reported(&mut self, pid: pid_t, bundle_id: Option<&str>, now: Instant) -> bool {
         self.identify(pid, bundle_id, now);
-        let known = self.0.iter_mut().find(|launch| {
-            launch.pid == Some(pid) && (launch.signal != Signal::Started || launch.is_current(now))
-        });
-        known.map(|launch| launch.signal = Signal::Started).is_some()
+        let Some(launch) = self.0.iter_mut().find(|launch| launch.pid == Some(pid)) else {
+            return false;
+        };
+        launch.signal = match launch.signal {
+            Signal::Activated | Signal::ActivatedThenStarted => Signal::ActivatedThenStarted,
+            _ => Signal::Started,
+        };
+        if launch.bundle_id.is_none() {
+            launch.bundle_id = bundle_id.map(str::to_owned);
+        }
+        true
     }
 
     /// The display for a window `pid` just opened. The first one starts the time for the rest.
@@ -130,10 +161,6 @@ impl Launches {
         bundle_id: Option<&str>,
         now: Instant,
     ) -> Option<String> {
-        // An app can come to the front before its bundle is known.
-        if self.is_starting(pid, now) {
-            self.identify(pid, bundle_id, now);
-        }
         let launch = (self.0.iter_mut())
             .find(|launch| launch.pid == Some(pid) && launch.is_current(now))
             .filter(|launch| launch.signal != Signal::Activated || bundle_id != Some(FINDER))?;
@@ -174,7 +201,9 @@ fn uptime() -> f64 {
 impl Reactor {
     /// macOS announced that an app is about to start.
     pub(super) fn app_starting(&mut self, pid: Option<pid_t>, bundle_id: Option<String>) {
-        if let Some(display) = self.display_for_new_windows() {
+        if (pid.is_some() || bundle_id.is_some())
+            && let Some(display) = self.display_for_new_windows()
+        {
             let now = Instant::now();
             self.launches.remember(Signal::Announced, pid, bundle_id, display, now);
         }
@@ -199,7 +228,6 @@ impl Reactor {
         {
             return;
         }
-        self.launches.identify(pid, bundle_id.as_deref(), now);
         if self.launches.is_starting(pid, now) {
             return;
         }
