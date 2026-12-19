@@ -8322,11 +8322,15 @@ mod verify_11_floating_repros {
                 &frames_map,
                 LayoutCommand::ToggleFullscreen,
             );
-            if fs.changed || eng.active_workspace_for_space_has_fullscreen(s1) {
+            if !fs.changed
+                || eng.active_workspace_for_space_has_fullscreen(s1)
+                || !fs.focus_window.is_some_and(|w| eng.floating.fullscreen_kind(w).is_some())
+            {
                 failures.push(format!(
-                    "ws0 unfocused ToggleFullscreen set tiled fullscreen (changed={}, has_fs={})",
+                    "ws0 unfocused ToggleFullscreen must set floating fullscreen (not tiled) on held selection (changed={}, has_fs={}, focus={:?})",
                     fs.changed,
                     eng.active_workspace_for_space_has_fullscreen(s1),
+                    fs.focus_window,
                 ));
             }
 
