@@ -27,6 +27,7 @@ default_disable = false
 focus_follows_mouse = false
 mouse_follows_focus = false
 mouse_hides_on_focus = false
+maximize_on_title_bar_double_click = true
 # Treat displays stacked in macOS as a horizontal mouse crossing chain when
 # they are physically side-by-side. At a left/right edge, the cursor enters
 # the logical neighbor at the same vertical offset, if that point exists.
@@ -289,6 +290,8 @@ spacing = 0.0
 [settings.gestures]
 # Enable horizontal swipes to switch virtual workspaces
 enabled = true
+# Swipe up to open the overview and down to close it
+overview_swipe = true
 # If true, Rift consumes horizontal swipes handled by its trackpad gesture handlers
 # so macOS and the foreground app do not also handle them
 consume_dock_swipe = true
@@ -482,6 +485,17 @@ app_rules = []
 [modifier_combinations]
 comb1 = "Alt + Shift"
 
+[mouse_buttons.middle]
+click = "show_mission_control_all"
+
+[mouse_buttons.button4]
+click = { press_keys = "Meta + BracketLeft" }
+drag_left = "prev_workspace"
+drag_right = "next_workspace"
+
+[mouse_buttons.button5]
+click = { exec = ["/usr/bin/open", "-g", "superwhisper://record"] }
+
 [keys]
 # Key binding syntax
 # - Use quotes around the key: "Alt + Shift + H"
@@ -581,7 +595,13 @@ comb1 = "Alt + Shift"
 "Ctrl + Shift + Enter" = { move_window_to_display = { selector = "next", follow = true } }
 "Ctrl + Alt + Enter" = { focus_display = "next" }
 
-# Size (Ctrl+Enter, Ctrl+; / ', Ctrl+Shift+] / [ live in ~/.hammerspoon/init.lua so they also work on the floating workspace)
+# Size and halves
+"Ctrl + Enter" = "toggle_fullscreen_within_gaps"
+"Ctrl + BracketRight" = "toggle_fullscreen_within_gaps"
+"Ctrl + Semicolon" = { move_node = "left" }
+"Ctrl + Quote" = { move_node = "right" }
+"Ctrl + Shift + BracketRight" = { resize_window_grow = "horizontal" }
+"Ctrl + Shift + BracketLeft" = { resize_window_shrink = "horizontal" }
 "Ctrl + Shift + 0" = "balance"
 "Ctrl + Shift + Space" = "toggle_window_floating"
 "Ctrl + Alt + Space" = "toggle_workspace_floating"

@@ -1,5 +1,5 @@
-// Modified in the Hajarat/rift fork, December 2026: three layouts (bsp, master_stack, scrolling) and a workspace floating flag.
-// Also a note when the config asks to merge desktops and this macOS does not.
+// Modified in the Hajarat/rift fork, December 2026: three layouts (bsp, master_stack, scrolling),
+// a workspace floating flag, merge-desktops support note, press_keys validation and [mouse_buttons].
 use std::path::Path;
 use std::str::FromStr;
 
@@ -55,6 +55,11 @@ impl Config {
                 if let Err(error) = validate_binding_command(command, key, mode, &mode_names) {
                     issues.push(error.to_string());
                 }
+            }
+        }
+        for (button, binding) in &self.mouse_buttons {
+            if let Err(error) = validate_mouse_button(button, binding, &mode_names) {
+                issues.push(error.to_string());
             }
         }
 
@@ -188,7 +193,7 @@ impl Config {
                 for (mode, bindings) in binding_sets {
                     let mut specs = Vec::with_capacity(bindings.len());
                     let mut assigned = HashSet::default();
-                    for (key, cmd) in bindings {
+                    for (key, mut cmd) in bindings {
                         let Some((normalized_key, hotkey)) =
                             Self::binding_hotkey(&key, &c.modifier_combinations)
                         else {
@@ -201,6 +206,7 @@ impl Config {
                                 );
                             }
                         }
+                        resolve_press_keys(&mut cmd, &c.modifier_combinations)?;
                         validate_binding_command(&cmd, &key, &mode, &mode_names)?;
                         if mode == "default" {
                             keys.push((hotkey, cmd.clone()));
@@ -209,10 +215,18 @@ impl Config {
                     }
                     binding_mode_specs.push((mode, specs));
                 }
+                let mut mouse_buttons = c.mouse_buttons;
+                for (button, binding) in &mut mouse_buttons {
+                    for cmd in binding.commands_mut() {
+                        resolve_press_keys(cmd, &c.modifier_combinations)?;
+                    }
+                    validate_mouse_button(button, binding, &mode_names)?;
+                }
                 Ok(Config {
                     settings: c.settings,
                     keys,
                     binding_mode_specs,
+                    mouse_buttons,
                     virtual_workspaces: c.virtual_workspaces,
                 })
             }
@@ -261,6 +275,8 @@ impl<'de> Deserialize<'de> for Config {
             key_specs: Vec<(String, WmCommand)>,
             #[serde(default)]
             binding_mode_specs: BindingModeSpecs,
+            #[serde(default)]
+            mouse_buttons: std::collections::BTreeMap<String, MouseButtonBinding>,
             virtual_workspaces: VirtualWorkspaceSettings,
         }
 
@@ -284,9 +300,50 @@ impl<'de> Deserialize<'de> for Config {
             settings: config.settings,
             keys: config.keys,
             binding_mode_specs,
+            mouse_buttons: config.mouse_buttons,
             virtual_workspaces: config.virtual_workspaces,
         })
     }
+}
+
+fn resolve_press_keys(
+    command: &mut WmCommand,
+    combinations: &std::collections::BTreeMap<String, String>,
+) -> anyhow::Result<()> {
+    match command {
+        WmCommand::Wm(WmCmd::PressKeys(spec)) => {
+            let Some((normalized, _)) = Config::binding_hotkey(spec, combinations) else {
+                bail!("Invalid press_keys shortcut `{spec}`");
+            };
+            *spec = normalized;
+        }
+        WmCommand::Sequence(steps) => {
+            for step in steps {
+                resolve_press_keys(step, combinations)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn validate_mouse_button(
+    button: &str,
+    binding: &MouseButtonBinding,
+    mode_names: &HashSet<&str>,
+) -> anyhow::Result<()> {
+    if mouse_button_number(button).is_none() {
+        bail!("mouse_buttons.{button} is not a button. Use middle or button4 to button32");
+    }
+    if binding.is_empty() {
+        bail!(
+            "mouse_buttons.{button} has no actions; specify at least one of click, drag_left, or drag_right"
+        );
+    }
+    for (slot, cmd) in binding.commands() {
+        validate_binding_command(cmd, slot, &format!("mouse_buttons.{button}"), mode_names)?;
+    }
+    Ok(())
 }
 
 fn validate_binding_command(
@@ -300,10 +357,19 @@ fn validate_binding_command(
         bail!("Shortcut `{key}` in keymap `{mode}` has an empty command list");
     }
     for step in steps {
-        if let WmCommand::Wm(WmCmd::BindingMode(target)) = step
-            && !mode_names.contains(target.as_str())
-        {
-            bail!("Binding mode `{mode}` references nonexistent mode `{target}`");
+        match step {
+            WmCommand::Wm(WmCmd::BindingMode(target)) if !mode_names.contains(target.as_str()) => {
+                bail!("Binding mode `{mode}` references nonexistent mode `{target}`");
+            }
+            WmCommand::Wm(WmCmd::PressKeys(spec)) => {
+                let Ok(hotkey) = Hotkey::from_str(spec) else {
+                    bail!("Invalid press_keys shortcut `{spec}`");
+                };
+                if crate::sys::hotkey::is_modifier_key(hotkey.key_code) {
+                    bail!("press_keys `{spec}` must include a non-modifier key");
+                }
+            }
+            _ => {}
         }
     }
     Ok(())

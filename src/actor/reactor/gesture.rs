@@ -1,4 +1,5 @@
-// Modified in the Hajarat/rift fork, December 2026: three layouts (bsp, master_stack, scrolling) and a workspace floating flag.
+// Modified in the Hajarat/rift fork, December 2026: three layouts (bsp, master_stack, scrolling),
+// a workspace floating flag, and overview vertical swipe forwarding.
 //! Paced consumption of cumulative physical motion; no layout preparation here.
 use std::time::{Duration, Instant};
 
@@ -130,6 +131,11 @@ impl Reactor {
             Lifecycle::Workspace { context, next, control } => {
                 if control.valid(context.epoch) {
                     self.gesture_workspace(changes, &context, next);
+                }
+            }
+            Lifecycle::Overview { open } => {
+                if let Some(wm) = &self.channels.wm_sender {
+                    wm.send(crate::actor::wm_controller::WmEvent::OverviewSwipe { open });
                 }
             }
             Lifecycle::Reset => self.finish_gesture(changes, None, true),
@@ -458,7 +464,7 @@ mod tests {
     fn begin(r: &mut Reactor, config: &Config, space: SpaceId) -> (Context, Control, Control) {
         let settings = Settings::new(config);
         let c = Control::new(config);
-        c.configure(settings, true, Vec::new());
+        c.configure(settings, true, false, Vec::new());
         let mut context = Context::new(
             1,
             0,

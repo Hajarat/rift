@@ -842,6 +842,7 @@ fn keymap_rename_and_delete_update_both_command_encodings_and_self_references() 
         settings: Config::default().settings,
         keys: Default::default(),
         binding_modes: Default::default(),
+        mouse_buttons: Default::default(),
         virtual_workspaces: Default::default(),
         modifier_combinations: Default::default(),
     };
@@ -2527,4 +2528,146 @@ merge_desktops_on_unplug = false
     let json = serde_json::to_value(&source).unwrap();
     let sent = serde_json::from_value::<ConfigSource>(json).unwrap();
     assert!(sent == source, "as Settings sends it");
+}
+
+#[test]
+fn overview_swipe_and_mouse_buttons_defaults_match_shipped_config() {
+    let shipped = Config::default();
+    assert!(!shipped.settings.gestures.overview_swipe);
+    assert!(!GestureSettings::default().overview_swipe);
+    assert!(shipped.mouse_buttons.is_empty());
+    let minimal = Config::parse("[settings]\n[keys]\n").unwrap();
+    assert!(!minimal.settings.gestures.overview_swipe);
+    assert!(minimal.mouse_buttons.is_empty());
+}
+
+#[test]
+fn mouse_button_names_validation_press_keys_and_round_trip() {
+    use crate::actor::wm_controller::WmCmd;
+
+    assert_eq!(mouse_button_number("middle"), Some(2));
+    assert_eq!(mouse_button_number("button4"), Some(3));
+    assert_eq!(mouse_button_number("button32"), Some(31));
+    for bad in [
+        "left", "right", "side", "button0", "button3", "button33", "button04", "Middle",
+    ] {
+        assert_eq!(mouse_button_number(bad), None, "{bad}");
+    }
+
+    let err =
+        Config::parse("[settings]\n[mouse_buttons.side]\nclick = \"reload_config\"\n[keys]\n")
+            .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("mouse_buttons.side is not a button. Use middle or button4 to button32"),
+        "{err}"
+    );
+
+    // Empty button table is an error.
+    assert!(Config::parse("[settings]\n[mouse_buttons.middle]\n[keys]\n").is_err());
+
+    // Modifier-only press_keys is rejected in both [keys] and [mouse_buttons].
+    for bad in [
+        "[settings]\n[keys]\n\"Alt + A\" = { press_keys = \"Ctrl + Shift\" }\n",
+        "[settings]\n[keys]\n\"Alt + A\" = { press_keys = \"Fn\" }\n",
+        "[settings]\n[mouse_buttons.button4]\nclick = { press_keys = \"Meta\" }\n[keys]\n",
+    ] {
+        assert!(Config::parse(bad).is_err(), "expected error for: {bad}");
+    }
+
+    // Unknown command in [mouse_buttons] uses the same validation error as [keys].
+    let key_err =
+        Config::parse("[settings]\n[keys]\n\"Alt + A\" = \"reload_confg\"\n").unwrap_err();
+    let btn_err =
+        Config::parse("[settings]\n[mouse_buttons.middle]\nclick = \"reload_confg\"\n[keys]\n")
+            .unwrap_err();
+    assert!(
+        key_err.to_string().contains("WmCommand") && btn_err.to_string().contains("WmCommand"),
+        "keys={key_err}\nmouse_buttons={btn_err}"
+    );
+
+    // Valid buttons, sequences, press_keys and modifier combinations round-trip cleanly.
+    let text = r#"
+[settings]
+[settings.gestures]
+overview_swipe = true
+
+[modifier_combinations]
+comb1 = "Meta"
+
+[mouse_buttons.middle]
+click = "show_mission_control_all"
+
+[mouse_buttons.button4]
+click = { press_keys = "comb1 + BracketLeft" }
+drag_left = "prev_workspace"
+drag_right = ["next_workspace", "reload_config"]
+
+[keys]
+"Alt + B" = { press_keys = "Meta + BracketLeft" }
+"#;
+    let config = Config::parse(text).unwrap();
+    assert!(config.settings.gestures.overview_swipe);
+    assert!(config.validate().is_empty(), "{:?}", config.validate());
+    assert_eq!(
+        config.mouse_buttons["button4"].click,
+        Some(WmCommand::Wm(WmCmd::PressKeys("Meta + BracketLeft".into())))
+    );
+
+    // Document edits preserve mouse_buttons and remove empty button tables.
+    let mut doc = ConfigDocument::parse(text).unwrap();
+    doc.update(|s| {
+        s.mouse_buttons.insert("button5".into(), MouseButtonBinding {
+            click: Some(WmCommand::Wm(WmCmd::PressKeys("Meta + Space".into()))),
+            drag_left: None,
+            drag_right: None,
+        });
+    })
+    .unwrap();
+    assert_eq!(
+        doc.runtime().unwrap().mouse_buttons["button5"].click,
+        Some(WmCommand::Wm(WmCmd::PressKeys("Meta + Space".into())))
+    );
+    doc.update(|s| {
+        s.mouse_buttons.remove("button5");
+    })
+    .unwrap();
+    assert!(!doc.runtime().unwrap().mouse_buttons.contains_key("button5"));
+}
+
+#[test]
+fn maximize_on_title_bar_double_click_defaults_off_and_round_trips() {
+    let default = Config::default();
+    assert!(!default.settings.maximize_on_title_bar_double_click);
+
+    let default_toml = Config::parse(include_str!("../../../rift.default.toml")).unwrap();
+    assert!(!default_toml.settings.maximize_on_title_bar_double_click);
+
+    let mut doc = ConfigDocument::parse("[settings]\n[keys]\n").unwrap();
+    assert!(!doc.runtime().unwrap().settings.maximize_on_title_bar_double_click);
+    doc.update(|s| {
+        s.settings.maximize_on_title_bar_double_click = true;
+    })
+    .unwrap();
+    let reparsed = Config::parse(&doc.to_string()).unwrap();
+    assert!(reparsed.settings.maximize_on_title_bar_double_click);
+    assert!(reparsed.validate().is_empty(), "{:?}", reparsed.validate());
+}
+
+#[test]
+fn non_finite_gaps_are_rejected_including_per_display_overrides() {
+    for bad in [
+        "[settings.layout.gaps.outer]\nleft = nan\n[keys]\n",
+        "[settings.layout.gaps.outer]\ntop = inf\n[keys]\n",
+        "[settings.layout.gaps.inner]\nhorizontal = nan\n[keys]\n",
+        "[settings.layout.gaps.per_display.\"disp-1\".outer]\nleft = nan\n[keys]\n",
+        "[settings.layout.gaps.per_display.\"disp-1\".inner]\nvertical = inf\n[keys]\n",
+    ] {
+        let cfg = Config::parse(bad).unwrap();
+        let issues = cfg.validate();
+        assert!(
+            !issues.is_empty(),
+            "expected validation error for non-finite gap config: {bad}"
+        );
+    }
 }

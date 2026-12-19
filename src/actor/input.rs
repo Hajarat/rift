@@ -1,3 +1,5 @@
+// Modified in the Hajarat/rift fork, December 2026: overview swipe scroll blocking,
+// [mouse_buttons] handling, and overview-open vertical swipe recognition.
 //! Keyboard, mouse and native gesture arbitration on one HID input thread.
 
 use std::cell::{Cell, RefCell};
@@ -14,7 +16,7 @@ use objc2_core_foundation::{
 use objc2_core_graphics::{
     CGDisplayBounds, CGEvent, CGEventField, CGEventFlags, CGEventMask, CGEventSource,
     CGEventSourceStateID, CGEventTapLocation as CGTapLoc, CGEventTapOptions as CGTapOpt,
-    CGEventTapProxy, CGEventType, CGSessionCopyCurrentDictionary,
+    CGEventTapProxy, CGEventType, CGMouseButton, CGSessionCopyCurrentDictionary,
 };
 use tracing::{debug, error, trace, warn};
 
@@ -25,7 +27,7 @@ use crate::actor::wm_controller::{self, WmCommand, WmEvent};
 use crate::common::collections::{HashMap, HashSet};
 use crate::common::config::{
     BindingModeSpecs, Config, DragDropSettings, HorizontalMouseWarp, MissionControlSettings,
-    MouseAction, MouseModifier, OverviewCommand,
+    MouseAction, MouseButtonBinding, MouseModifier, OverviewCommand, mouse_button_number,
 };
 use crate::sys::event::{self, Hotkey, KeyCode};
 use crate::sys::hotkey::{
@@ -38,6 +40,27 @@ use crate::sys::{gesture, power, window_server};
 
 const MOUSE_MOVE_MIN_INTERVAL_NS_NORMAL: u64 = 16_000_000; // 16ms ~= 62 Hz
 const MOUSE_MOVE_MIN_INTERVAL_NS_LOW_POWER: u64 = 32_000_000; // 32ms ~= 31 Hz
+const MOUSE_BUTTON_DRAG_THRESHOLD: f64 = 60.0;
+
+#[derive(Debug, Clone)]
+struct HeldMouseButton {
+    binding: MouseButtonBinding,
+    origin_x: f64,
+}
+
+fn resolve_mouse_buttons(
+    buttons: &std::collections::BTreeMap<String, MouseButtonBinding>,
+) -> HashMap<i64, MouseButtonBinding> {
+    let mut map = HashMap::default();
+    for (name, binding) in buttons {
+        if !binding.is_empty()
+            && let Some(number) = mouse_button_number(name)
+        {
+            map.insert(number, binding.clone());
+        }
+    }
+    map
+}
 
 #[derive(Debug)]
 pub enum Request {
@@ -124,6 +147,7 @@ pub struct Input {
     hotkeys_active: Cell<bool>,
     wm_sender: wm_controller::Sender,
     mission_control_tx: RefCell<Option<super::mission_control::Sender>>,
+    title_bar_role_probe: fn(CGPoint) -> Option<String>,
 }
 
 impl Drop for Input {
@@ -151,6 +175,9 @@ struct State {
     mouse_features_enabled: bool,
     mouse_settings: DragDropSettings,
     captured_button: Option<crate::actor::drag::MouseButton>,
+    mouse_buttons: HashMap<i64, MouseButtonBinding>,
+    held_mouse_buttons: HashMap<i64, HeldMouseButton>,
+    maximize_on_title_bar_double_click: bool,
     gesture_settings: super::gesture::Settings,
 }
 
@@ -173,6 +200,9 @@ impl Default for State {
             mouse_features_enabled: false,
             mouse_settings: DragDropSettings::default(),
             captured_button: None,
+            mouse_buttons: HashMap::default(),
+            held_mouse_buttons: HashMap::default(),
+            maximize_on_title_bar_double_click: false,
             gesture_settings: super::gesture::Settings::new(&Config::default()),
         }
     }
@@ -192,6 +222,7 @@ struct CallbackCtx {
 enum Recovery {
     TapInvalidated(u64),
     NativeGestureHeld,
+    MaskChanged,
 }
 
 unsafe fn drop_input_ctx(ptr: *mut std::ffi::c_void) {
@@ -259,6 +290,11 @@ impl Input {
         }
         if state.gesture_settings.enabled() || self.mission_control_active.get() {
             mask |= gesture::EVENT_MASK;
+        }
+        if !state.mouse_buttons.is_empty() || !state.held_mouse_buttons.is_empty() {
+            mask |= (1u64 << CGEventType::OtherMouseDown.0)
+                | (1u64 << CGEventType::OtherMouseUp.0)
+                | (1u64 << CGEventType::OtherMouseDragged.0);
         }
         mask
     }
@@ -356,6 +392,9 @@ impl Input {
         state.focus_follows_mouse_config_enabled = config.settings.focus_follows_mouse;
         state.mouse_features_enabled = config.settings.drag_drop.enabled;
         state.mouse_settings = config.settings.drag_drop;
+        state.mouse_buttons = resolve_mouse_buttons(&config.mouse_buttons);
+        state.maximize_on_title_bar_double_click =
+            config.settings.maximize_on_title_bar_double_click;
         state.disable_hotkey_active = disable_hotkey
             .as_ref()
             .map(|target| state.compute_disable_hotkey_active(target))
@@ -397,6 +436,7 @@ impl Input {
             hotkeys_active: Cell::new(false),
             wm_sender,
             mission_control_tx: RefCell::new(mission_control_tx),
+            title_bar_role_probe: query_ax_role_at_point,
         };
         input.install_binding_specs(config.binding_mode_specs);
         input.rebuild_overview_keys(&config.settings.ui.mission_control);
@@ -452,6 +492,9 @@ impl Input {
                     let Some(recovery) = maybe_recovery else { break };
                     match recovery {
                         Recovery::NativeGestureHeld => {}
+                        Recovery::MaskChanged => {
+                            this.rebuild_event_tap_mask_if_needed(&recovery_tx);
+                        }
                         Recovery::TapInvalidated(generation) => {
                             this.rebuild_invalidated_event_tap(generation, &recovery_tx);
                         }
@@ -638,6 +681,9 @@ impl Input {
                     self.events_tx.send(Event::DragCancel);
                 }
                 state.gesture_settings = super::gesture::Settings::new(&new_config);
+                state.mouse_buttons = resolve_mouse_buttons(&new_config.mouse_buttons);
+                state.maximize_on_title_bar_double_click =
+                    new_config.settings.maximize_on_title_bar_double_click;
                 let mouse_hides_on_focus = new_config.settings.mouse_hides_on_focus;
                 let focus_follows_mouse_config_enabled = new_config.settings.focus_follows_mouse;
                 let mouse_features_enabled = new_config.settings.drag_drop.enabled;
@@ -706,7 +752,8 @@ impl Input {
         if configure_gestures {
             self.gesture_control.configure(
                 state.gesture_settings,
-                state.event_processing_enabled && !self.mission_control_active.get(),
+                state.event_processing_enabled,
+                self.mission_control_active.get(),
                 state
                     .screen_spaces
                     .iter()
@@ -748,6 +795,11 @@ impl Input {
         let mut state = self.state.borrow_mut();
         self.reset_gestures();
         state.captured_button = None;
+        state.held_mouse_buttons.retain(|&button, _| {
+            u32::try_from(button).is_ok_and(|b| {
+                CGEventSource::button_state(CGEventSourceStateID::HIDSystemState, CGMouseButton(b))
+            })
+        });
         self.events_tx.send(Event::DragCancel);
         let flags = CGEventSource::flags_state(CGEventSourceStateID::HIDSystemState);
         debug!(?flags, "Reconciling pressed keys after an input interruption");
@@ -771,6 +823,15 @@ impl Input {
         event: &CGEvent,
         proxy: Option<CGEventTapProxy>,
     ) -> bool {
+        if event_type == CGEventType::ScrollWheel {
+            let momentum = CGEvent::integer_value_field(
+                Some(event),
+                CGEventField::ScrollWheelEventMomentumPhase,
+            ) != 0;
+            if self.gesture_control.should_block_scroll(std::time::Instant::now(), momentum) {
+                return false;
+            }
+        }
         if self.mission_control_active.get()
             && matches!(
                 event_type,
@@ -994,6 +1055,21 @@ impl Input {
                     && !event::is_rift_synthetic_event(event)
                 {
                     self.events_tx.send(Event::FocusInput);
+                    if state.event_processing_enabled
+                        && state.maximize_on_title_bar_double_click
+                        && state.captured_button.is_none()
+                        && CGEvent::integer_value_field(
+                            Some(event),
+                            CGEventField::MouseEventClickState,
+                        ) == 2
+                    {
+                        let point = CGEvent::location(Some(event));
+                        let tx = self.events_tx.clone();
+                        let probe = self.title_bar_role_probe;
+                        drop(state);
+                        dispatch_title_bar_double_click(point, tx, probe);
+                        return true;
+                    }
                 }
                 true
             }
@@ -1024,7 +1100,97 @@ impl Input {
                 }
                 !captured
             }
+            CGEventType::OtherMouseDown => self.handle_other_mouse_down(event),
+            CGEventType::OtherMouseDragged => self.handle_other_mouse_dragged(event),
+            CGEventType::OtherMouseUp => self.handle_other_mouse_up(event),
             _ => true,
+        }
+    }
+
+    fn handle_other_mouse_down(&self, event: &CGEvent) -> bool {
+        let button =
+            CGEvent::integer_value_field(Some(event), CGEventField::MouseEventButtonNumber);
+        let mut state = self.state.borrow_mut();
+        if state.hide_count > 0 {
+            state.show_mouse();
+        }
+        if !state.event_processing_enabled {
+            return true;
+        }
+        let Some(mut binding) = state.mouse_buttons.get(&button).cloned() else {
+            return true;
+        };
+        let has_drag = binding.drag_left.is_some() || binding.drag_right.is_some();
+        let press_command = if has_drag { None } else { binding.click.take() };
+        state.held_mouse_buttons.insert(button, HeldMouseButton {
+            binding,
+            origin_x: CGEvent::location(Some(event)).x,
+        });
+        drop(state);
+        if let Some(cmd) = press_command {
+            self.dispatch_wm_command(&cmd);
+        }
+        false
+    }
+
+    fn handle_other_mouse_dragged(&self, event: &CGEvent) -> bool {
+        let button =
+            CGEvent::integer_value_field(Some(event), CGEventField::MouseEventButtonNumber);
+        let mut state = self.state.borrow_mut();
+        let Some(held) = state.held_mouse_buttons.get_mut(&button) else {
+            return true;
+        };
+        let mut drag_command = None;
+        let dx = CGEvent::location(Some(event)).x - held.origin_x;
+        if dx.abs() >= MOUSE_BUTTON_DRAG_THRESHOLD {
+            let candidate = if dx < 0.0 {
+                held.binding.drag_left.take()
+            } else {
+                held.binding.drag_right.take()
+            };
+            if candidate.is_some() {
+                held.binding = MouseButtonBinding::default();
+                drag_command = candidate;
+            }
+        }
+        drop(state);
+        if let Some(cmd) = drag_command {
+            self.dispatch_wm_command(&cmd);
+        }
+        // Keep the pointer moving without delivering a button drag to apps.
+        CGEvent::set_type(Some(event), CGEventType::MouseMoved);
+        true
+    }
+
+    fn handle_other_mouse_up(&self, event: &CGEvent) -> bool {
+        let button =
+            CGEvent::integer_value_field(Some(event), CGEventField::MouseEventButtonNumber);
+        let Some(held) = self.state.borrow_mut().held_mouse_buttons.remove(&button) else {
+            return true;
+        };
+        if let Some(cmd) = held.binding.click {
+            self.dispatch_wm_command(&cmd);
+        }
+        false
+    }
+
+    fn dispatch_wm_command(&self, command: &WmCommand) {
+        for step in command.steps() {
+            if self.mission_control_active.get()
+                && let Some(input) = super::mission_control::Input::from_command(step)
+            {
+                self.send_overview(super::mission_control::Event::Input(input));
+                continue;
+            }
+            match step {
+                WmCommand::Wm(wm_controller::WmCmd::BindingMode(target)) => {
+                    self.transition_binding_mode(target);
+                }
+                WmCommand::ReactorCommand(command) => {
+                    self.events_tx.send(Event::Command(command.clone()));
+                }
+                _ => self.wm_sender.send(WmEvent::Command(step.clone())),
+            }
         }
     }
 
@@ -1202,16 +1368,13 @@ impl Input {
                 let active_mode = self.active_mode.get();
                 let bindings = self.hotkeys.borrow();
                 if let Some(commands) = bindings.get(active_mode).and_then(|map| map.get(&hotkey)) {
-                    // A held key generates repeated KeyDown events. Hotkeys
-                    // are press-triggered, so dispatching those repeats can
-                    // execute a command over and over. This is especially
-                    // surprising for workspace_auto_back_and_forth, where
-                    // each repeat toggles back to the other workspace.
+                    // A held key generates repeated KeyDown events. Only grow/shrink
+                    // shortcuts repeat; all other shortcuts fire once per press.
                     let is_repeat = CGEvent::integer_value_field(
                         Some(event),
                         CGEventField::KeyboardEventAutorepeat,
                     ) != 0;
-                    if is_repeat {
+                    if is_repeat && !allows_key_repeat(commands) {
                         return false;
                     }
                     if commands.iter().any(|cmd| {
@@ -1234,21 +1397,7 @@ impl Input {
                         self.overview_hotkey.set(None);
                     }
                     for cmd in commands {
-                        if self.mission_control_active.get()
-                            && let Some(input) = super::mission_control::Input::from_command(cmd)
-                        {
-                            self.send_overview(super::mission_control::Event::Input(input));
-                            continue;
-                        }
-                        match cmd {
-                            WmCommand::Wm(wm_controller::WmCmd::BindingMode(target)) => {
-                                self.transition_binding_mode(target);
-                            }
-                            WmCommand::ReactorCommand(command) => {
-                                self.events_tx.send(Event::Command(command.clone()))
-                            }
-                            _ => self.wm_sender.send(WmEvent::Command(cmd.clone())),
-                        }
+                        self.dispatch_wm_command(cmd);
                     }
                     return false;
                 }
@@ -1426,6 +1575,10 @@ unsafe extern "C-unwind" fn input_callback(
 
     if !was_holding && this.gesture_filter.borrow().hold_deadline().is_some() {
         let _ = ctx.recovery_tx.send(Recovery::NativeGestureHeld);
+    }
+    if event_type == CGEventType::OtherMouseUp && this.desired_event_mask() != this.event_mask.get()
+    {
+        let _ = ctx.recovery_tx.send(Recovery::MaskChanged);
     }
     match result {
         Ok(true) => event_ref.as_ptr(),
@@ -2815,6 +2968,378 @@ mod tests {
         assert!(state.pressed_keys.is_empty());
         assert_eq!(state.current_flags, live_flags);
     }
+
+    #[test]
+    fn mouse_button_mask_click_drag_reload_and_overview_handling() {
+        let (input, mut wm_rx, _events_rx) = input();
+        let (recovery, _) = tokio::sync::mpsc::unbounded_channel();
+        let other_mask = (1u64 << CGEventType::OtherMouseDown.0)
+            | (1u64 << CGEventType::OtherMouseUp.0)
+            | (1u64 << CGEventType::OtherMouseDragged.0);
+        // Empty [mouse_buttons] does not ask the event tap for OtherMouse events.
+        assert_eq!(input.desired_event_mask() & other_mask, 0);
+
+        let config = Config::parse(
+            r#"
+            [settings]
+            [mouse_buttons.middle]
+            click = "show_mission_control_all"
+            [mouse_buttons.button4]
+            click = { press_keys = "Meta + BracketLeft" }
+            drag_left = "prev_workspace"
+            drag_right = "next_workspace"
+            [mouse_buttons.button5]
+            click = "reload_config"
+            drag_right = "next_workspace"
+            [keys]
+            "#,
+        )
+        .unwrap();
+        input.on_request(Request::ConfigUpdated(Arc::new(config)), &recovery);
+        assert_eq!(input.desired_event_mask() & other_mask, other_mask);
+
+        let other_event = |ty, button: i64, x: f64| {
+            let e = CGEvent::new_mouse_event(
+                None,
+                ty,
+                CGPoint::new(x, 100.0),
+                objc2_core_graphics::CGMouseButton::Center,
+            )
+            .unwrap();
+            CGEvent::set_integer_value_field(
+                Some(&e),
+                CGEventField::MouseEventButtonNumber,
+                button,
+            );
+            e
+        };
+
+        // While event processing is off, events pass untouched.
+        assert!(input.on_event(
+            CGEventType::OtherMouseDown,
+            &other_event(CGEventType::OtherMouseDown, 2, 100.0),
+            None
+        ));
+        assert!(wm_rx.try_recv().is_err());
+
+        input.on_request(Request::SetEventProcessing(true), &recovery);
+
+        // Unbound button 6 (number 5) passes untouched.
+        assert!(input.on_event(
+            CGEventType::OtherMouseDown,
+            &other_event(CGEventType::OtherMouseDown, 5, 100.0),
+            None
+        ));
+        assert!(input.on_event(
+            CGEventType::OtherMouseUp,
+            &other_event(CGEventType::OtherMouseUp, 5, 100.0),
+            None
+        ));
+
+        // Middle button (no drag actions): click runs on press, release swallowed, drag becomes MouseMoved.
+        assert!(!input.on_event(
+            CGEventType::OtherMouseDown,
+            &other_event(CGEventType::OtherMouseDown, 2, 100.0),
+            None
+        ));
+        assert!(matches!(
+            wm_rx.try_recv().unwrap().1,
+            WmEvent::Command(WmCommand::Wm(wm_controller::WmCmd::ShowMissionControlAll))
+        ));
+        let drag = other_event(CGEventType::OtherMouseDragged, 2, 120.0);
+        assert!(input.on_event(CGEventType::OtherMouseDragged, &drag, None));
+        assert_eq!(CGEvent::r#type(Some(&drag)), CGEventType::MouseMoved);
+        assert!(!input.on_event(
+            CGEventType::OtherMouseUp,
+            &other_event(CGEventType::OtherMouseUp, 2, 120.0),
+            None
+        ));
+        assert!(wm_rx.try_recv().is_err());
+
+        // Overview open: middle button still routes through the same command path to close it.
+        input.mission_control_active.set(true);
+        assert!(!input.on_event(
+            CGEventType::OtherMouseDown,
+            &other_event(CGEventType::OtherMouseDown, 2, 100.0),
+            None
+        ));
+        assert!(matches!(
+            wm_rx.try_recv().unwrap().1,
+            WmEvent::Command(WmCommand::Wm(wm_controller::WmCmd::ShowMissionControlAll))
+        ));
+        assert!(!input.on_event(
+            CGEventType::OtherMouseUp,
+            &other_event(CGEventType::OtherMouseUp, 2, 100.0),
+            None
+        ));
+        input.mission_control_active.set(false);
+
+        // Button 4 (click + drag): plain click runs on release, not on press.
+        assert!(!input.on_event(
+            CGEventType::OtherMouseDown,
+            &other_event(CGEventType::OtherMouseDown, 3, 200.0),
+            None
+        ));
+        assert!(wm_rx.try_recv().is_err());
+        let small_drag = other_event(CGEventType::OtherMouseDragged, 3, 259.0);
+        assert!(input.on_event(CGEventType::OtherMouseDragged, &small_drag, None));
+        assert_eq!(CGEvent::r#type(Some(&small_drag)), CGEventType::MouseMoved);
+        assert!(wm_rx.try_recv().is_err());
+        assert!(!input.on_event(
+            CGEventType::OtherMouseUp,
+            &other_event(CGEventType::OtherMouseUp, 3, 259.0),
+            None
+        ));
+        assert!(matches!(
+            wm_rx.try_recv().unwrap().1,
+            WmEvent::Command(WmCommand::Wm(wm_controller::WmCmd::PressKeys(spec))) if spec == "Meta + BracketLeft"
+        ));
+
+        // Button 4 drag >= 60 pt right runs next_workspace once and suppresses click on release.
+        assert!(!input.on_event(
+            CGEventType::OtherMouseDown,
+            &other_event(CGEventType::OtherMouseDown, 3, 200.0),
+            None
+        ));
+        let drag_right = other_event(CGEventType::OtherMouseDragged, 3, 260.0);
+        assert!(input.on_event(CGEventType::OtherMouseDragged, &drag_right, None));
+        assert!(matches!(
+            wm_rx.try_recv().unwrap().1,
+            WmEvent::Command(WmCommand::Wm(wm_controller::WmCmd::NextWorkspace))
+        ));
+        let drag_more = other_event(CGEventType::OtherMouseDragged, 3, 400.0);
+        assert!(input.on_event(CGEventType::OtherMouseDragged, &drag_more, None));
+        assert!(wm_rx.try_recv().is_err());
+        assert!(!input.on_event(
+            CGEventType::OtherMouseUp,
+            &other_event(CGEventType::OtherMouseUp, 3, 400.0),
+            None
+        ));
+        assert!(wm_rx.try_recv().is_err());
+
+        // Button 5 has only drag_right: dragging left does nothing and release still runs click.
+        assert!(!input.on_event(
+            CGEventType::OtherMouseDown,
+            &other_event(CGEventType::OtherMouseDown, 4, 200.0),
+            None
+        ));
+        let drag_left = other_event(CGEventType::OtherMouseDragged, 4, 100.0);
+        assert!(input.on_event(CGEventType::OtherMouseDragged, &drag_left, None));
+        assert!(wm_rx.try_recv().is_err());
+        assert!(!input.on_event(
+            CGEventType::OtherMouseUp,
+            &other_event(CGEventType::OtherMouseUp, 4, 100.0),
+            None
+        ));
+        assert!(matches!(
+            wm_rx.try_recv().unwrap().1,
+            WmEvent::Command(WmCommand::Wm(wm_controller::WmCmd::ReloadConfig))
+        ));
+
+        // Reload removes all mouse buttons while button 4 is held: release is still swallowed
+        // and the event mask stays armed until release.
+        assert!(!input.on_event(
+            CGEventType::OtherMouseDown,
+            &other_event(CGEventType::OtherMouseDown, 3, 200.0),
+            None
+        ));
+        let empty_cfg = Config::parse("[settings]\n[keys]\n").unwrap();
+        input.on_request(Request::ConfigUpdated(Arc::new(empty_cfg)), &recovery);
+        assert_eq!(input.desired_event_mask() & other_mask, other_mask);
+        assert!(!input.on_event(
+            CGEventType::OtherMouseUp,
+            &other_event(CGEventType::OtherMouseUp, 3, 200.0),
+            None
+        ));
+        assert!(matches!(
+            wm_rx.try_recv().unwrap().1,
+            WmEvent::Command(WmCommand::Wm(wm_controller::WmCmd::PressKeys(_)))
+        ));
+        assert_eq!(input.desired_event_mask() & other_mask, 0);
+    }
+
+    #[test]
+    fn key_repeat_only_dispatches_grow_and_shrink_shortcuts() {
+        use crate::layout_engine::{LayoutCommand, ResizeOrientation};
+
+        let (tx, mut rx) = actor::channel();
+        let (_req_tx, req_rx) = actor::channel();
+        let (wm_tx, mut wm_rx) = actor::channel();
+        let input = Input::new(
+            Config::default(),
+            tx,
+            req_rx,
+            wm_tx,
+            None,
+            Arc::new(AtomicBool::new(false)),
+        );
+        input.hotkeys_active.set(true);
+        input.rebuild_binding_maps();
+        let mut bindings = input.hotkeys.borrow_mut();
+        let map = bindings.get_mut(0).unwrap();
+        // KeyA (0): grow -> repeats
+        map.insert(Hotkey::new(Modifiers::empty(), KeyCode::KeyA), vec![
+            WmCommand::ReactorCommand(super::super::reactor::Command::Layout(
+                LayoutCommand::ResizeWindowGrow(ResizeOrientation::Horizontal),
+            )),
+        ]);
+        // KeyS (1): shrink -> repeats
+        map.insert(Hotkey::new(Modifiers::empty(), KeyCode::KeyS), vec![
+            WmCommand::ReactorCommand(super::super::reactor::Command::Layout(
+                LayoutCommand::ResizeWindowShrink(ResizeOrientation::Vertical),
+            )),
+        ]);
+        // KeyD (2): mixed sequence of grow + reload -> does NOT repeat
+        map.insert(Hotkey::new(Modifiers::empty(), KeyCode::KeyD), vec![
+            WmCommand::Sequence(vec![
+                WmCommand::ReactorCommand(super::super::reactor::Command::Layout(
+                    LayoutCommand::ResizeWindowGrow(ResizeOrientation::Smart),
+                )),
+                WmCommand::Wm(wm_controller::WmCmd::ReloadConfig),
+            ]),
+        ]);
+        // KeyF (3): resize_window_by -> does NOT repeat
+        map.insert(Hotkey::new(Modifiers::empty(), KeyCode::KeyF), vec![
+            WmCommand::ReactorCommand(super::super::reactor::Command::Layout(
+                LayoutCommand::ResizeWindowBy { amount: 0.1 },
+            )),
+        ]);
+        drop(bindings);
+
+        let key_event = |keycode: u16, repeat: bool| {
+            let ev = CGEvent::new_keyboard_event(None, keycode, true).unwrap();
+            CGEvent::set_flags(Some(&ev), CGEventFlags::empty());
+            if repeat {
+                CGEvent::set_integer_value_field(
+                    Some(&ev),
+                    CGEventField::KeyboardEventAutorepeat,
+                    1,
+                );
+            }
+            ev
+        };
+
+        // Drain helper for Reactor Command events (ignoring KeyboardInput).
+        let drain_commands = |rx: &mut actor::Receiver<Event>| -> usize {
+            let mut count = 0;
+            while let Ok((_, ev)) = rx.try_recv() {
+                if matches!(ev, Event::Command(_)) {
+                    count += 1;
+                }
+            }
+            count
+        };
+
+        // Grow and shrink repeat.
+        assert!(!input.on_event(CGEventType::KeyDown, &key_event(0, false), None));
+        assert!(!input.on_event(CGEventType::KeyDown, &key_event(0, true), None));
+        assert_eq!(drain_commands(&mut rx), 2);
+
+        assert!(!input.on_event(CGEventType::KeyDown, &key_event(1, false), None));
+        assert!(!input.on_event(CGEventType::KeyDown, &key_event(1, true), None));
+        assert_eq!(drain_commands(&mut rx), 2);
+
+        // Mixed chain fires once, repeat does not fire.
+        assert!(!input.on_event(CGEventType::KeyDown, &key_event(2, false), None));
+        assert_eq!(drain_commands(&mut rx), 1);
+        assert!(wm_rx.try_recv().is_ok());
+        assert!(!input.on_event(CGEventType::KeyDown, &key_event(2, true), None));
+        assert_eq!(drain_commands(&mut rx), 0);
+        assert!(wm_rx.try_recv().is_err());
+
+        // ResizeWindowBy fires once, repeat does not fire.
+        assert!(!input.on_event(CGEventType::KeyDown, &key_event(3, false), None));
+        assert_eq!(drain_commands(&mut rx), 1);
+        assert!(!input.on_event(CGEventType::KeyDown, &key_event(3, true), None));
+        assert_eq!(drain_commands(&mut rx), 0);
+    }
+
+    #[test]
+    fn title_bar_double_click_passes_click_through_and_dispatches_off_thread() {
+        let (tx, mut rx) = actor::channel();
+        let (_req_tx, req_rx) = actor::channel();
+        let (wm_tx, _wm_rx) = actor::channel();
+        let mut config = Config::default();
+        config.settings.maximize_on_title_bar_double_click = true;
+        let mut input =
+            Input::new(config, tx, req_rx, wm_tx, None, Arc::new(AtomicBool::new(false)));
+        input.title_bar_role_probe = |_| Some("AXToolbar".to_string());
+        input.state.borrow_mut().event_processing_enabled = true;
+
+        let click = |count: i64| {
+            let ev = CGEvent::new(None).unwrap();
+            CGEvent::set_type(Some(&ev), CGEventType::LeftMouseDown);
+            CGEvent::set_location(Some(&ev), CGPoint::new(120.0, 22.0));
+            CGEvent::set_integer_value_field(Some(&ev), CGEventField::MouseEventClickState, count);
+            ev
+        };
+
+        // Single click does not dispatch TitleBarDoubleClick.
+        assert!(input.on_event(CGEventType::LeftMouseDown, &click(1), None));
+        assert!(matches!(rx.try_recv().unwrap().1, Event::FocusInput));
+        assert!(rx.try_recv().is_err());
+
+        // Double click returns true (reaches app) and sends TitleBarDoubleClick off-thread.
+        assert!(input.on_event(CGEventType::LeftMouseDown, &click(2), None));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let mut received = None;
+        while std::time::Instant::now() < deadline {
+            if let Ok((_, Event::TitleBarDoubleClick { point, role })) = rx.try_recv() {
+                received = Some((point, role));
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(
+            received,
+            Some((CGPoint::new(120.0, 22.0), Some("AXToolbar".to_string())))
+        );
+
+        // Overview open (inside overview bounds): LeftMouseDown is swallowed by overview and does
+        // not fire title-bar double-click. Outside overview bounds: passes through to dismiss and
+        // still does not fire title-bar double-click.
+        input.mission_control_active.set(true);
+        input.mission_control_bounds.borrow_mut().push(CGRect::new(
+            CGPoint::new(0.0, 0.0),
+            objc2_core_foundation::CGSize::new(500.0, 500.0),
+        ));
+        assert!(!input.on_event(CGEventType::LeftMouseDown, &click(2), None));
+        input.mission_control_bounds.borrow_mut().clear();
+        assert!(input.on_event(CGEventType::LeftMouseDown, &click(2), None));
+        input.mission_control_active.set(false);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        while let Ok((_, ev)) = rx.try_recv() {
+            assert!(!matches!(ev, Event::TitleBarDoubleClick { .. }));
+        }
+    }
+}
+
+fn allows_key_repeat(commands: &[WmCommand]) -> bool {
+    !commands.is_empty()
+        && commands.iter().flat_map(WmCommand::steps).all(|step| {
+            matches!(
+                step,
+                WmCommand::ReactorCommand(super::reactor::Command::Layout(
+                    crate::layout_engine::LayoutCommand::ResizeWindowGrow(_)
+                        | crate::layout_engine::LayoutCommand::ResizeWindowShrink(_)
+                ))
+            )
+        })
+}
+
+fn query_ax_role_at_point(point: CGPoint) -> Option<String> {
+    crate::sys::axuielement::AXUIElement::element_at_position(point).and_then(|el| el.role().ok())
+}
+
+fn dispatch_title_bar_double_click(
+    point: CGPoint,
+    tx: reactor::Sender,
+    probe: fn(CGPoint) -> Option<String>,
+) {
+    let _ = std::thread::Builder::new().name("title-bar-hit-test".into()).spawn(move || {
+        let role = probe(point);
+        tx.send(Event::TitleBarDoubleClick { point, role });
+    });
 }
 
 impl Input {

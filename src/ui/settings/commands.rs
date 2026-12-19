@@ -1,3 +1,5 @@
+// Modified in the Hajarat/rift fork, December 2026: press_keys support and reusable action picker
+// for mouse buttons.
 use cgs::Ui;
 use cgs::collection::{EditableList, Table};
 use cgs::controls::{Button, Popup, SheetActions};
@@ -381,9 +383,7 @@ impl Shortcuts {
                 report(&conflict_error, &Err(message.clone()));
                 return Some(message);
             }
-            if matches!(&*pending_command.borrow(), WmCommand::Sequence(steps) if steps.is_empty())
-                || matches!(&*pending_command.borrow(), WmCommand::Wm(WmCmd::Exec(ExecCmd::String(text))) if text.trim().is_empty())
-            {
+            if command_is_incomplete(&pending_command.borrow()) {
                 let message = "Enter a command before recording its shortcut".to_string();
                 report(&conflict_error, &Err(message.clone()));
                 return Some(message);
@@ -1017,13 +1017,7 @@ impl Shortcuts {
         };
         show_parameters();
         let current = template(&command).unwrap_or(actions().len() - 1);
-        let groups = (0..SECTIONS.len()).map(|section| {
-            actions()
-                .iter()
-                .filter(move |(group, _, _)| *group == section)
-                .map(|(_, name, _)| *name)
-                .collect::<Vec<_>>()
-        });
+        let groups = action_groups();
         let selected = draft.clone();
         let picked = Cell::new(current);
         let (conflict_panel, conflict_message) = (conflicts.clone(), Rc::downgrade(&message));
@@ -1149,6 +1143,203 @@ impl Shortcuts {
             model.close_sheet();
         }
     }
+}
+
+fn command_is_incomplete(cmd: &WmCommand) -> bool {
+    matches!(cmd, WmCommand::Sequence(steps) if steps.is_empty())
+        || matches!(cmd, WmCommand::Wm(WmCmd::Exec(ExecCmd::String(text))) if text.trim().is_empty())
+        || matches!(cmd, WmCommand::Wm(WmCmd::PressKeys(spec)) if spec.trim().is_empty())
+}
+
+fn action_groups() -> Vec<Vec<&'static str>> {
+    (0..SECTIONS.len())
+        .map(|section| {
+            actions()
+                .iter()
+                .filter(move |(group, _, _)| *group == section)
+                .map(|(_, name, _)| *name)
+                .collect()
+        })
+        .collect()
+}
+
+#[derive(Debug, PartialEq)]
+struct MouseSlotRenderKey {
+    command: Option<WmCommand>,
+    modifier_combinations: std::collections::BTreeMap<String, String>,
+    binding_modes: Vec<String>,
+    workspace_count: usize,
+    workspace_names: Vec<String>,
+    displays: Vec<(String, Option<String>)>,
+}
+
+impl MouseSlotRenderKey {
+    fn new(
+        command: Option<WmCommand>,
+        source: &ConfigSource,
+        displays: Vec<(String, Option<String>)>,
+    ) -> Self {
+        Self {
+            command,
+            modifier_combinations: source.modifier_combinations.clone(),
+            binding_modes: source.binding_modes.keys().cloned().collect(),
+            workspace_count: source.virtual_workspaces.default_workspace_count,
+            workspace_names: source.virtual_workspaces.workspace_names.clone(),
+            displays,
+        }
+    }
+}
+
+/// Action picker + parameter control for one mouse button slot (`click`, `drag_left`, `drag_right`).
+pub(super) fn mouse_button_slot(
+    f: &mut FormBuilder,
+    model: &Rc<Model>,
+    label: &str,
+    get: impl Fn(&ConfigSource) -> Option<WmCommand> + 'static,
+    set: impl Fn(&mut ConfigSource, Option<WmCommand>) + Send + Clone + 'static,
+) -> SettingsRow {
+    let ui = f.ui;
+    let message = Rc::new(ValidationMessage::new(&ui));
+    let get = Rc::new(get);
+    let submit = {
+        let model = Rc::downgrade(model);
+        let error = Rc::downgrade(&message);
+        let set = set.clone();
+        Rc::new(move |value: Option<WmCommand>| {
+            let set = set.clone();
+            Model::submit(
+                &model,
+                Box::new(move |source| {
+                    set(source, value);
+                    Ok(())
+                }),
+                error.clone(),
+            );
+        })
+    };
+
+    let groups: Vec<Vec<&'static str>> =
+        std::iter::once(vec!["Nothing"]).chain(action_groups()).collect();
+
+    let params_host = Rc::new(HStack::new(&ui).spacing(6.0));
+    // Stores `(stored_when_draft_started, draft_command)` while an incomplete action awaits commit.
+    let draft: Rc<RefCell<Option<(Option<WmCommand>, WmCommand)>>> = Rc::new(RefCell::new(None));
+    let rendered_key: Rc<RefCell<Option<MouseSlotRenderKey>>> = Rc::new(RefCell::new(None));
+    let picked = Rc::new(Cell::new(0usize));
+
+    let rebuild_params: Rc<dyn Fn(Option<WmCommand>, &ConfigSource)> = {
+        let (host, model_weak, submit, error, rendered_key) = (
+            Rc::downgrade(&params_host),
+            Rc::downgrade(model),
+            submit.clone(),
+            Rc::downgrade(&message),
+            rendered_key.clone(),
+        );
+        Rc::new(move |cmd: Option<WmCommand>, source: &ConfigSource| {
+            let (Some(host), Some(model)) = (host.upgrade(), model_weak.upgrade()) else {
+                return;
+            };
+            let displays = model
+                .env
+                .displays
+                .borrow()
+                .iter()
+                .map(|d| (d.display_uuid.clone(), d.name.clone()))
+                .collect();
+            let key = MouseSlotRenderKey::new(cmd.clone(), source, displays);
+            if rendered_key.borrow().as_ref() == Some(&key) {
+                return;
+            }
+            host.clear();
+            *rendered_key.borrow_mut() = Some(key);
+            let Some(cmd) = cmd else {
+                host.set_hidden(true);
+                return;
+            };
+            let apply = submit.clone();
+            let err = error.clone();
+            let setter: Setter = Rc::new(move |updated| {
+                if command_is_incomplete(&updated) {
+                    report(&err, &Err("Enter a value before saving.".into()));
+                    return;
+                }
+                report(&err, &Ok(()));
+                apply(Some(updated));
+            });
+            // Always pass draft = false so text/number fields submit only on commit, never on
+            // partial keystrokes, because mouse button slots write directly to the model.
+            if let Some(control) = parameters(ui, &model, &cmd, false, setter, error.clone()) {
+                host.set_hidden(false);
+                host.add(control);
+            } else {
+                host.set_hidden(true);
+            }
+        })
+    };
+
+    let picker = {
+        let submit = submit.clone();
+        let draft = draft.clone();
+        let rebuild = rebuild_params.clone();
+        let error = Rc::downgrade(&message);
+        let picker_model = Rc::downgrade(model);
+        let picker_get = get.clone();
+        let picked = picked.clone();
+        Rc::new(Popup::new(&ui).sections(groups).on_change(move |index| {
+            if picked.replace(index) == index {
+                return;
+            }
+            report(&error, &Ok(()));
+            let Some(model) = picker_model.upgrade() else {
+                return;
+            };
+            let source = model.source.borrow();
+            if index == 0 {
+                *draft.borrow_mut() = None;
+                rebuild(None, &source);
+                drop(source);
+                submit(None);
+                return;
+            }
+            let Some((_, _, sample)) = actions().get(index - 1) else {
+                return;
+            };
+            let cmd = sample.clone();
+            if command_is_incomplete(&cmd) {
+                let stored = picker_get(&source);
+                *draft.borrow_mut() = Some((stored, cmd.clone()));
+                rebuild(Some(cmd), &source);
+            } else {
+                *draft.borrow_mut() = None;
+                rebuild(Some(cmd.clone()), &source);
+                drop(source);
+                submit(Some(cmd));
+            }
+        }))
+    };
+    picker.accessibility_label(label);
+
+    let (sync_draft, sync_rebuild, sync_picked) = (draft.clone(), rebuild_params.clone(), picked);
+    f.sync(&picker, move |picker, source| {
+        let stored = get(source);
+        {
+            let mut active_draft = sync_draft.borrow_mut();
+            if active_draft.as_ref().is_some_and(|(baseline, _)| *baseline != stored) {
+                *active_draft = None;
+            }
+        }
+        let active = sync_draft.borrow().as_ref().map(|(_, cmd)| cmd.clone()).or(stored);
+        let selected = match &active {
+            None => 0,
+            Some(cmd) => template(cmd).unwrap_or(actions().len() - 1) + 1,
+        };
+        sync_picked.set(selected);
+        picker.set_selected(selected);
+        sync_rebuild(active, source);
+    });
+
+    let control = HStack::new(&ui).spacing(8.0).push(picker).push(params_host);
+    f.row(label, control, message)
 }
 
 pub(super) fn keyboard(ui: Ui, model: &Rc<Model>) -> Page {
@@ -1448,5 +1639,44 @@ mod tests {
                 assert_eq!(template(command), Some(i), "{command:?} shares a template");
             }
         }
+    }
+
+    #[test]
+    fn mouse_slot_render_key_invalidates_on_modifier_keymap_workspace_or_display_changes() {
+        let mut source = ConfigSource {
+            settings: crate::common::config::Config::default().settings,
+            keys: Default::default(),
+            binding_modes: Default::default(),
+            mouse_buttons: Default::default(),
+            virtual_workspaces: Default::default(),
+            modifier_combinations: Default::default(),
+        };
+        source.modifier_combinations.insert("combo".into(), "Meta".into());
+        let cmd = Some(wm(WmCmd::PressKeys("combo + Space".into())));
+        let base = MouseSlotRenderKey::new(cmd.clone(), &source, vec![]);
+
+        // Unrelated settings change keeps the render key identical.
+        let mut unrelated = source.clone();
+        unrelated.settings.animate = !unrelated.settings.animate;
+        assert_eq!(MouseSlotRenderKey::new(cmd.clone(), &unrelated, vec![]), base);
+
+        // Changing a modifier combination invalidates the cache even with the same command.
+        let mut mod_changed = source.clone();
+        mod_changed.modifier_combinations.insert("combo".into(), "Ctrl".into());
+        assert_ne!(MouseSlotRenderKey::new(cmd.clone(), &mod_changed, vec![]), base);
+
+        // Adding a binding mode invalidates the cache for keymap choices.
+        let mut mode_changed = source.clone();
+        mode_changed.binding_modes.insert("resize".into(), Default::default());
+        assert_ne!(MouseSlotRenderKey::new(cmd.clone(), &mode_changed, vec![]), base);
+
+        // Changing workspace names or connected displays invalidates the cache.
+        let mut ws_changed = source.clone();
+        ws_changed.virtual_workspaces.workspace_names.push("Notes".into());
+        assert_ne!(MouseSlotRenderKey::new(cmd.clone(), &ws_changed, vec![]), base);
+        assert_ne!(
+            MouseSlotRenderKey::new(cmd, &source, vec![("u1".into(), Some("Main".into()))]),
+            base
+        );
     }
 }

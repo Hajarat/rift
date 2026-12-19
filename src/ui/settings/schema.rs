@@ -298,6 +298,7 @@ impl FormBuilder {
                     | "mouse_follows_focus"
                     | "mouse_hides_on_focus"
                     | "focus_follows_mouse"
+                    | "maximize_on_title_bar_double_click"
                     | "hot_reload"
                     | "open_apps_on_focused_display"
             ))

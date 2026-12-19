@@ -1,4 +1,5 @@
-// Modified in the Hajarat/rift fork, December 2026: send overview bounds to the overlay actor.
+// Modified in the Hajarat/rift fork, December 2026: send overview bounds to the overlay actor;
+// non-toggling OpenAll event for trackpad overview swipes.
 use objc2_core_foundation::CGPoint;
 use objc2_core_graphics::{
     CGEventFlags, CGPreflightScreenCaptureAccess, CGRequestScreenCaptureAccess,
@@ -23,6 +24,7 @@ pub enum Event {
     DesktopBackgroundReady(u32, u64),
     DesktopDisplays(Vec<crate::sys::screen::ScreenInfo>),
     ShowAll,
+    OpenAll,
     Dismiss,
     RefreshCurrentWorkspace,
     DropFinished(super::app::WindowId, bool),
@@ -315,6 +317,47 @@ impl MissionControlActor {
         self.overlay_tx.send(super::overlay::Event::OverviewBounds(Vec::new()));
     }
 
+    fn open_all(&mut self) {
+        if self.session.is_some() || !self.settings.enabled {
+            return;
+        }
+        if self.settings.window_previews && !CGPreflightScreenCaptureAccess() {
+            CGRequestScreenCaptureAccess();
+            // Cancel a pending release-to-activate opener when no session was opened.
+            self.input_tx
+                .send(super::input::Request::SetMissionControlActive(false, Vec::new()));
+            return;
+        }
+        if self.settings.window_previews {
+            let _ = cgs::compositor::preview::PreviewCompositor::prepare();
+        }
+        self.backgrounds.sync(self.mtm, &self.tx);
+        self.session = OverviewSession::new(
+            &self.reactor,
+            self.mtm,
+            &self.settings,
+            self.shared,
+            &mut self.backgrounds,
+        );
+        if let Some(session) = &mut self.session {
+            session.start_previews(
+                self.settings.window_previews,
+                self.tx.clone(),
+                self.cache.as_mut(),
+            );
+        }
+        self.input_tx.send(super::input::Request::SetMissionControlActive(
+            self.session.is_some(),
+            self.session.as_ref().map_or_else(Vec::new, OverviewSession::input_bounds),
+        ));
+        self.stack_line_tx.send(super::stack_line::Event::OverviewBounds(
+            self.session.as_ref().map_or_else(Vec::new, OverviewSession::input_bounds),
+        ));
+        self.overlay_tx.send(super::overlay::Event::OverviewBounds(
+            self.session.as_ref().map_or_else(Vec::new, OverviewSession::input_bounds),
+        ));
+    }
+
     fn handle(&mut self, event: Event) {
         if !matches!(
             event,
@@ -405,45 +448,12 @@ impl MissionControlActor {
                     } else {
                         self.close();
                     }
-                } else if self.settings.enabled {
-                    if self.settings.window_previews && !CGPreflightScreenCaptureAccess() {
-                        CGRequestScreenCaptureAccess();
-                        // Cancel a pending release-to-activate opener when no session was opened.
-                        self.input_tx.send(super::input::Request::SetMissionControlActive(
-                            false,
-                            Vec::new(),
-                        ));
-                        return;
-                    }
-                    if self.settings.window_previews {
-                        let _ = cgs::compositor::preview::PreviewCompositor::prepare();
-                    }
-                    self.backgrounds.sync(self.mtm, &self.tx);
-                    self.session = OverviewSession::new(
-                        &self.reactor,
-                        self.mtm,
-                        &self.settings,
-                        self.shared,
-                        &mut self.backgrounds,
-                    );
-                    if let Some(session) = &mut self.session {
-                        session.start_previews(
-                            self.settings.window_previews,
-                            self.tx.clone(),
-                            self.cache.as_mut(),
-                        );
-                    }
-                    self.input_tx.send(super::input::Request::SetMissionControlActive(
-                        self.session.is_some(),
-                        self.session.as_ref().map_or_else(Vec::new, OverviewSession::input_bounds),
-                    ));
-                    self.stack_line_tx.send(super::stack_line::Event::OverviewBounds(
-                        self.session.as_ref().map_or_else(Vec::new, OverviewSession::input_bounds),
-                    ));
-                    self.overlay_tx.send(super::overlay::Event::OverviewBounds(
-                        self.session.as_ref().map_or_else(Vec::new, OverviewSession::input_bounds),
-                    ));
+                } else {
+                    self.open_all();
                 }
+            }
+            Event::OpenAll => {
+                self.open_all();
             }
             Event::Dismiss => self.handle(Event::Input(Input::Dismiss)),
             Event::RefreshCurrentWorkspace => {

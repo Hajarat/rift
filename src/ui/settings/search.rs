@@ -1,4 +1,5 @@
-// Modified in the Hajarat/rift fork, December 2026: three layouts (bsp, master_stack, scrolling) and a workspace floating flag; the Dictation Glow page; no result for a setting this macOS does not support.
+// Modified in the Hajarat/rift fork, December 2026: three layouts (bsp, master_stack, scrolling) and a workspace floating flag;
+// the Dictation Glow page, overview swipe, mouse buttons, and no result for a setting this macOS does not support.
 //! Searchable settings destinations, without constructing hidden page trees.
 use cgs::settings::SettingsSearchRow;
 
@@ -229,6 +230,13 @@ const MANUAL: &[(Category, Option<LayoutMode>, &str, &str, &str)] = &[
         Mouse,
         None,
         "Mouse & Trackpad",
+        "Mouse buttons",
+        "middle button button4 button5 click drag press keys",
+    ),
+    (
+        Mouse,
+        None,
+        "Mouse & Trackpad",
         "Pointer movement",
         "mouse cursor movement",
     ),
@@ -350,6 +358,13 @@ fn catalog() -> &'static [Entry] {
         append::<Settings>(&mut out, "general", General, None, "General › Window behavior");
         append::<Settings>(&mut out, "advanced", Advanced, None, "Advanced");
         append::<Settings>(&mut out, "pointer", Mouse, None, "Mouse & Trackpad › Focus");
+        append::<Settings>(
+            &mut out,
+            "title_bar",
+            Mouse,
+            None,
+            "Mouse & Trackpad › Title bar",
+        );
         append::<VirtualWorkspaceSettings>(&mut out, "", Workspaces, None, "Workspaces");
         append::<GestureSettings>(
             &mut out,

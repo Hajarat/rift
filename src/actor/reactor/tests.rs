@@ -13616,6 +13616,81 @@ fn floating_frames_follow_same_desktop_display_geometry_through_undock_and_redoc
 }
 
 #[test]
+fn same_screen_floating_half_and_resize_replace_retained_redock_geometry() {
+    for edit in [
+        LayoutCommand::ResizeWindowShrink(crate::layout_engine::ResizeOrientation::Horizontal),
+        LayoutCommand::MoveNode(Direction::Left),
+    ] {
+        let (mut apps, mut reactor, a, b) = two_displays(shared_settings());
+        let window = WindowId::new(1, 1);
+        set_test_layout(&mut reactor, None);
+        apps.simulate_until_quiet(&mut reactor);
+        let workspace = reactor.windows.workspace_for_window(window).unwrap();
+        let original = CGRect::new(CGPoint::new(50., 120.), CGSize::new(950., 400.));
+        reactor.layout_manager.layout_engine.prepare_window_placement(
+            &mut reactor.windows,
+            window,
+            original,
+        );
+        apps.windows.get_mut(&window).unwrap().frame = original;
+
+        let laptop = CGRect::new(CGPoint::new(0., 0.), CGSize::new(700., 600.));
+        let transition = |reactor: &mut Reactor, apps: &mut Apps, frame: CGRect| {
+            reactor.handle_event(space_state_event_with(vec![], vec![], |s| {
+                s.display_set_changed = true;
+                s.membership_complete = true;
+            }));
+            let (frames, spaces) = if frame == laptop {
+                (vec![frame], vec![Some(a)])
+            } else {
+                (vec![frame, shared_right()], vec![Some(a), Some(b)])
+            };
+            reactor.handle_event(space_state_event_with(frames, spaces, |s| {
+                s.display_set_changed = true;
+                s.should_force_refresh_layout = true;
+                s.membership_complete = true;
+                s.active_window_spaces.insert(WindowServerId::new(10_001), a);
+            }));
+            apps.simulate_until_quiet(reactor);
+        };
+
+        // Undock to smaller laptop screen: 950 x 400 fits to 700 x 400.
+        transition(&mut reactor, &mut apps, laptop);
+        assert_eq!(
+            reactor
+                .layout_manager
+                .layout_engine
+                .get_floating_position(workspace, window)
+                .unwrap()
+                .size,
+            CGSize::new(700., 400.)
+        );
+
+        // User edits the window on the laptop screen (shrink or half placement).
+        reactor.handle_test_layout_command(edit.clone());
+        apps.simulate_until_quiet(&mut reactor);
+        let edited = reactor
+            .layout_manager
+            .layout_engine
+            .get_floating_position(workspace, window)
+            .unwrap();
+        assert_ne!(edited.size, CGSize::new(700., 400.), "{edit:?}");
+
+        // Redock to the larger desk display: the user's edited size must be kept, not reverted to 950 x 400.
+        transition(&mut reactor, &mut apps, shared_left());
+        let after_redock = reactor
+            .layout_manager
+            .layout_engine
+            .get_floating_position(workspace, window)
+            .unwrap();
+        assert_eq!(
+            after_redock.size, edited.size,
+            "{edit:?}: reverted to pre-edit redock size"
+        );
+    }
+}
+
+#[test]
 fn floating_display_transfer_round_trip_preserves_user_geometry() {
     for (mode, single_window) in [
         (Some(LayoutMode::Bsp), false),
@@ -13701,6 +13776,44 @@ fn floating_display_transfer_round_trip_preserves_user_geometry() {
         apps.simulate_until_quiet(&mut reactor);
         assert_eq!(apps.windows[&window].frame.size, projected.size);
     }
+}
+
+#[test]
+fn placed_half_window_returns_to_origin_display_after_workspace_round_trip() {
+    let (mut apps, mut reactor, _, _) = two_displays(shared_settings());
+    let window = WindowId::new(1, 1);
+    reactor.handle_test_layout_command(LayoutCommand::ToggleWindowFloating);
+    // Place the floating window in the left half of display 0 (x in [0, 1000)).
+    reactor.handle_test_layout_command(LayoutCommand::MoveNode(Direction::Left));
+    apps.simulate_until_quiet(&mut reactor);
+    let left_half = apps.windows[&window].frame;
+    assert_eq!(
+        left_half,
+        CGRect::new(CGPoint::new(0., 0.), CGSize::new(500., 900.))
+    );
+
+    let move_ws_to = |index| {
+        Event::Command(Command::Reactor(ReactorCommand::MoveWorkspaceToDisplay {
+            selector: DisplaySelector::Index(index),
+            wrap_around: false,
+        }))
+    };
+    // Send its workspace to display 1 (x in [1000, 3000)) and back to display 0.
+    reactor.handle_event(move_ws_to(1));
+    apps.simulate_until_quiet(&mut reactor);
+    assert!(
+        apps.windows[&window].frame.origin.x >= 1000.,
+        "window should move onto display 1: {:?}",
+        apps.windows[&window].frame
+    );
+
+    reactor.handle_event(move_ws_to(0));
+    apps.simulate_until_quiet(&mut reactor);
+    let returned = apps.windows[&window].frame;
+    assert!(
+        returned.origin.x >= 0. && returned.max().x <= 1000.,
+        "half-placed window must return onto display 0 after workspace round trip: {returned:?}"
+    );
 }
 
 #[test]
@@ -15321,4 +15434,207 @@ fn a_floating_workspace_reports_its_windows_own_frames() {
         "query_layout_state exposed zero-sized leaves in container_tree for floating workspace: {:?}",
         state.container_tree.children
     );
+}
+
+#[test]
+fn title_bar_double_click_rules_with_fake_hit_test() {
+    let (mut apps, mut reactor) = test_context();
+    reactor.config.settings.maximize_on_title_bar_double_click = true;
+    reactor.config.settings.layout.gaps.outer.top = 8.0;
+    reactor.config.settings.layout.gaps.outer.left = 8.0;
+    reactor.config.settings.layout.gaps.outer.bottom = 8.0;
+    reactor.config.settings.layout.gaps.outer.right = 8.0;
+    reactor
+        .layout_manager
+        .layout_engine
+        .set_layout_settings(&reactor.config.settings.layout);
+    let space = SpaceId::new(1);
+    let screen = CGRect::new(CGPoint::new(0., 0.), CGSize::new(1000., 800.));
+    reactor.handle_event(space_state_event(vec![screen], vec![Some(space)]));
+    apps.make_app_and_settle_on_screen(&mut reactor, screen, space, 1, make_windows(2));
+
+    let w1 = WindowId::new(1, 1);
+    let w2 = WindowId::new(1, 2);
+    let s1 = reactor.windows.window(w1).unwrap().info.sys_id.unwrap();
+    let s2 = reactor.windows.window(w2).unwrap().info.sys_id.unwrap();
+
+    // Focus w2, then double-click w1's title bar: must target w1 by ID, not focused w2.
+    reactor.handle_test_layout_event(LayoutEvent::WindowFocused(space, w2));
+    let f1 = reactor.windows.window(w1).unwrap().frame_monotonic;
+    let f2_before = reactor.windows.window(w2).unwrap().frame_monotonic;
+
+    let run = |reactor: &mut Reactor,
+               apps: &mut Apps,
+               point: CGPoint,
+               role: Option<&str>,
+               hit: Option<WindowServerId>|
+     -> bool {
+        let mut changes = Changes::default();
+        let acted =
+            reactor.handle_title_bar_double_click_with_hit_test(&mut changes, point, role, |_| hit);
+        reactor.finish(changes, None, None);
+        apps.simulate_until_quiet(reactor);
+        acted
+    };
+
+    // Below the 40 pt title band -> ignored.
+    assert!(!run(
+        &mut reactor,
+        &mut apps,
+        CGPoint::new(f1.origin.x + 20.0, f1.origin.y + 41.0),
+        Some("AXToolbar"),
+        Some(s1),
+    ));
+
+    // All 11 interactive roles -> ignored.
+    for skip_role in [
+        "AXButton",
+        "AXTextField",
+        "AXRadioButton",
+        "AXTab",
+        "AXMenuButton",
+        "AXCheckBox",
+        "AXPopUpButton",
+        "AXComboBox",
+        "AXSearchField",
+        "AXTextArea",
+        "AXLink",
+    ] {
+        assert!(
+            !run(
+                &mut reactor,
+                &mut apps,
+                CGPoint::new(f1.origin.x + 20.0, f1.origin.y + 15.0),
+                Some(skip_role),
+                Some(s1),
+            ),
+            "role {skip_role} must not trigger title-bar maximize"
+        );
+    }
+
+    // Setting off -> ignored.
+    reactor.config.settings.maximize_on_title_bar_double_click = false;
+    assert!(!run(
+        &mut reactor,
+        &mut apps,
+        CGPoint::new(f1.origin.x + 20.0, f1.origin.y + 15.0),
+        None,
+        Some(s1),
+    ));
+    reactor.config.settings.maximize_on_title_bar_double_click = true;
+
+    // Native Mission Control active -> ignored.
+    reactor.mission_control_state = MissionControlState::Active;
+    assert!(!run(
+        &mut reactor,
+        &mut apps,
+        CGPoint::new(f1.origin.x + 20.0, f1.origin.y + 15.0),
+        None,
+        Some(s1),
+    ));
+    reactor.mission_control_state = MissionControlState::Inactive;
+
+    // Exact 40 pt boundary on unfocused tiled w1 -> focuses w1 and maximizes w1 within gaps!
+    assert!(run(
+        &mut reactor,
+        &mut apps,
+        CGPoint::new(f1.origin.x + 20.0, f1.origin.y + 40.0),
+        Some("AXToolbar"),
+        Some(s1),
+    ));
+    assert_eq!(reactor.layout_manager.layout_engine.focused_window(), Some(w1));
+    assert_eq!(
+        reactor.windows.window(w1).unwrap().frame_monotonic,
+        CGRect::new(CGPoint::new(8., 8.), CGSize::new(984., 784.))
+    );
+    assert_eq!(reactor.windows.window(w2).unwrap().frame_monotonic, f2_before);
+
+    // Double-click again -> restores w1.
+    let f1_max = reactor.windows.window(w1).unwrap().frame_monotonic;
+    assert!(run(
+        &mut reactor,
+        &mut apps,
+        CGPoint::new(f1_max.origin.x + 20.0, f1_max.origin.y + 15.0),
+        None,
+        Some(s1),
+    ));
+    assert_eq!(reactor.windows.window(w1).unwrap().frame_monotonic, f1);
+
+    // Works on floating windows too, and single-screen half/grow work via dispatch_layout_command.
+    reactor.handle_test_layout_command(LayoutCommand::SetWorkspaceFloating {
+        workspace: None,
+        floating: true,
+    });
+    apps.simulate_until_quiet(&mut reactor);
+    reactor.handle_test_layout_event(LayoutEvent::WindowFocused(space, w2));
+    reactor.handle_test_layout_command(LayoutCommand::MoveNode(Direction::Left));
+    apps.simulate_until_quiet(&mut reactor);
+    let half_w2 = reactor.windows.window(w2).unwrap().frame_monotonic;
+    assert_eq!(
+        half_w2,
+        CGRect::new(CGPoint::new(8., 8.), CGSize::new(492., 784.))
+    );
+    reactor.handle_test_layout_command(LayoutCommand::ResizeWindowGrow(
+        crate::layout_engine::ResizeOrientation::Horizontal,
+    ));
+    apps.simulate_until_quiet(&mut reactor);
+    assert_eq!(
+        reactor.windows.window(w2).unwrap().frame_monotonic,
+        CGRect::new(CGPoint::new(8., 8.), CGSize::new(522., 784.))
+    );
+
+    // Double-click floating w2 title bar -> fills screen within gaps; again -> restores.
+    let before_max = reactor.windows.window(w2).unwrap().frame_monotonic;
+    assert!(run(
+        &mut reactor,
+        &mut apps,
+        CGPoint::new(before_max.origin.x + 20.0, before_max.origin.y + 15.0),
+        None,
+        Some(s2),
+    ));
+    assert_eq!(
+        reactor.windows.window(w2).unwrap().frame_monotonic,
+        CGRect::new(CGPoint::new(8., 8.), CGSize::new(984., 784.))
+    );
+    assert!(run(
+        &mut reactor,
+        &mut apps,
+        CGPoint::new(28.0, 23.0),
+        None,
+        Some(s2),
+    ));
+    assert_eq!(reactor.windows.window(w2).unwrap().frame_monotonic, before_max);
+
+    // Native fullscreen suspended window -> ignored.
+    reactor.windows.suspend_window_to_native_fullscreen(
+        w2,
+        Some(s2),
+        Some(space),
+        SpaceId::new(99),
+        crate::model::window_store::NativeFullscreenTransition::Suspended,
+    );
+    assert!(!run(
+        &mut reactor,
+        &mut apps,
+        CGPoint::new(before_max.origin.x + 20.0, before_max.origin.y + 15.0),
+        None,
+        Some(s2),
+    ));
+
+    // Non-standard (unadmitted) window -> ignored.
+    let unstandard = WindowId::new(1, 99);
+    let s_unstandard = WindowServerId::new(9999);
+    let u_frame = CGRect::new(CGPoint::new(100., 100.), CGSize::new(300., 200.));
+    let mut u_state: crate::model::reactor::WindowState =
+        make_window_info(u_frame, Some(s_unstandard), "Dialog", None).into();
+    u_state.is_manageable = false;
+    reactor.windows.insert_window(unstandard, u_state);
+    reactor.windows.track_window_server_id(s_unstandard, unstandard);
+    assert!(!run(
+        &mut reactor,
+        &mut apps,
+        CGPoint::new(120.0, 115.0),
+        None,
+        Some(s_unstandard),
+    ));
 }

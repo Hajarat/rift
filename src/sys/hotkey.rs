@@ -1,4 +1,5 @@
-// Modified in the Hajarat/rift fork, December 2026: reasons on its allow attributes, for the lint gates.
+// Modified in the Hajarat/rift fork, December 2026: reasons on its allow attributes, for the lint gates;
+// virtual keycode and CGEventFlags conversion for posting synthetic shortcuts.
 use std::collections::HashMap as StdHashMap;
 use std::ffi::c_void;
 use std::fmt;
@@ -1061,6 +1062,35 @@ pub fn cg_keycode_to_keycode(code: u16) -> Option<KeyCode> {
     CG_KEYCODE_TABLE.get(code as usize).copied().flatten()
 }
 
+/// Virtual macOS keycode for `code`, matching `CG_KEYCODE_TABLE`.
+pub fn keycode_to_cg_keycode(code: KeyCode) -> Option<u16> {
+    if code == KeyCode::NumpadEnter {
+        return Some(0x4C);
+    }
+    CG_KEYCODE_TABLE
+        .iter()
+        .position(|entry| *entry == Some(code))
+        .and_then(|idx| u16::try_from(idx).ok())
+}
+
+/// Exact `CGEventFlags` carrying only the modifiers named in `modifiers`.
+pub fn cg_flags_for_modifiers(modifiers: Modifiers) -> CGEventFlags {
+    let mut bits = 0u64;
+    for m in MOD_FAMILIES {
+        let has_left = modifiers.contains(m.left);
+        let has_right = modifiers.contains(m.right);
+        if has_left || has_right {
+            bits |= m.mask.bits();
+            if has_left && !has_right {
+                bits |= m.left_mask;
+            } else if has_right && !has_left {
+                bits |= m.right_mask;
+            }
+        }
+    }
+    CGEventFlags::from_bits_retain(bits)
+}
+
 const fn build_cg_keycode_table() -> [Option<KeyCode>; 0x80] {
     let mut t: [Option<KeyCode>; 0x80] = [None; 0x80];
 
@@ -1572,5 +1602,25 @@ mod tests {
 
         assert!(modifiers.contains(Modifiers::ALT_RIGHT));
         assert!(!modifiers.contains(Modifiers::ALT_LEFT));
+    }
+
+    #[test]
+    fn keycode_to_cg_keycode_round_trips_every_key_code() {
+        for &key in KeyCode::ALL {
+            let raw = keycode_to_cg_keycode(key).expect("every KeyCode has a CG keycode");
+            assert_eq!(cg_keycode_to_keycode(raw), Some(key), "{key:?}");
+        }
+        assert_eq!(keycode_to_cg_keycode(KeyCode::BracketLeft), Some(0x21));
+        assert_eq!(keycode_to_cg_keycode(KeyCode::Space), Some(0x31));
+    }
+
+    #[test]
+    fn cg_flags_for_modifiers_carries_only_named_modifiers() {
+        let cmd_only = cg_flags_for_modifiers(Modifiers::META);
+        assert_eq!(cmd_only, CGEventFlags::MaskCommand);
+        let ctrl_shift =
+            cg_flags_for_modifiers(Modifiers(Modifiers::CONTROL.0 | Modifiers::SHIFT.0));
+        assert_eq!(ctrl_shift, CGEventFlags::MaskControl | CGEventFlags::MaskShift);
+        assert_eq!(cg_flags_for_modifiers(Modifiers::empty()), CGEventFlags::empty());
     }
 }

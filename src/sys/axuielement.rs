@@ -349,24 +349,24 @@ impl AXUIElement {
 
     pub fn can_resize(&self) -> Result<bool> { self.is_settable("AXSize") }
 
-    #[allow(unused, reason = "kept for debugging")]
     pub fn element_at_position(point: CGPoint) -> Option<Self> {
+        // SAFETY: `AXUIElementCreateSystemWide` takes no arguments and returns a retained handle.
+        let system_wide = unsafe { RawAXUIElement::new_system_wide() };
         let mut out_ptr: *const RawAXUIElement = std::ptr::null();
+        // SAFETY: `system_wide` is a valid system-wide AXUIElement and `out_ptr` is a valid out pointer.
         let status = unsafe {
             RawAXUIElement::copy_element_at_position(
-                &*RawAXUIElement::new_system_wide(),
+                &system_wide,
                 point.x as f32,
                 point.y as f32,
-                std::ptr::NonNull::new_unchecked(&mut out_ptr),
+                NonNull::from(&mut out_ptr),
             )
         };
-        if status == AXError::Success && !out_ptr.is_null() {
-            let retained = unsafe {
-                CFRetained::from_raw(
-                    std::ptr::NonNull::new(out_ptr as *mut RawAXUIElement)
-                        .expect("non-null AXUIElement pointer"),
-                )
-            };
+        if status == AXError::Success
+            && let Some(non_null) = NonNull::new(out_ptr.cast_mut())
+        {
+            // SAFETY: `copy_element_at_position` returned Success with a +1 retained AXUIElement.
+            let retained = unsafe { CFRetained::from_raw(non_null) };
             return Some(Self::new(retained));
         }
 

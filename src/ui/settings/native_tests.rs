@@ -70,14 +70,15 @@ fn tile(view: &NSView, title: &str) -> Option<Retained<NSButton>> {
 }
 
 /// Submit what a control shows as a click would.
-fn submit(control: &NSControl) {
+fn send_action(control: &NSControl) {
+    // SAFETY: Sending a control's configured action to its target on the main thread in tests.
     assert!(unsafe { control.sendAction_to(control.action(), control.target().as_deref()) });
 }
 
 /// Choose `index` in a native popup as a click would.
 fn choose(popup: &NSPopUpButton, index: isize) {
     popup.selectItemAtIndex(index);
-    submit(popup);
+    send_action(popup);
 }
 
 fn root_window(settings: &Settings) -> Retained<NSView> {
@@ -1634,7 +1635,7 @@ fn keyboard_controls(
     apply(pending);
     let follow = named::<NSSwitch>(&content(), "Follow the window").unwrap();
     follow.setState(1);
-    submit(&follow);
+    send_action(&follow);
     let edited = apply(pending);
     assert_eq!(
         edited.keys["Alt + D"],
@@ -2076,6 +2077,95 @@ fn interface_controls(
     document.save(&path).unwrap();
     let loaded = ConfigDocument::read(&path).unwrap().source().unwrap();
     assert_eq!(loaded.settings.ui, source.settings.ui);
+
+    // Mouse & Trackpad: overview swipe (gated on Overview enabled), title-bar double-click,
+    // and mouse buttons section.
+    source.settings.ui.mission_control.enabled = false;
+    settings.synchronize(source.clone());
+    settings.router.navigate(Category::Mouse);
+    let overview_swipe = named::<NSSwitch>(&root, "Swipe up to open the overview").unwrap();
+    assert!(
+        !overview_swipe.isEnabled(),
+        "overview swipe switch must be disabled while Overview is off"
+    );
+    source.settings.ui.mission_control.enabled = true;
+    settings.synchronize(source.clone());
+    assert!(
+        overview_swipe.isEnabled(),
+        "overview swipe switch must enable once Overview is on"
+    );
+    toggle("Swipe up to open the overview", true);
+    commit(&mut source, pending);
+    assert!(source.settings.gestures.overview_swipe);
+    toggle("Double-click a title bar for full size", true);
+    commit(&mut source, pending);
+    assert!(source.settings.maximize_on_title_bar_double_click);
+    let mut mouse_texts = Vec::new();
+    collect_texts(&root, &mut mouse_texts);
+    for expected in [
+        "Mouse buttons",
+        "Middle button",
+        "Button 4",
+        "Button 5",
+        "Fills the screen within your gaps. Double-click again to go back.",
+    ] {
+        assert!(
+            mouse_texts.iter().any(|text| text == expected),
+            "Mouse & Trackpad page missing expected text: {expected}"
+        );
+    }
+
+    // Mouse button Run command draft: partial text submits nothing; committing submits once.
+    let click_popup = named::<NSPopUpButton>(&root, "Click").unwrap();
+    let run_cmd_idx =
+        click_popup.indexOfItemWithTitle(&objc2_foundation::NSString::from_str("Run command"));
+    assert!(run_cmd_idx > 0, "Run command must be in the mouse button picker");
+    choose(&click_popup, run_cmd_idx);
+    assert!(
+        pending.try_recv().is_err(),
+        "choosing incomplete Run command must not submit an edit"
+    );
+    let param_field = named::<objc2_app_kit::NSTextField>(&root, "Parameter").unwrap();
+    change_text(&param_field, "e");
+    assert!(
+        pending.try_recv().is_err(),
+        "partial command typing must not submit an edit"
+    );
+    param_field.setStringValue(&objc2_foundation::NSString::from_str("echo ok"));
+    send_action(&param_field);
+    commit(&mut source, pending);
+    assert_eq!(
+        source.mouse_buttons.get("middle").and_then(|b| b.click.clone()),
+        Some(crate::actor::wm_controller::WmCommand::Wm(
+            crate::actor::wm_controller::WmCmd::Exec(crate::actor::wm_controller::ExecCmd::String(
+                "echo ok".into()
+            ),),
+        ))
+    );
+
+    // Updating a modifier combination refreshes an unchanged button4 press_keys parameter control.
+    source.modifier_combinations.insert("combo".into(), "Meta".into());
+    source
+        .mouse_buttons
+        .insert("button4".into(), crate::common::config::MouseButtonBinding {
+            click: Some(crate::actor::wm_controller::WmCommand::Wm(
+                crate::actor::wm_controller::WmCmd::PressKeys("combo + Space".into()),
+            )),
+            drag_left: None,
+            drag_right: None,
+        });
+    settings.synchronize(source.clone());
+    let mut before_texts = Vec::new();
+    collect_texts(&root, &mut before_texts);
+    source.modifier_combinations.insert("combo".into(), "Ctrl".into());
+    settings.synchronize(source.clone());
+    let mut after_texts = Vec::new();
+    collect_texts(&root, &mut after_texts);
+    assert_ne!(
+        before_texts, after_texts,
+        "changing modifier_combinations must rebuild unchanged press_keys mouse button recorder"
+    );
+
     settings.synchronize(original);
     settings.router.navigate(Category::General);
 }
@@ -2255,6 +2345,7 @@ fn source() -> ConfigSource {
         settings: crate::common::config::Config::default().settings,
         keys: Default::default(),
         binding_modes: Default::default(),
+        mouse_buttons: Default::default(),
         virtual_workspaces: Default::default(),
         modifier_combinations: Default::default(),
     }

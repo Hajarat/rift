@@ -1,11 +1,11 @@
 #!/bin/bash
-# Links this folder's files to where Rift and Hammerspoon look for them, and builds
-# the Swift helper. Safe to run again. Anything in the way is moved to a backup folder.
+# Links this folder's files to where Rift looks for them.
+# Safe to run again. Anything in the way is moved to a backup folder.
 # It does not install or restart any app.
 set -euo pipefail
 installer=$(perl -MCwd=abs_path -e 'print(abs_path(shift) // die $!)' -- "$0")
 here=${installer%/*}
-backup="$HOME/.local/state/rift-setup/backup-$(date +%Y%m%d-%H%M%S)"
+backup="$HOME/.local/state/rift-setup/backup-$(date +%Y%m%d-%H%M%S)-$$" # one per run
 
 link() { # link <file in setup/> <where the app looks>
   local from="$here/$1" to="$2"
@@ -24,94 +24,89 @@ link() { # link <file in setup/> <where the app looks>
   echo "linked $to"
 }
 
-build() { # build <name>: compiled next to the link, only when the source has changed
-  local dir="$HOME/.hammerspoon/$1" src="$here/hammerspoon/$1/$1.swift" sum
-  sum=$(shasum -a 256 "$src" | cut -d' ' -f1)
-  [ -x "$dir/$1" ] && [ "$(cat "$dir/.built-from" 2>/dev/null || true)" = "$sum" ] && return
-  if [ -e "$dir/$1" ]; then
-    mkdir -p "$backup/hammerspoon/$1"
-    cp -p "$dir/$1" "$backup/hammerspoon/$1/$1"
-  fi
-  swiftc -O "$src" -o "$dir/$1.new"
-  mv -f "$dir/$1.new" "$dir/$1"
-  echo "$sum" > "$dir/.built-from"
-  echo "built $dir/$1"
+installed_from_here() { # installed_from_here <link> <former path under setup/>
+  # The installer writes links as <setup folder>/<path>, so the first hop that ends in <path> names
+  # the folder that installed it. Only that folder is compared: another setup whose files happen to
+  # lead here, or whose folders are reached from here, keeps its own links.
+  perl -e '
+    my ($link, $rel, $setup) = @ARGV;
+    my @here = stat $setup or exit 1;
+    for (1 .. 40) {
+      my $to = readlink($link) // exit 1;
+      $to = ($link =~ s{[^/]*\z}{}r) . $to unless $to =~ m{^/};
+      if ($to =~ s{/\Q$rel\E\z}{}) {
+        my @there = stat $to or exit 1;
+        exit($here[0] == $there[0] && $here[1] == $there[1] ? 0 : 1);
+      }
+      $link = $to;
+    }
+    exit 1;
+  ' -- "$1" "$2" "$here"
 }
 
-in_this_repo() {
-  # Keep link bytes out of shell command substitution (it drops trailing newlines).
-  # Follow links even at the leaf: the old target itself can already be gone.
-  perl -MErrno=ENOENT -e '
-    my ($root, $link) = @ARGV;
-    my @repo = stat($root) or exit 1;
-    if ($link =~ m{^/}) { chdir "/" or exit 1 }
-    my @parts = split m{/}, $link;
-    my $hops = 0;
-    while (@parts) {
-      my $part = shift @parts;
-      next if $part eq "" || $part eq ".";
-      unless (lstat $part) {
-        # Only a plain missing suffix has a known containing directory.
-        exit 1 unless $! == ENOENT;
-        exit 1 if grep { $_ eq ".." } @parts;
-        last;
-      }
-      if (-l _) {
-        exit 1 if ++$hops > 40;
-        my $to = readlink($part) // exit 1;
-        if ($to =~ m{^/}) { chdir "/" or exit 1 }
-        unshift @parts, split m{/}, $to;
-      } elsif (-d _) {
-        chdir $part or exit 1;
-      } else {
-        exit 1 if @parts;
-      }
-    }
-    while (1) {
-      my @dir = stat(".") or exit 1;
-      exit 0 if $dir[0] == $repo[0] && $dir[1] == $repo[1];
-      chdir ".." or exit 1;
-      my @parent = stat(".") or exit 1;
-      exit 1 if $dir[0] == $parent[0] && $dir[1] == $parent[1];
-    }
-  ' -- "$here/.." "$1"
+remove_old_link() { # remove_old_link <installed link> <former path under setup/>
+  if [ -L "$1" ] && installed_from_here "$1" "$2"; then
+    rm -f "$1"
+    echo "removed old link $1"
+  fi
 }
 
-for f in config.toml mouse.sh; do link "rift/$f" "$HOME/.config/rift/$f"; done
-# Rift draws the border itself now. Remove the old link only if it is ours.
-old="$HOME/.config/borders/bordersrc"
-if [ -L "$old" ] && in_this_repo "$old"; then
-  rm -f "$old"
-  echo "removed old link $old"
-fi
-# Rift draws the dictation glow itself now: remove the old script's link and the mic helper,
-# but only what this checkout put there.
-old="$HOME/.hammerspoon/dictation-glow.lua"
-if [ -L "$old" ] && in_this_repo "$old"; then
-  rm -f "$old"
-  echo "removed old link $old"
-fi
-old="$HOME/.hammerspoon/miclevel"
-if [ -L "$old/miclevel.swift" ] && in_this_repo "$old/miclevel.swift"; then
-  rm -f "$old/miclevel.swift" "$old/miclevel" "$old/miclevel.new" "$old/.built-from"
-  rmdir "$old" 2>/dev/null || true
-  echo "removed old helper $old"
-fi
-# Rift does these jobs itself now.
-for old in "$HOME/.config/rift/other-screen.sh" "$HOME/.hammerspoon/open-here.lua" \
-  "$HOME/.hammerspoon/rift-fit.lua" "$HOME/.hammerspoon/desktop-merge.lua"; do
-  if [ -L "$old" ] && in_this_repo "$old"; then
-    rm -f "$old"
-    echo "removed old link $old"
+is_stamp() { [ -f "$1" ] && [ ! -L "$1" ] && grep -Eq '^[0-9a-f]{64}$' "$1"; }
+
+built_with_stamp() { # built_with_stamp <binary> <stamp>
+  # The old installer put the binary in place and wrote the stamp straight after. Replacing or editing
+  # the binary moves its change time past the stamp, also with cp -p, mv or touch, which keep or set
+  # only the modification time. A stamp touched later no longer follows the binary closely.
+  perl -MTime::HiRes=lstat -e '
+    my @bin = lstat $ARGV[0] or exit 1;
+    -f _ or exit 1;
+    my @stamp = lstat $ARGV[1] or exit 1;
+    my $gap = $stamp[9] - $bin[10];
+    exit($gap >= 0 && $gap <= 5 ? 0 : 1);
+  ' -- "$1" "$2"
+}
+
+remove_old_helper() { # remove_old_helper <miclevel|trackswipe>
+  local dir="$HOME/.hammerspoon/$1" rel="hammerspoon/$1"
+  local link="$dir/$1.swift" bin="$dir/$1" stamp="$dir/.built-from"
+  [ -L "$link" ] && installed_from_here "$link" "$rel/$1.swift" || return 0
+  if [ -L "$dir" ]; then
+    echo "kept $dir: it is a link to another folder. Delete the old helper there yourself if you don't need it"
+    return
   fi
-done
-for f in "$here"/hammerspoon/*.lua; do link "hammerspoon/${f##*/}" "$HOME/.hammerspoon/${f##*/}"; done
-for h in trackswipe; do
-  link "hammerspoon/$h/$h.swift" "$HOME/.hammerspoon/$h/$h.swift"
-  build "$h"
-done
+  if is_stamp "$stamp" && built_with_stamp "$bin" "$stamp"; then
+    mkdir -p "$backup/$rel"
+    mv "$bin" "$backup/$rel/"
+  fi
+  # Also reached when an earlier run stopped right after moving the binary.
+  if is_stamp "$stamp" && [ ! -e "$bin" ] && [ ! -L "$bin" ]; then
+    mkdir -p "$backup/$rel"
+    mv "$stamp" "$backup/$rel/"
+  fi
+  # The link is what proves the rest is ours, so it goes last.
+  rm -f "$link"
+  if rmdir "$dir" 2>/dev/null; then
+    echo "removed old helper $dir"
+  else
+    echo "kept $dir: it holds files this script can't tell it made. Delete them yourself if you don't need them"
+  fi
+}
+
+link "rift/config.toml" "$HOME/.config/rift/config.toml"
+# Rift does all of these jobs itself now.
+# Remove each old link and built helper only when this checkout put it there.
+remove_old_link "$HOME/.config/borders/bordersrc" "borders/bordersrc"
+remove_old_link "$HOME/.config/rift/mouse.sh" "rift/mouse.sh"
+remove_old_link "$HOME/.config/rift/other-screen.sh" "rift/other-screen.sh"
+remove_old_link "$HOME/.hammerspoon/dictation-glow.lua" "hammerspoon/dictation-glow.lua"
+remove_old_link "$HOME/.hammerspoon/trackpad-swipe.lua" "hammerspoon/trackpad-swipe.lua"
+remove_old_link "$HOME/.hammerspoon/open-here.lua" "hammerspoon/open-here.lua"
+remove_old_link "$HOME/.hammerspoon/rift-fit.lua" "hammerspoon/rift-fit.lua"
+remove_old_link "$HOME/.hammerspoon/desktop-merge.lua" "hammerspoon/desktop-merge.lua"
+remove_old_link "$HOME/.hammerspoon/init.lua" "hammerspoon/init.lua"
+remove_old_helper miclevel
+remove_old_helper trackswipe
 
 [ -d "$backup" ] && echo "previous files kept in $backup"
-[ -d /Applications/Hammerspoon.app ] || echo "note: Hammerspoon is not installed"
 [ -x "$HOME/.local/bin/rift-cli" ] || echo "note: rift-cli is missing. Take it from the same rift-fork-arm64 artifact as your Rift.app (fork-build workflow) and put it at ~/.local/bin/rift-cli"
-echo "done. Reload Hammerspoon to pick up script changes; Rift reloads its config by itself."
+echo "done. Rift reloads its config by itself."

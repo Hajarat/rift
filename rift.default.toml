@@ -28,6 +28,8 @@ animation_easing = "ease_in_out"
 focus_follows_mouse = true
 mouse_follows_focus = true
 mouse_hides_on_focus = true
+# Double-click a window's title bar to fill the screen within gaps (again to restore).
+maximize_on_title_bar_double_click = false
 # Treat displays stacked in macOS as a horizontal mouse crossing chain when
 # they are physically side-by-side. At a left/right edge, the cursor enters
 # the logical neighbor at the same vertical offset, if that point exists.
@@ -296,6 +298,8 @@ spacing = 0.0
 [settings.gestures]
 # Enable horizontal swipes to switch virtual workspaces
 enabled = false
+# Swipe up to open the overview and down to close it (uses the `fingers` count below)
+overview_swipe = false
 # If true, Rift consumes horizontal swipes handled by its trackpad gesture handlers
 # so macOS and the foreground app do not also handle them
 consume_dock_swipe = true
@@ -486,6 +490,18 @@ app_rules = []
 [modifier_combinations]
 comb1 = "Alt + Shift"
 
+# Extra mouse buttons (`middle`, `button4` to `button32`).
+# Each button supports optional `click`, `drag_left`, and `drag_right` actions using the same commands as `[keys]`.
+# A button with an action stops doing its usual job in every app; empty button tables are invalid.
+# Example:
+# [mouse_buttons.middle]
+# click = "show_mission_control_all"
+# [mouse_buttons.button4]
+# click = { press_keys = "Meta + BracketLeft" }
+# drag_left = "prev_workspace"
+# drag_right = "next_workspace"
+[mouse_buttons]
+
 [keys]
 # Key binding syntax
 # - Use quotes around the key: "Alt + Shift + H"
@@ -534,6 +550,7 @@ comb1 = "Alt + Shift"
 # - resize_window_shrink = "horizontal"|"vertical"|"smart"
 # - resize_window_by = { amount = 0.05 }
 # - exec = "command" | exec = ["cmd", "arg1", "..."]
+# - press_keys = "Meta + BracketLeft" (posts one shortcut to the login session; modifier-only values are invalid)
 # - focus_display = "left"|"right"|"up"|"down"|"next"|N|"<display_uuid>"
 # - move_mouse_to_display = "left"|"right"|"up"|"down"|"next"|N|"<display_uuid>"
 # - move_window_to_display = { selector = "left"|"right"|"up"|"down"|"next"|N|"<display_uuid>", follow = true|false, window_id = 123 }

@@ -1,6 +1,7 @@
 // Modified in the Hajarat/rift fork, December 2026: the About page loses the update check,
 // the upstream links and the sponsor credit; the Licenses page is added.
-// Also three layouts (bsp, master_stack, scrolling) and a workspace floating flag.
+// Also three layouts (bsp, master_stack, scrolling), a workspace floating flag,
+// overview swipe with its macOS note, and mouse buttons.
 use cgs::app::Application;
 use cgs::controls::{
     Button, ChipEdit, LayoutPreview, NumberField, Popup, PreviewAnimation, PreviewWindow,
@@ -722,12 +723,14 @@ fn input(ui: Ui, model: &Rc<Model>) -> Page {
     let mut page = SettingsPage::new(&ui, "");
     let section = f.schema_section("Focus", "pointer", |s| &s.settings, |s| &mut s.settings);
     page = page.section(section);
+    page = page.section(title_bar_double_click_section(&ui, &mut f, model));
     let section = f.schema_section(
         "Workspace swipes",
         "main",
         |s| &s.settings.gestures,
         |s| &mut s.settings.gestures,
     );
+    let section = add_overview_swipe_rows(&ui, &mut f, model, section);
     let tuning = f.schema_section(
         "",
         "advanced",
@@ -781,6 +784,7 @@ fn input(ui: Ui, model: &Rc<Model>) -> Page {
     }
 
     page = page.section(section);
+    page = page.section(mouse_buttons_section(&ui, &mut f, model));
 
     let section = Section::new(&ui, "Pointer movement").row(f.popup(
         "Horizontal pointer warp",
@@ -948,4 +952,161 @@ fn focus_suspend(f: &mut FormBuilder) -> Section {
         .row(SettingsRow::new(&ui, "Modifiers only", modifier_recorder))
         .content(clear)
         .footer(message)
+}
+
+fn macos_conflict_note(
+    ui: &Ui,
+    f: &mut FormBuilder,
+    model: &Rc<Model>,
+    text: &str,
+    button_label: &str,
+    url: &'static str,
+    show: impl Fn(&ConfigSource) -> bool + 'static,
+) -> Rc<HStack> {
+    let note_text = Caption::new(ui, text);
+    let open = Button::new(ui, button_label).on_click(move || {
+        Application::open(url);
+    });
+    let note = Rc::new(HStack::new(ui).spacing(8.0).push(note_text).push(open));
+    let refresh_note: Rc<dyn Fn(&HStack, &ConfigSource)> = Rc::new(move |note, source| {
+        note.set_hidden(!show(source));
+    });
+    {
+        let refresh = refresh_note.clone();
+        f.sync(&note, move |note, source| refresh(note, source));
+    }
+    {
+        let weak_model = Rc::downgrade(model);
+        let refresh = refresh_note;
+        f.on_live_refresh(&note, move |note| {
+            if let Some(model) = weak_model.upgrade() {
+                refresh(note, &model.source.borrow());
+            }
+        });
+    }
+    note
+}
+
+fn title_bar_double_click_section(ui: &Ui, f: &mut FormBuilder, model: &Rc<Model>) -> Section {
+    use crate::sys::macos_defaults;
+
+    let mut row = f
+        .switch(
+            "Double-click a title bar for full size",
+            |s| s.settings.maximize_on_title_bar_double_click,
+            |s, v| s.settings.maximize_on_title_bar_double_click = v,
+        )
+        .description("Fills the screen within your gaps. Double-click again to go back.");
+    if let Some(field) = crate::common::config::Settings::fields()
+        .iter()
+        .find(|field| field.key == "maximize_on_title_bar_double_click")
+    {
+        row = f.schema_metadata(row, field, |s| &s.settings);
+    }
+
+    let note = macos_conflict_note(
+        ui,
+        f,
+        model,
+        "macOS also does something when you double-click a title bar. \
+         Set it to Do Nothing so they don’t compete.",
+        "Open Desktop & Dock…",
+        macos_defaults::DESKTOP_SETTINGS_URL,
+        |source| {
+            source.settings.maximize_on_title_bar_double_click
+                && macos_defaults::title_bar_double_click_conflicts()
+        },
+    );
+
+    Section::new(ui, "Title bar").row(row).content(note)
+}
+
+fn add_overview_swipe_rows(
+    ui: &Ui,
+    f: &mut FormBuilder,
+    model: &Rc<Model>,
+    section: Section,
+) -> Section {
+    use crate::sys::macos_defaults;
+
+    let mut row = f.switch(
+        "Swipe up to open the overview",
+        |s| s.settings.gestures.overview_swipe,
+        |s, v| s.settings.gestures.overview_swipe = v,
+    );
+    if let Some(field) =
+        GestureSettings::fields().iter().find(|field| field.key == "overview_swipe")
+    {
+        row = f.schema_metadata(row, field, |s| &s.settings.gestures);
+    }
+    f.enabled(&row, |s| s.settings.ui.mission_control.enabled);
+    let off_hint = Rc::new(Caption::new(
+        ui,
+        "Turn on the overview first, in Settings › Overview.",
+    ));
+    f.sync_when(
+        &off_hint,
+        |s| s.settings.ui.mission_control.enabled,
+        |hint, enabled| hint.set_hidden(*enabled),
+    );
+
+    let note = macos_conflict_note(
+        ui,
+        f,
+        model,
+        "macOS also opens Mission Control on this swipe. Turn that off so only one of them opens.",
+        "Open Trackpad…",
+        macos_defaults::TRACKPAD_SETTINGS_URL,
+        |source| {
+            source.settings.ui.mission_control.enabled
+                && source.settings.gestures.overview_swipe
+                && macos_defaults::trackpad_vertical_swipe_conflicts(
+                    source.settings.gestures.fingers,
+                )
+        },
+    );
+
+    section.row(row).content(off_hint).content(note)
+}
+
+fn mouse_buttons_section(ui: &Ui, f: &mut FormBuilder, model: &Rc<Model>) -> Section {
+    type SlotFn =
+        fn(&mut MouseButtonBinding) -> &mut Option<crate::actor::wm_controller::WmCommand>;
+    const CLICK: (&str, SlotFn) = ("Click", |b| &mut b.click);
+    const ALL_SLOTS: [(&str, SlotFn); 3] = [
+        CLICK,
+        ("Hold, move left", |b| &mut b.drag_left),
+        ("Hold, move right", |b| &mut b.drag_right),
+    ];
+
+    let mut section = Section::new(ui, "Mouse buttons");
+    for (title, key, slots) in [
+        ("Middle button", "middle", &[CLICK][..]),
+        ("Button 4", "button4", &ALL_SLOTS[..]),
+        ("Button 5", "button5", &ALL_SLOTS[..]),
+    ] {
+        section = section.content(SubsectionTitle::new(ui, title));
+        for &(label, slot) in slots {
+            section = section.row(super::commands::mouse_button_slot(
+                f,
+                model,
+                label,
+                move |s| s.mouse_buttons.get(key).cloned().and_then(|mut b| slot(&mut b).clone()),
+                move |s, value| {
+                    let entry = s.mouse_buttons.entry(key.to_string()).or_default();
+                    *slot(entry) = value;
+                    if entry.is_empty() {
+                        s.mouse_buttons.remove(key);
+                    }
+                },
+            ));
+        }
+    }
+
+    section.footer(Caption::new(
+        ui,
+        "A button with an action stops doing its usual job in every app. \
+         Browsers use the middle button to open and close tabs. \
+         Buttons 6 and up can be set in the config file.",
+    ))
 }

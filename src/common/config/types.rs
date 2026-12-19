@@ -1,6 +1,6 @@
 // Modified in the Hajarat/rift fork, December 2026: reasons on its allow attributes, for the lint gates.
-// Also three layouts (bsp, master_stack, scrolling) and a workspace floating flag.
-// Also new apps on the focused display, and merging desktops when a screen is unplugged.
+// Also three layouts (bsp, master_stack, scrolling), a workspace floating flag, overview_swipe,
+// [mouse_buttons], new apps on the focused display, and merging desktops when a screen is unplugged.
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -590,6 +590,55 @@ impl VirtualWorkspaceSettings {
     }
 }
 
+/// Actions bound to one extra mouse button (`middle`, `button4`..=`button32`).
+#[derive(Serialize, Deserialize, Debug, PartialEq, Clone, Default)]
+#[serde(deny_unknown_fields)]
+pub struct MouseButtonBinding {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub click: Option<WmCommand>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drag_left: Option<WmCommand>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drag_right: Option<WmCommand>,
+}
+
+impl MouseButtonBinding {
+    pub fn is_empty(&self) -> bool {
+        self.click.is_none() && self.drag_left.is_none() && self.drag_right.is_none()
+    }
+
+    pub fn commands(&self) -> impl Iterator<Item = (&'static str, &WmCommand)> {
+        [
+            ("click", self.click.as_ref()),
+            ("drag_left", self.drag_left.as_ref()),
+            ("drag_right", self.drag_right.as_ref()),
+        ]
+        .into_iter()
+        .filter_map(|(slot, cmd)| cmd.map(|cmd| (slot, cmd)))
+    }
+
+    pub fn commands_mut(&mut self) -> impl Iterator<Item = &mut WmCommand> {
+        [&mut self.click, &mut self.drag_left, &mut self.drag_right]
+            .into_iter()
+            .flatten()
+    }
+}
+
+/// Maps a config button name (`middle`, `button4`..=`button32`) to macOS's
+/// `CGEventField::MouseEventButtonNumber` (`2`..=`31`).
+pub fn mouse_button_number(name: &str) -> Option<i64> {
+    if name == "middle" {
+        return Some(2);
+    }
+    let rest = name.strip_prefix("button")?;
+    let number: u8 = rest.parse().ok()?;
+    if (4..=32).contains(&number) && format!("button{number}") == name {
+        Some(i64::from(number - 1))
+    } else {
+        None
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct ConfigSource {
@@ -604,6 +653,8 @@ pub struct ConfigSource {
     /// e.g., "comb1" = "Alt + Shift" allows using "comb1 + C" in keys
     #[serde(default)]
     pub modifier_combinations: std::collections::BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub mouse_buttons: std::collections::BTreeMap<String, MouseButtonBinding>,
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -612,6 +663,8 @@ pub struct Config {
     pub keys: Vec<(Hotkey, WmCommand)>,
     #[serde(default)]
     pub binding_mode_specs: BindingModeSpecs,
+    #[serde(default)]
+    pub mouse_buttons: std::collections::BTreeMap<String, MouseButtonBinding>,
     pub virtual_workspaces: VirtualWorkspaceSettings,
 }
 
@@ -758,6 +811,16 @@ pub struct Settings {
         aliases = "configuration file automatic reload toml"
     )]
     pub hot_reload: bool,
+
+    /// Maximize a window within gaps when its title bar is double-clicked.
+    #[serde(default)]
+    #[setting(
+        label = "Double-click a title bar for full size",
+        group = "title_bar",
+        custom,
+        aliases = "title bar maximize fullscreen double click full size"
+    )]
+    pub maximize_on_title_bar_double_click: bool,
 
     // A config file can give the settings as an array, so new ones go last.
     /// Apps often reopen where they were last closed. With several screens, their first windows
@@ -1056,12 +1119,22 @@ pub struct GestureSettings {
     #[serde(default)]
     #[setting(label = "Haptic pattern", group = "advanced", choices)]
     pub haptic_pattern: HapticPattern,
+    /// Swipe up to open the overview and down to close it (uses the same finger count).
+    #[serde(default)]
+    #[setting(
+        label = "Swipe up to open the overview",
+        group = "main",
+        custom,
+        aliases = "overview mission control vertical trackpad swipe"
+    )]
+    pub overview_swipe: bool,
 }
 
 impl Default for GestureSettings {
     fn default() -> Self {
         Self {
             enabled: false,
+            overview_swipe: false,
             consume_dock_swipe: true,
             invert_horizontal_swipe: false,
             swipe_vertical_tolerance: default_swipe_vertical_tolerance(),
@@ -2019,7 +2092,9 @@ impl Settings {
             ));
         }
 
-        if self.gestures.swipe_vertical_tolerance < 0.0 {
+        if !self.gestures.swipe_vertical_tolerance.is_finite()
+            || self.gestures.swipe_vertical_tolerance < 0.0
+        {
             issues.push(format!(
                 "gestures.swipe_vertical_tolerance must be non-negative, got {}",
                 self.gestures.swipe_vertical_tolerance
@@ -2103,7 +2178,7 @@ impl ScrollingLayoutSettings {
             );
         }
 
-        if self.gestures.vertical_tolerance < 0.0 {
+        if !self.gestures.vertical_tolerance.is_finite() || self.gestures.vertical_tolerance < 0.0 {
             issues.push(format!(
                 "layout.scrolling.gestures.vertical_tolerance must be non-negative, got {}",
                 self.gestures.vertical_tolerance
@@ -2146,7 +2221,7 @@ impl StackSettings {
     pub fn validate(&self) -> Vec<String> {
         let mut issues = Vec::new();
 
-        if self.stack_offset < 0.0 {
+        if !self.stack_offset.is_finite() || self.stack_offset < 0.0 {
             issues.push(format!(
                 "stack_offset must be non-negative, got {}",
                 self.stack_offset
@@ -2229,8 +2304,10 @@ impl OuterGaps {
             ("right", self.right),
         ]
         .into_iter()
-        .filter(|(_, value)| *value < 0.0)
-        .map(|(name, value)| format!("outer.{name} gap must be non-negative, got {value}"))
+        .filter(|(_, value)| !value.is_finite() || *value < 0.0)
+        .map(|(name, value)| {
+            format!("outer.{name} gap must be finite and non-negative, got {value}")
+        })
         .collect()
     }
 }
@@ -2239,8 +2316,10 @@ impl InnerGaps {
     pub fn validate(&self) -> Vec<String> {
         [("horizontal", self.horizontal), ("vertical", self.vertical)]
             .into_iter()
-            .filter(|(_, value)| *value < 0.0)
-            .map(|(name, value)| format!("inner.{name} gap must be non-negative, got {value}"))
+            .filter(|(_, value)| !value.is_finite() || *value < 0.0)
+            .map(|(name, value)| {
+                format!("inner.{name} gap must be finite and non-negative, got {value}")
+            })
             .collect()
     }
 }
@@ -2505,6 +2584,7 @@ impl ConfigSource {
             .keys
             .values_mut()
             .chain(self.binding_modes.values_mut().flat_map(|map| map.values_mut()))
+            .chain(self.mouse_buttons.values_mut().flat_map(MouseButtonBinding::commands_mut))
         {
             rewrite(command, old, target);
         }
