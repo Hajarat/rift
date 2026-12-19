@@ -1,3 +1,4 @@
+// Modified in the Hajarat/rift fork, December 2026: follow a window moved to another display.
 //! The multi-field command forms bind native controls to typed argument values.
 use std::num::NonZeroU32;
 use std::path::PathBuf;
@@ -331,14 +332,16 @@ pub(super) fn editor(
                     reactor(R::CloseWindow { window_server_id })
                 })
             }
-            R::MoveWindowToDisplay { selector, window_id } => {
-                let mut form = Form::new((selector.clone(), *window_id));
-                form.display(model, |(selector, _)| selector);
-                form.system_window(|(_, id)| id);
-                form.finish(ui, draft, set, error, |(selector, window_id)| {
+            R::MoveWindowToDisplay { selector, window_id, follow } => {
+                let mut form = Form::new((selector.clone(), *follow, *window_id));
+                form.display(model, |(selector, _, _)| selector);
+                form.boolean("Follow the window", |(_, follow, _)| follow);
+                form.system_window(|(_, _, id)| id);
+                form.finish(ui, draft, set, error, |(selector, follow, window_id)| {
                     reactor(R::MoveWindowToDisplay {
                         selector: selector.clone(),
                         window_id: *window_id,
+                        follow: *follow,
                     })
                 })
             }

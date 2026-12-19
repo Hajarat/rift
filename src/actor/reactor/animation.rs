@@ -2634,6 +2634,7 @@ mod tests {
                         DisplaySelector::Direction(rift_protocol::Direction::Down)
                     },
                     window_id: Some(1),
+                    follow: false,
                 },
             )));
             let queued: Vec<_> = receiver.commands.try_iter().collect();

@@ -1,5 +1,6 @@
 // Modified in the Hajarat/rift fork, December 2026: reasons on its allow attributes, for the lint gates.
 // Also three layouts (bsp, master_stack, scrolling) and a workspace floating flag.
+// Also new apps on the focused display.
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -712,6 +713,15 @@ pub struct Settings {
         aliases = "auto switch workspace activation follow focus"
     )]
     pub auto_switch_workspace_on_activation: bool,
+    /// Apps often reopen where they were last closed. With several screens, their first windows
+    /// move to the one you're using instead.
+    #[serde(default = "yes")]
+    #[setting(
+        label = "Open new apps on the screen you’re using",
+        group = "general",
+        aliases = "launch display monitor focused new window"
+    )]
+    pub open_apps_on_focused_display: bool,
     /// Apps that should not trigger automatic workspace switching when activated.
     /// List of bundle identifiers (e.g., "com.apple.Spotlight") that often
     /// inappropriately steal focus and shouldn't cause workspace switches.

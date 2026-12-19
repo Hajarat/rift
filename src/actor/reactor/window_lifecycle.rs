@@ -1,3 +1,4 @@
+// Modified in the Hajarat/rift fork, December 2026: note the first windows of a starting app.
 use tracing::{debug, warn};
 
 use super::{Changes, Presentation, Reactor, RefocusState, utils};
@@ -30,7 +31,10 @@ impl Reactor {
             },
             reapply,
         ) {
-            Ok(Some(AppRuleResult::Managed(effects))) => Some(effects),
+            Ok(Some(AppRuleResult::Managed(effects))) => {
+                self.window_opened(changes, wid, effects);
+                Some(effects)
+            }
             Ok(Some(AppRuleResult::Rejected(_))) => {
                 self.reconcile_window_membership(changes, wid, None);
                 None

@@ -1,4 +1,5 @@
 // Modified in the Hajarat/rift fork, December 2026: three layouts (bsp, master_stack, scrolling) and a workspace floating flag.
+// Also the next display for the pointer, whether or not its desktop is tiled.
 use tracing::{info, warn};
 
 use super::super::*;
@@ -340,11 +341,18 @@ impl Reactor {
         selector: DisplaySelector,
         move_mouse: bool,
     ) {
-        let Some(screen) = self.screen_for_selector(&selector, None) else {
+        // The pointer alone can also go to a display with a full-screen app or tiling off.
+        let pointer_next = move_mouse && selector == DisplaySelector::Next;
+        let screen = if pointer_next {
+            self.focused_screen().and_then(|origin| self.next_screen(origin, |_| true))
+        } else {
+            self.screen_for_selector(&selector, None)
+        };
+        let Some(screen) = screen else {
             return;
         };
         let center = screen.frame.mid();
-        let space = screen.space;
+        let space = screen.space.filter(|&space| !pointer_next || self.is_space_active(space));
         let mut warp = center;
         if let Some(space) = space {
             if !self.is_space_active(space) {

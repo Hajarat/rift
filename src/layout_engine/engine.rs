@@ -1,5 +1,6 @@
 // Modified in the Hajarat/rift fork, December 2026: reasons on its allow attributes, for the lint gates.
 // Also three layouts (bsp, master_stack, scrolling) and a workspace floating flag.
+// Also moving a window to another display without focusing it.
 use std::sync::Arc;
 
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
@@ -3972,6 +3973,7 @@ impl LayoutEngine {
         target_space: SpaceId,
         target_screen_size: CGSize,
         window_id: WindowId,
+        focus: bool,
     ) -> EventResponse {
         let Some(source_workspace_id) =
             self.workspaces.workspace_for_window(window_store, source_space, window_id)
@@ -3999,7 +4001,7 @@ impl LayoutEngine {
             return EventResponse::default();
         }
 
-        if !window_store.can_place_window(window_id) {
+        if !focus || !window_store.can_place_window(window_id) {
             return EventResponse {
                 changed: true,
                 ..EventResponse::default()

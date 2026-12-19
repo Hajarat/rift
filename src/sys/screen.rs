@@ -1,6 +1,6 @@
 // Modified in the Hajarat/rift fork, December 2026: reasons on its allow attributes, for the lint
 // gates; the unused diagnostic helpers removed; AppKit's visible frame when macOS lacks a function
-// that places the menu bar or the Dock.
+// that places the menu bar or the Dock; a test stand-in for the active display.
 use std::cmp::Ordering;
 use std::mem::MaybeUninit;
 use std::ptr::NonNull;
@@ -658,6 +658,12 @@ pub fn get_active_space_number() -> Option<SpaceId> {
     active_menu_bar_display_uuid().and_then(|uuid| current_space_for_display_uuid(&uuid))
 }
 
+#[cfg(test)]
+pub fn active_menu_bar_display_uuid() -> Option<String> {
+    TEST_ACTIVE_DISPLAY.with(|display| display.borrow().clone())
+}
+
+#[cfg(not(test))]
 pub fn active_menu_bar_display_uuid() -> Option<String> {
     Some(
         unsafe {

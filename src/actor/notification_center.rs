@@ -1,5 +1,5 @@
 // Modified in the Hajarat/rift fork, December 2026: a quit request is a clean shutdown for the
-// crash guard.
+// crash guard; forward the announcement of an app's start.
 //! This actor manages the global notification queue, which tells us when an
 //! application is launched or focused or the screen state changes.
 
@@ -66,6 +66,18 @@ define_class! {
         fn recv_app_event(&self, notif: &NSNotification) {
             trace!("{notif:#?}");
             self.handle_app_event(notif);
+        }
+
+        #[unsafe(method(recvAppStarting:))]
+        fn recv_app_starting(&self, notif: &NSNotification) {
+            trace!("{notif:#?}");
+            // The process may not exist yet, in which case the pid is -1.
+            if let Some(app) = self.running_application(notif) {
+                self.send_event(WmEvent::AppStarting {
+                    pid: Some(app.pid()).filter(|&pid| pid > 0),
+                    bundle_id: app.bundle_id().as_deref().map(ToString::to_string),
+                });
+            }
         }
 
         #[unsafe(method(recvWillTerminate:))]
@@ -387,6 +399,12 @@ impl NotificationCenter {
             register_unsafe(
                 sel!(recvSleepEvent:),
                 NSWorkspaceWillSleepNotification,
+                workspace_center,
+                workspace,
+            );
+            register_unsafe(
+                sel!(recvAppStarting:),
+                NSWorkspaceWillLaunchApplicationNotification,
                 workspace_center,
                 workspace,
             );

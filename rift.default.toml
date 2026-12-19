@@ -43,6 +43,13 @@ mouse_hides_on_focus = true
 # Disable this to keep the current workspace when focus changes.
 auto_switch_workspace_on_activation = true
 
+# Open an app's first windows on the display you're using when it starts, or when you bring it
+# to the front without a window. Many apps reopen where they were last closed.
+# App rules that name a workspace, and windows opened later, are left alone. Nothing happens in
+# the first three minutes after the Mac starts, or with global workspaces, which open windows on
+# the pointer's display.
+open_apps_on_focused_display = true
+
 # Prevent certain apps from stealing focus/causing workspace switches
 # Provide bundle identifiers (e.g., "com.apple.Spotlight")
 # Examples:
@@ -520,11 +527,13 @@ comb1 = "Alt + Shift"
 # - resize_window_shrink = "horizontal"|"vertical"|"smart"
 # - resize_window_by = { amount = 0.05 }
 # - exec = "command" | exec = ["cmd", "arg1", "..."]
-# - focus_display = "left"|"right"|"up"|"down"|N|"<display_uuid>"
-# - move_mouse_to_display = "left"|"right"|"up"|"down"|N|"<display_uuid>"
-# - move_window_to_display = { selector = "left"|"right"|"up"|"down"|N|"<display_uuid>", window_id = 123 }
-# - move_workspace_to_display = { selector = "left"|"right"|"up"|"down"|N|"<display_uuid>", wrap_around = true|false }
+# - focus_display = "left"|"right"|"up"|"down"|"next"|N|"<display_uuid>"
+# - move_mouse_to_display = "left"|"right"|"up"|"down"|"next"|N|"<display_uuid>"
+# - move_window_to_display = { selector = "left"|"right"|"up"|"down"|"next"|N|"<display_uuid>", follow = true|false, window_id = 123 }
+# - move_workspace_to_display = { selector = "left"|"right"|"up"|"down"|"next"|N|"<display_uuid>", wrap_around = true|false }
 #   (window_id is optional for move_window_to_display; wrap_around defaults to false)
+#   "next" is the display after the current one from left to right, then the first again.
+#   follow keeps the moved window focused and makes its display the active one (default false).
 # - close_window / close_window = { window_server_id = 123 } (optional window id)
 # - focus_window = { window_id = 123, window_server_id = 456 }
 # - show_mission_control_all / dismiss_mission_control (this is rift's own mission control, not macOS's)
@@ -606,6 +615,7 @@ comb1 = "Alt + Shift"
 # "Alt + Shift + D" = { move_mouse_to_display = "e9a4f5a1-2f8b-45c1-9f4e-5a6b7c8d9e0f" }
 # Focus another display (direction/index/uuid)
 # "Alt + Shift + F" = { focus_display = "right" }
+# "Alt + Shift + N" = { focus_display = "next" }
 
 # Move a window to a display (by index, UUID, or direction)
 # "Alt + Ctrl + Up" = { move_window_to_display = { selector = "up" } }
@@ -613,6 +623,7 @@ comb1 = "Alt + Shift"
 # "Alt + Ctrl + Left" = { move_window_to_display = { selector = "left" } }
 # "Alt + Ctrl + Right" = { move_window_to_display = { selector = "right" } }
 # "Alt + Ctrl + A" = { move_window_to_display = { selector = 0 } }
+# "Alt + Ctrl + N" = { move_window_to_display = { selector = "next", follow = true } }
 # Move the active workspace to another display. Add `wrap_around = true` to cycle at an edge.
 # "Alt + Ctrl + Shift + Left" = { move_workspace_to_display = { selector = "left", wrap_around = true } }
 # "Alt + Ctrl + Shift + Right" = { move_workspace_to_display = { selector = "right", wrap_around = true } }

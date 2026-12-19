@@ -252,6 +252,9 @@ pub enum ReactorCommand {
     MoveWindowToDisplay {
         selector: DisplaySelector,
         window_id: Option<u32>,
+        /// Keep the window focused and make its new display the active one.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        follow: bool,
     },
     /// Move the active workspace to another display.
     ///

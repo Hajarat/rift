@@ -42,6 +42,9 @@ mouse_hides_on_focus = false
 # Disable this to keep the current workspace when focus changes.
 auto_switch_workspace_on_activation = true
 
+# Open an app's first windows on the screen in use when it starts, not where it was last closed.
+open_apps_on_focused_display = true
+
 # Prevent certain apps from stealing focus/causing workspace switches
 # Provide bundle identifiers (e.g., "com.apple.Spotlight")
 # Examples:
@@ -572,8 +575,8 @@ comb1 = "Alt + Shift"
 "Ctrl + Shift + Down" = { move_node = "down" }
 
 # Other screen (works however the screens are arranged)
-"Ctrl + Shift + Enter" = { exec = ["/bin/bash", "-c", "$HOME/.config/rift/other-screen.sh send"] }
-"Ctrl + Alt + Enter" = { exec = ["/bin/bash", "-c", "$HOME/.config/rift/other-screen.sh go"] }
+"Ctrl + Shift + Enter" = { move_window_to_display = { selector = "next", follow = true } }
+"Ctrl + Alt + Enter" = { focus_display = "next" }
 
 # Size (Ctrl+Enter, Ctrl+; / ', Ctrl+Shift+] / [ live in ~/.hammerspoon/init.lua so they also work on the floating workspace)
 "Ctrl + Shift + 0" = "balance"

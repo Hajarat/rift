@@ -3847,7 +3847,7 @@ mod verify_9_floating_repros {
             101,
             rect(10., 10., 400., 300.),
         );
-        let resp = eng.move_window_to_space(&mut st, s1, s2, CGSize::new(1440., 900.), w1);
+        let resp = eng.move_window_to_space(&mut st, s1, s2, CGSize::new(1440., 900.), w1, true);
         assert!(resp.changed && eng.is_window_floating(w1));
 
         st.window_mut(w1).unwrap().info.is_minimized = true;
@@ -3868,7 +3868,7 @@ mod verify_9_floating_repros {
             102,
             rect(10., 10., 400., 300.),
         );
-        let resp2 = eng.move_window_to_space(&mut st, s2, s1, CGSize::new(1440., 900.), w2);
+        let resp2 = eng.move_window_to_space(&mut st, s2, s1, CGSize::new(1440., 900.), w2, true);
         assert!(resp2.changed);
         st.remove_window(w2);
         let sp = eng.space_with_window(&st, w2);
@@ -4911,7 +4911,7 @@ mod verify_10_floating_repros {
                     .response
                     .changed
             );
-            assert!(eng.move_window_to_space(&mut st, s1, s2, screen.size, w1).changed);
+            assert!(eng.move_window_to_space(&mut st, s1, s2, screen.size, w1, true).changed);
             let frames = eng.calculate_layout_with_virtual_workspaces(
                 &st,
                 s2,

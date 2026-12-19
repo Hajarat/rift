@@ -298,6 +298,7 @@ impl FormBuilder {
                     | "mouse_hides_on_focus"
                     | "focus_follows_mouse"
                     | "hot_reload"
+                    | "open_apps_on_focused_display"
             ))
             || (kind == std::any::TypeId::of::<crate::common::config::VirtualWorkspaceSettings>()
                 && field.key == "reapply_app_rules_on_title_change")

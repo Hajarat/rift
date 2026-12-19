@@ -1,4 +1,5 @@
 // Modified in the Hajarat/rift fork, December 2026: forward space state updates to the overlay actor.
+// Also forward the start of an app to the reactor.
 //! The WM Controller handles major events like enabling and disabling the
 //! window manager on certain spaces and launching app threads. It also
 //! controls hotkey registration.
@@ -56,6 +57,11 @@ use crate::sys::screen::CoordinateConverter;
 pub enum WmEvent {
     DiscoverRunningApps,
     AppEventsRegistered,
+    /// macOS is about to start an app, whose process may not exist yet.
+    AppStarting {
+        pid: Option<pid_t>,
+        bundle_id: Option<String>,
+    },
     AppLaunch(pid_t, AppInfo, AppDiscoverySource),
     AppGloballyActivated(pid_t),
     AppGloballyDeactivated(pid_t),
@@ -397,7 +403,15 @@ impl WmController {
                     self.consider_app(app, info, AppDiscoverySource::Process, None);
                 }
             }
+            AppStarting { pid, bundle_id } => {
+                self.events_tx.send(Event::ApplicationStarting { pid, bundle_id });
+            }
             AppLaunch(pid, info, source) => {
+                // The window server reports an app it found running, not one that started.
+                if source == AppDiscoverySource::Process {
+                    let bundle_id = info.bundle_id.clone();
+                    self.events_tx.send(Event::ApplicationStarted { pid, bundle_id });
+                }
                 self.new_app(pid, info, source, Some(Instant::now() + APP_LAUNCH_TIMEOUT));
             }
             AppGloballyActivated(pid) => {

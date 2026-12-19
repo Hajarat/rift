@@ -139,6 +139,29 @@ if [ ! -L "$glow" ] || [ ! -f "$mic/miclevel" ]; then
   failed=1
 fi
 
+# Scripts whose jobs Rift does itself: each link goes only when it is this checkout's.
+for script in rift/other-screen.sh hammerspoon/open-here.lua hammerspoon/rift-fit.lua; do
+  case "$script" in
+    rift/*) old="$HOME/.config/$script" ;;
+    *) old="$HOME/.$script" ;;
+  esac
+  ln -s "$setup/$script" "$old"
+  ln -s "$other" "$rc"
+  check "old-${script##*/}-removed" link "$installer"
+  if [ -L "$old" ]; then
+    echo "old-${script##*/}-removed: the old link is still there" >&2
+    failed=1
+  fi
+  ln -s "$other" "$old"
+  ln -s "$other" "$rc"
+  check "unrelated-${script##*/}-kept" link "$installer"
+  if [ ! "$old" -ef "$other" ]; then
+    echo "unrelated-${script##*/}-kept: a link that is not this checkout's was removed" >&2
+    failed=1
+  fi
+  rm -f "$old"
+done
+
 # The installer must not mistake a different config link for the current one either.
 config="$HOME/.config/rift/config.toml"
 rm "$config"

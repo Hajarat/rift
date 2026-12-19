@@ -77,7 +77,7 @@ in_this_repo() {
   ' -- "$here/.." "$1"
 }
 
-for f in config.toml mouse.sh other-screen.sh; do link "rift/$f" "$HOME/.config/rift/$f"; done
+for f in config.toml mouse.sh; do link "rift/$f" "$HOME/.config/rift/$f"; done
 # Rift draws the border itself now. Remove the old link only if it is ours.
 old="$HOME/.config/borders/bordersrc"
 if [ -L "$old" ] && in_this_repo "$old"; then
@@ -97,6 +97,14 @@ if [ -L "$old/miclevel.swift" ] && in_this_repo "$old/miclevel.swift"; then
   rmdir "$old" 2>/dev/null || true
   echo "removed old helper $old"
 fi
+# Rift does these jobs itself now.
+for old in "$HOME/.config/rift/other-screen.sh" "$HOME/.hammerspoon/open-here.lua" \
+  "$HOME/.hammerspoon/rift-fit.lua"; do
+  if [ -L "$old" ] && in_this_repo "$old"; then
+    rm -f "$old"
+    echo "removed old link $old"
+  fi
+done
 for f in "$here"/hammerspoon/*.lua; do link "hammerspoon/${f##*/}" "$HOME/.hammerspoon/${f##*/}"; done
 for h in trackswipe; do
   link "hammerspoon/$h/$h.swift" "$HOME/.hammerspoon/$h/$h.swift"

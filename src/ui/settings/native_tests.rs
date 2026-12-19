@@ -1594,6 +1594,7 @@ fn keyboard_controls(
     let advanced = WmCommand::ReactorCommand(Command::Reactor(R::MoveWindowToDisplay {
         selector: DisplaySelector::Direction(Direction::Left),
         window_id: Some(123),
+        follow: false,
     }));
     let mut source = settings.model().source.borrow().as_ref().clone();
     source.keys.insert("Alt + D".into(), advanced.clone());
@@ -1614,7 +1615,8 @@ fn keyboard_controls(
         edited.keys["Alt + D"],
         WmCommand::ReactorCommand(Command::Reactor(R::MoveWindowToDisplay {
             selector: DisplaySelector::Direction(Direction::Right),
-            window_id: Some(123)
+            window_id: Some(123),
+            follow: false
         }))
     );
     // Multi-parameter drafts preserve both choices when recorded directly from All Actions.

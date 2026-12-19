@@ -1,3 +1,4 @@
+// Modified in the Hajarat/rift fork, December 2026: windows to open on a remembered display.
 use std::time::Instant;
 
 use objc2_core_foundation::{CGPoint, CGRect};
@@ -58,6 +59,8 @@ pub(super) struct Changes {
     pub(super) mouse_warp: Option<CGPoint>,
     pub(super) display_warp: Option<SpaceId>,
     pub(super) focus_warp: Option<WindowId>,
+    /// New windows of a starting app, with the display they belong on.
+    pub(super) launched: Vec<(WindowId, String)>,
 }
 
 impl Changes {

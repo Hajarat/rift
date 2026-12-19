@@ -1,6 +1,7 @@
 // Modified in the Hajarat/rift fork, December 2026: three layouts (bsp, master_stack, scrolling) and a workspace floating flag.
 // Modified in the Hajarat/rift fork, December 2026: a clean quit removes the crash guard marker.
 // Also three layouts (bsp, master_stack, scrolling) and a workspace floating flag.
+// Also the next display, following a moved window, and new apps on the focused display.
 //! The Reactor's job is to maintain coherence between the system and model state.
 //!
 //! It takes events from the rest of the system and builds a coherent picture of
@@ -13,6 +14,7 @@ mod claims;
 mod events;
 pub(crate) mod focus;
 mod gesture;
+mod launch_placement;
 mod main_window;
 mod managers;
 mod native_tabs;
@@ -232,6 +234,19 @@ pub enum Event {
         visible_windows: Vec<(WindowId, WindowInfo)>,
         window_server_info: Vec<WindowServerInfo>,
     },
+    /// macOS is about to start an application, whose process may not exist yet.
+    #[serde(skip)]
+    ApplicationStarting {
+        pid: Option<pid_t>,
+        bundle_id: Option<String>,
+    },
+    /// An application started. Unlike `ApplicationLaunched`, never sent for one that was
+    /// already running.
+    #[serde(skip)]
+    ApplicationStarted {
+        pid: pid_t,
+        bundle_id: Option<String>,
+    },
     ApplicationTerminated(pid_t),
     ApplicationThreadTerminated(pid_t),
     #[serde(skip)]
@@ -422,6 +437,7 @@ pub struct Reactor {
     pending_space_change: Option<ForwardedSpaceState>,
     transient_focus: transient_focus::TransientFocusGuard,
     active_spaces: HashSet<SpaceId>,
+    launches: launch_placement::Launches,
     startup_ready: Option<oneshot::Sender<()>>,
     pub animation_tx: Option<AnimationSender>,
     viewport_gesture: Option<gesture::ViewportSession>,
@@ -552,6 +568,7 @@ impl Reactor {
             topology_guard: Default::default(),
             transient_focus: Default::default(),
             active_spaces: HashSet::default(),
+            launches: Default::default(),
             startup_ready: None,
             animation_tx: None,
             viewport_gesture: None,
@@ -1367,6 +1384,7 @@ impl Reactor {
             self.windows.suppresses_focus_follows_mouse(previously_focused_window);
         let mut changes = Changes::default();
         let error = self.dispatch(event, &mut changes).err();
+        self.place_launched_windows(&mut changes);
         changes.refresh_notifications |= transient_count != self.transient_focus.windows.len();
         let focused_window = self.main_window();
         changes.refresh_ffm |=
@@ -1439,6 +1457,8 @@ impl Reactor {
                 | Event::FocusVerified(..)
                 | Event::ApplicationGloballyActivated(..)
                 | Event::StackFinished(..)
+                | Event::ApplicationStarting { .. }
+                | Event::ApplicationStarted { .. }
                 | Event::ApplicationDeactivated(_)
                 | Event::ApplicationGloballyDeactivated(_)
                 | Event::SessionDidBecomeActive
@@ -1482,6 +1502,14 @@ impl Reactor {
             Event::SessionDidBecomeActive => {
                 self.focus_input();
                 self.suppress_auto_workspace_switch_until_input = true;
+                return Ok(());
+            }
+            Event::ApplicationStarting { pid, bundle_id } => {
+                self.app_starting(pid, bundle_id);
+                return Ok(());
+            }
+            Event::ApplicationStarted { pid, bundle_id } => {
+                self.app_started(pid, bundle_id);
                 return Ok(());
             }
             _ => {}
@@ -1550,10 +1578,12 @@ impl Reactor {
                 return Ok(());
             }
             Event::ApplicationTerminated(pid) => {
+                self.launches.forget(pid);
                 self.send_app_request(pid, Request::Terminate);
                 return Ok(());
             }
             Event::ApplicationThreadTerminated(pid) => {
+                self.launches.forget(pid);
                 self.forget_window_inventory(pid);
                 self.clear_menu_state_for_pid(pid);
                 self.retire_app_windows(changes, pid);
@@ -1613,6 +1643,7 @@ impl Reactor {
                 }
                 self.clear_menu_state_for_non_owner(pid);
                 if !self.is_login_window_pid(pid) {
+                    self.app_brought_to_front(pid);
                     if let Some(app) = self.apps.get(&pid) {
                         let _ = app.handle.send(Request::ApplicationGloballyActivated(pid));
                     }
@@ -2549,6 +2580,7 @@ impl Reactor {
             Event::Command(Command::Reactor(ReactorCommand::MoveWindowToDisplay {
                 selector,
                 window_id,
+                follow,
             })) => {
                 if self.is_in_drag() {
                     warn!("Ignoring move-window-to-display while a drag is active");
@@ -2601,7 +2633,10 @@ impl Reactor {
                 if self.ensure_window_move_destination(changes, target_space).is_some() {
                     // Fence retained scrolling frames before installing the destination frame.
                     self.cancel_window_presentations(vec![window]);
-                    self.move_window_to_display(changes, window, source_space, target_space);
+                    self.move_window_to_display(changes, window, source_space, target_space, true);
+                    if follow {
+                        self.follow_moved_window(changes, window, target_space);
+                    }
                 }
                 return Ok(());
             }
@@ -6057,6 +6092,14 @@ impl Reactor {
                 self.screen_for_direction_from_point(origin, *direction, None)
             }
             DisplaySelector::Index(index) => self.screens_in_physical_order().get(*index).copied(),
+            DisplaySelector::Next => {
+                let origin = origin_override
+                    .and_then(|point| self.screen_for_point(point))
+                    .or_else(|| self.focused_screen())?;
+                self.next_screen(origin, |screen| {
+                    screen.space.is_some_and(|space| self.is_space_active(space))
+                })
+            }
             DisplaySelector::Uuid(uuid) => {
                 self.space_state.screens.iter().find(|screen| screen.display_uuid == *uuid)
             }
@@ -6153,7 +6196,7 @@ impl Reactor {
         if !self.windows.window(window).is_some_and(|state| state.info.is_standard) {
             return;
         }
-        self.move_window_to_display(changes, window, space, target_screen.space.unwrap());
+        self.move_window_to_display(changes, window, space, target_screen.space.unwrap(), true);
     }
 
     /// A user-initiated transfer may add a workspace to an exposed empty display.
@@ -6182,13 +6225,15 @@ impl Reactor {
         }
     }
 
-    /// Moves one window into the destination's active workspace when available.
+    /// Moves one window into the destination's active workspace when available, focusing it
+    /// there if `focus`.
     fn move_window_to_display(
         &mut self,
         changes: &mut Changes,
         window: WindowId,
         source: SpaceId,
         target: SpaceId,
+        focus: bool,
     ) {
         let Some(screen) = self.space_state.screen_by_space(target) else {
             return;
@@ -6199,6 +6244,7 @@ impl Reactor {
             target,
             screen.frame.size,
             window,
+            focus,
         );
         if !response.changed {
             return;
@@ -6207,6 +6253,17 @@ impl Reactor {
         changes.move_between(source, target, Presentation::Animated);
         self.request_window_transfer(changes, window, target, source_frame);
         self.reconcile_layout_response(changes, response, None);
+    }
+
+    /// Makes a moved window's display the active one, with the window focused there.
+    fn follow_moved_window(&mut self, changes: &mut Changes, window: WindowId, space: SpaceId) {
+        if !self.can_select_window(space, window) {
+            return;
+        }
+        self.activate_display_context(changes, space);
+        // The pointer waits for the layout: the window still reports its old display.
+        self.stage_focus(changes, window);
+        changes.focus_warp = self.config.settings.mouse_follows_focus.then_some(window);
     }
 
     fn activate_display_context_now(&mut self, space: SpaceId) -> bool {
@@ -6287,6 +6344,31 @@ impl Reactor {
                 .then_with(|| a.display_uuid.cmp(&b.display_uuid))
         });
         screens
+    }
+
+    /// The display in use. One showing a full-screen app has no Space here, and
+    /// `command_space` then names a different display.
+    fn focused_screen(&self) -> Option<&ScreenInfo> {
+        let screens = &self.space_state.screens;
+        crate::sys::screen::active_menu_bar_display_uuid()
+            .and_then(|uuid| {
+                screens
+                    .iter()
+                    .find(|screen| screen.display_uuid == uuid && screen.space.is_none())
+            })
+            .or_else(|| self.space_state.screen_by_space(self.active_display_space()?))
+    }
+
+    /// The first eligible display after `origin` in physical order, wrapping.
+    fn next_screen(
+        &self,
+        origin: &ScreenInfo,
+        eligible: impl Fn(&ScreenInfo) -> bool,
+    ) -> Option<&ScreenInfo> {
+        let mut screens = self.screens_in_physical_order();
+        let at = screens.iter().position(|screen| screen.display_uuid == origin.display_uuid)?;
+        screens.rotate_left(at);
+        screens.into_iter().skip(1).find(|screen| eligible(screen))
     }
 
     fn store_current_floating_positions(&mut self, space: SpaceId) {

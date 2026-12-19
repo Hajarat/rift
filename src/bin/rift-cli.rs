@@ -1,5 +1,6 @@
 // Modified in the Hajarat/rift fork, December 2026: reasons on its allow attributes, for the lint gates.
 // Also three layouts (bsp, master_stack, scrolling) and a workspace floating flag.
+// Also the next display, and following a window moved to another display.
 use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::{self};
@@ -456,6 +457,9 @@ struct DisplaySelectionArgs {
     /// Display UUID.
     #[arg(long)]
     uuid: Option<String>,
+    /// The display after the current one from left to right, then the first again.
+    #[arg(long)]
+    next: bool,
 }
 
 impl DisplaySelectionArgs {
@@ -466,9 +470,11 @@ impl DisplaySelectionArgs {
             Ok(DisplaySelector::Index(index))
         } else if let Some(uuid) = self.uuid {
             Ok(DisplaySelector::Uuid(uuid))
+        } else if self.next {
+            Ok(DisplaySelector::Next)
         } else {
             Err(
-                "display selection requires exactly one of --direction, --index, or --uuid"
+                "display selection requires exactly one of --direction, --index, --uuid, or --next"
                     .to_string(),
             )
         }
@@ -477,12 +483,12 @@ impl DisplaySelectionArgs {
 
 #[derive(Subcommand)]
 enum DisplayCommands {
-    /// Focus a display by direction, index, or UUID.
+    /// Focus a display by direction, index, or UUID, or the next one.
     Focus {
         #[command(flatten)]
         display: DisplaySelectionArgs,
     },
-    /// Move the mouse cursor to a display by direction, index, or UUID.
+    /// Move the mouse cursor to a display by direction, index, or UUID, or to the next one.
     MoveMouse {
         #[command(flatten)]
         display: DisplaySelectionArgs,
@@ -498,15 +504,18 @@ enum DisplayCommands {
         /// Display UUID
         uuid: String,
     },
-    /// Move a window to a display by direction, index, or UUID.
+    /// Move a window to a display by direction, index, or UUID, or to the next one.
     MoveWindow {
         #[command(flatten)]
         display: DisplaySelectionArgs,
         /// Optional window id (window idx); defaults to the focused window if omitted.
         #[arg(long)]
         window_id: Option<u32>,
+        /// Keep the window focused and make its new display the active one.
+        #[arg(long)]
+        follow: bool,
     },
-    /// Move the active workspace to a display by direction, index, or UUID.
+    /// Move the active workspace to a display by direction, index, or UUID, or to the next one.
     MoveWorkspace {
         #[command(flatten)]
         display: DisplaySelectionArgs,
@@ -1179,10 +1188,11 @@ fn map_display_command(cmd: DisplayCommands) -> Result<CliCommand, String> {
                 reactor::ReactorCommand::MoveMouseToDisplay(DisplaySelector::Uuid(uuid)),
             )))
         }
-        DisplayCommands::MoveWindow { display, window_id } => Ok(CliCommand::Reactor(
+        DisplayCommands::MoveWindow { display, window_id, follow } => Ok(CliCommand::Reactor(
             reactor::Command::Reactor(reactor::ReactorCommand::MoveWindowToDisplay {
                 selector: display.into_selector()?,
                 window_id,
+                follow,
             }),
         )),
         DisplayCommands::MoveWorkspace { display, wrap_around } => Ok(CliCommand::Reactor(
@@ -1308,6 +1318,38 @@ mod tests {
                 "{error}"
             );
         }
+    }
+
+    #[test]
+    fn display_commands_take_the_next_display_and_follow() {
+        let display = |args: &[&str]| {
+            let cli =
+                Cli::try_parse_from(["rift-cli", "execute", "display"].iter().chain(args).copied())
+                    .ok()?;
+            let Commands::Execute { command } = cli.command else {
+                panic!("execute command")
+            };
+            let request = serde_json::to_value(build_execute_request(command).unwrap()).unwrap();
+            Some(request["execute_command"]["command"]["reactor"].clone())
+        };
+        assert_eq!(
+            display(&["focus", "--next"]),
+            Some(serde_json::json!({ "focus_display": "next" }))
+        );
+        assert_eq!(
+            display(&["move-window", "--next", "--follow"]),
+            Some(serde_json::json!({
+                "move_window_to_display": { "selector": "next", "window_id": null, "follow": true }
+            }))
+        );
+        assert_eq!(
+            display(&["move-window", "--index", "1"]),
+            Some(serde_json::json!({
+                "move_window_to_display": { "selector": 1, "window_id": null }
+            }))
+        );
+        assert_eq!(display(&["focus", "--next", "--index", "1"]), None);
+        assert_eq!(display(&["focus"]), None);
     }
 
     #[test]

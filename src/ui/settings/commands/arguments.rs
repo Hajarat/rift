@@ -1,3 +1,4 @@
+// Modified in the Hajarat/rift fork, December 2026: the next display.
 //! Command descriptions and editors driven by generated typed argument accessors.
 use super::*;
 mod structured;
@@ -175,6 +176,7 @@ pub(super) fn display_name(target: &DisplaySelector, displays: &[ScreenInfo]) ->
     match target {
         DisplaySelector::Direction(direction) => format!("{direction:?}"),
         DisplaySelector::Index(index) => format!("Display {} (index)", index + 1),
+        DisplaySelector::Next => "Next screen".into(),
         DisplaySelector::Uuid(uuid) => displays
             .iter()
             .find(|display| display.display_uuid == *uuid)
@@ -268,6 +270,7 @@ pub(super) fn directions(display: bool) -> Vec<(String, DisplaySelector)> {
         };
         (name, DisplaySelector::Direction(d))
     })
+    .chain(display.then(|| ("Next screen".into(), DisplaySelector::Next)))
     .collect()
 }
 

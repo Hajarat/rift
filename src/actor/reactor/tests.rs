@@ -2577,6 +2577,7 @@ fn native_transfer_precedes_ordinary_frames_in_either_display_order() {
         let event = Event::Command(Command::Reactor(ReactorCommand::MoveWindowToDisplay {
             selector: DisplaySelector::Index(1),
             window_id: Some(moved.idx.get()),
+            follow: false,
         }));
         if force {
             reactor.commit_test(|reactor, changes| {
@@ -2625,6 +2626,7 @@ fn scrolling_display_transfer_ignores_intermediate_native_width() {
             ReactorCommand::MoveWindowToDisplay {
                 selector: DisplaySelector::Index(index),
                 window_id: Some(1),
+                follow: false,
             },
         )));
         apps.simulate_until_quiet(&mut reactor);
@@ -13640,6 +13642,7 @@ fn floating_display_transfer_round_trip_preserves_user_geometry() {
                 ReactorCommand::MoveWindowToDisplay {
                     selector: DisplaySelector::Index(index),
                     window_id: Some(1),
+                    follow: false,
                 }
             } else {
                 ReactorCommand::MoveWorkspaceToDisplay {
@@ -13739,6 +13742,7 @@ fn window_moves_never_relocate_workspaces_or_strand_layout_members() {
             Event::Command(Command::Reactor(ReactorCommand::MoveWindowToDisplay {
                 selector: DisplaySelector::Index(index),
                 window_id: Some(1),
+                follow: false,
             }))
         };
         for _ in 0..2 {
@@ -14280,6 +14284,7 @@ fn display_refresh_reapplies_frames_when_macos_resized_windows_without_notificat
 }
 
 mod claims;
+mod placement;
 
 #[test]
 fn indexed_moves_reject_ambiguous_windows_and_prefer_the_command_space() {
@@ -14305,6 +14310,7 @@ fn indexed_moves_reject_ambiguous_windows_and_prefer_the_command_space() {
         Event::Command(Command::Reactor(ReactorCommand::MoveWindowToDisplay {
             selector: DisplaySelector::Index(1),
             window_id: Some(1),
+            follow: false,
         }))
     };
     reactor.handle_event(move_to_display());
@@ -14351,6 +14357,7 @@ fn explicit_move_places_a_minimized_window_on_its_new_display_after_restore() {
             ReactorCommand::MoveWindowToDisplay {
                 selector: DisplaySelector::Index(1),
                 window_id: Some(window.idx.get()),
+                follow: false,
             },
         )));
         apps.simulate_until_quiet(&mut reactor);
@@ -14394,6 +14401,7 @@ fn master_restore_returns_a_window_to_the_display_it_was_saved_on() {
         ReactorCommand::MoveWindowToDisplay {
             selector: DisplaySelector::Index(1),
             window_id: Some(1),
+            follow: false,
         },
     )));
     apps.simulate_until_quiet(&mut reactor);
@@ -14428,6 +14436,7 @@ fn master_restore_returns_a_floating_window_to_its_saved_frame() {
         ReactorCommand::MoveWindowToDisplay {
             selector: DisplaySelector::Index(1),
             window_id: Some(1),
+            follow: false,
         },
     )));
     apps.simulate_until_quiet(&mut reactor);
