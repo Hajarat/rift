@@ -166,7 +166,6 @@ impl MainWindowTracker {
         }
     }
 
-    /// A native sample can arrive after the app has left the foreground.
     pub fn is_in_front(&self, pid: pid_t) -> bool {
         self.in_front.is_some_and(|(front, at)| {
             front == pid

@@ -17,7 +17,7 @@ use crate::sys::window_server;
 const FIRST_WINDOW: Duration = Duration::from_secs(15);
 /// How long after its first window an app may open others that belong to the same start.
 const MORE_WINDOWS: Duration = Duration::from_millis(1500);
-/// Only a bundle without a process can be mistaken for an abandoned announcement.
+/// How long a bundle-only announcement can wait for a process.
 const UNBOUND_ANNOUNCEMENT: Duration = Duration::from_secs(120);
 /// Finder comes to the front whenever the desktop does, so that alone is not a start of it.
 const FINDER: &str = "com.apple.finder";
@@ -102,9 +102,11 @@ impl Launches {
     /// A process that was already attached may have the same bundle.
     pub(super) fn identify(&mut self, pid: pid_t, bundle_id: Option<&str>, now: Instant) {
         self.drop_old(now);
-        let Some(at) = self.0.iter().position(|launch| {
-            launch.pid.is_none() && bundle_id.is_some() && launch.bundle_id.as_deref() == bundle_id
-        }) else {
+        let Some(at) = self
+            .0
+            .iter()
+            .position(|launch| launch.pid.is_none() && launch.bundle_id.as_deref() == bundle_id)
+        else {
             return;
         };
         let mut announced = self.0.swap_remove(at);
@@ -225,10 +227,8 @@ impl Reactor {
         let bundle_id = self.apps.get(&pid).and_then(|app| app.info.bundle_id.clone());
         if bundle_id.as_deref() == Some(FINDER)
             || self.windows.window_ids_for_pid(pid).next().is_some()
+            || self.launches.is_starting(pid, now)
         {
-            return;
-        }
-        if self.launches.is_starting(pid, now) {
             return;
         }
         if let Some(display) = self.display_for_new_windows()
