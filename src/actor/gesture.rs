@@ -619,24 +619,15 @@ impl OverviewSwipe {
                 None
             }
             OverviewSwipeState::Vertical { last_up, peak } => {
-                if *last_up {
-                    if y > *peak {
-                        *peak = y;
-                    }
-                    if *peak - y >= OVERVIEW_TRIGGER {
-                        *last_up = false;
-                        *peak = y;
-                        return self.emit_if_needed(false, overview_open);
-                    }
-                } else {
-                    if y < *peak {
-                        *peak = y;
-                    }
-                    if y - *peak >= OVERVIEW_TRIGGER {
-                        *last_up = true;
-                        *peak = y;
-                        return self.emit_if_needed(true, overview_open);
-                    }
+                let sign = if *last_up { 1.0 } else { -1.0 };
+                if (y - *peak) * sign > 0.0 {
+                    *peak = y;
+                }
+                if (*peak - y) * sign >= OVERVIEW_TRIGGER {
+                    *last_up = !*last_up;
+                    *peak = y;
+                    let next_up = *last_up;
+                    return self.emit_if_needed(next_up, overview_open);
                 }
                 None
             }
@@ -645,12 +636,9 @@ impl OverviewSwipe {
 
     fn emit_if_needed(&mut self, up: bool, overview_open: bool) -> Option<bool> {
         let open_now = self.expected_open.unwrap_or(overview_open);
-        if up && !open_now {
-            self.expected_open = Some(true);
-            Some(true)
-        } else if !up && open_now {
-            self.expected_open = Some(false);
-            Some(false)
+        if up != open_now {
+            self.expected_open = Some(up);
+            Some(up)
         } else {
             None
         }
@@ -821,18 +809,16 @@ impl DeviceInput {
                         input.control.scroll_block.lock().cancel(device_id);
                     }
                     OverviewSwipeState::Vertical { .. } => {
-                        input.control.scroll_block.lock().begin(device_id);
                         if let Some(s) = &mut input.session {
                             s.owner = Owner::System;
                             s.blocked = true;
                         }
                     }
-                    OverviewSwipeState::Undecided => {
-                        input.control.scroll_block.lock().begin(device_id);
-                    }
+                    OverviewSwipeState::Undecided => {}
                 }
             } else if count > ov.fingers {
                 input.overview = None;
+                input.control.scroll_block.lock().cancel(device_id);
             }
         }
     }

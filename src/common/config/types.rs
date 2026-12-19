@@ -647,14 +647,14 @@ pub struct ConfigSource {
     #[serde(default)]
     pub binding_modes:
         std::collections::BTreeMap<String, std::collections::BTreeMap<String, WmCommand>>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub mouse_buttons: std::collections::BTreeMap<String, MouseButtonBinding>,
     #[serde(default)]
     pub virtual_workspaces: VirtualWorkspaceSettings,
     /// Modifier combinations that can be reused in key bindings
     /// e.g., "comb1" = "Alt + Shift" allows using "comb1 + C" in keys
     #[serde(default)]
     pub modifier_combinations: std::collections::BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub mouse_buttons: std::collections::BTreeMap<String, MouseButtonBinding>,
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -748,15 +748,6 @@ pub struct Settings {
         aliases = "ffm focus follows mouse hover autofocus"
     )]
     pub focus_follows_mouse: bool,
-    /// Maximize a window within gaps when its title bar is double-clicked.
-    #[serde(default)]
-    #[setting(
-        label = "Double-click a title bar for full size",
-        group = "title_bar",
-        custom,
-        aliases = "title bar maximize fullscreen double click full size"
-    )]
-    pub maximize_on_title_bar_double_click: bool,
     /// Treat vertically stacked displays as a horizontal pointer chain.
     /// `top-to-bottom` maps higher displays to the left; `bottom-to-top` reverses it.
     #[serde(default)]
@@ -820,6 +811,16 @@ pub struct Settings {
         aliases = "configuration file automatic reload toml"
     )]
     pub hot_reload: bool,
+
+    /// Maximize a window within gaps when its title bar is double-clicked.
+    #[serde(default)]
+    #[setting(
+        label = "Double-click a title bar for full size",
+        group = "title_bar",
+        custom,
+        aliases = "title bar maximize fullscreen double click full size"
+    )]
+    pub maximize_on_title_bar_double_click: bool,
 }
 
 #[derive(Serialize, Deserialize, Debug, Copy, Clone, Eq, PartialEq)]
@@ -1064,15 +1065,6 @@ pub struct GestureSettings {
     #[serde(default)]
     #[setting(label = "Enabled", group = "main")]
     pub enabled: bool,
-    /// Swipe up to open the overview and down to close it (uses the same finger count).
-    #[serde(default)]
-    #[setting(
-        label = "Swipe up to open the overview",
-        group = "main",
-        custom,
-        aliases = "overview mission control vertical trackpad swipe"
-    )]
-    pub overview_swipe: bool,
     /// If true, consume horizontal swipe events owned by Rift so macOS and the
     /// foreground app do not also handle them.
     #[serde(default = "yes")]
@@ -1106,6 +1098,15 @@ pub struct GestureSettings {
     #[serde(default)]
     #[setting(label = "Haptic pattern", group = "advanced", choices)]
     pub haptic_pattern: HapticPattern,
+    /// Swipe up to open the overview and down to close it (uses the same finger count).
+    #[serde(default)]
+    #[setting(
+        label = "Swipe up to open the overview",
+        group = "main",
+        custom,
+        aliases = "overview mission control vertical trackpad swipe"
+    )]
+    pub overview_swipe: bool,
 }
 
 impl Default for GestureSettings {

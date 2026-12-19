@@ -84,25 +84,34 @@ pub fn hide_mouse() -> Result<(), CGError> { cg_ok(CGDisplayHideCursor(kCGNullDi
 
 pub fn show_mouse() -> Result<(), CGError> { cg_ok(CGDisplayShowCursor(kCGNullDirectDisplay)) }
 
-/// Ask an application to handle its standard Command-W action.
-///
-/// Posting to the owning process preserves application-specific close behavior (for example,
-/// closing a tab or prompting to save) instead of pressing the window's AX close button.
-pub fn post_command_w(pid: crate::sys::app::pid_t) -> bool {
-    let Some(key_down) = CGEvent::new_keyboard_event(None, KEYCODE_W, true) else {
-        return false;
-    };
-    let Some(key_up) = CGEvent::new_keyboard_event(None, KEYCODE_W, false) else {
-        return false;
-    };
-
+fn build_synthetic_key_events(
+    source: Option<&CGEventSource>,
+    keycode: u16,
+    flags: CGEventFlags,
+) -> Option<[objc2_core_foundation::CFRetained<CGEvent>; 2]> {
+    let key_down = CGEvent::new_keyboard_event(source, keycode, true)?;
+    let key_up = CGEvent::new_keyboard_event(source, keycode, false)?;
     for event in [&key_down, &key_up] {
-        CGEvent::set_flags(Some(event), CGEventFlags::MaskCommand);
+        CGEvent::set_flags(Some(event), flags);
         CGEvent::set_integer_value_field(
             Some(event),
             CGEventField::EventSourceUserData,
             RIFT_SYNTHETIC_EVENT_MARKER,
         );
+    }
+    Some([key_down, key_up])
+}
+
+/// Ask an application to handle its standard Command-W action.
+///
+/// Posting to the owning process preserves application-specific close behavior (for example,
+/// closing a tab or prompting to save) instead of pressing the window's AX close button.
+pub fn post_command_w(pid: crate::sys::app::pid_t) -> bool {
+    let Some(events) = build_synthetic_key_events(None, KEYCODE_W, CGEventFlags::MaskCommand)
+    else {
+        return false;
+    };
+    for event in &events {
         CGEvent::post_to_pid(pid, Some(event));
     }
     true
@@ -121,20 +130,11 @@ pub fn post_hotkey(hotkey: &Hotkey) -> bool {
         return false;
     };
     let source = CGEventSource::new(CGEventSourceStateID::Private);
-    let Some(key_down) = CGEvent::new_keyboard_event(source.as_deref(), keycode, true) else {
-        return false;
-    };
-    let Some(key_up) = CGEvent::new_keyboard_event(source.as_deref(), keycode, false) else {
-        return false;
-    };
     let flags = crate::sys::hotkey::cg_flags_for_modifiers(hotkey.modifiers);
-    for event in [&key_down, &key_up] {
-        CGEvent::set_flags(Some(event), flags);
-        CGEvent::set_integer_value_field(
-            Some(event),
-            CGEventField::EventSourceUserData,
-            RIFT_SYNTHETIC_EVENT_MARKER,
-        );
+    let Some(events) = build_synthetic_key_events(source.as_deref(), keycode, flags) else {
+        return false;
+    };
+    for event in &events {
         CGEvent::post(CGEventTapLocation::SessionEventTap, Some(event));
     }
     true

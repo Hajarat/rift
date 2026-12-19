@@ -995,10 +995,7 @@ impl Reactor {
         let Some(window) = self.windows.tracked_window_id(server_id) else {
             return false;
         };
-        if !self.window_is_standard(window)
-            || self.windows.is_temporarily_unavailable(window)
-            || self.windows.is_window_native_fullscreen_suspended(window)
-        {
+        if !self.window_is_standard(window) || self.windows.is_temporarily_unavailable(window) {
             return false;
         }
         let Some(space) = self
@@ -4194,24 +4191,24 @@ impl Reactor {
             .filter(|_| self.is_space_active(target))
             .map(|screen| screen.frame);
         let engine = &self.layout_manager.layout_engine;
-        let placed_half_on_target = engine.has_placed_half_on_space(window, target);
         let floating_frame = self
             .windows
             .workspace_for_window(window)
             .filter(|_| engine.is_window_floating(window))
             .and_then(|workspace| engine.get_floating_position(workspace, window));
-        if placed_half_on_target {
+        let frame = if engine.has_placed_half_on_space(window, target) {
             self.windows.clear_floating_display_geometry(window);
-        }
-        let frame = if placed_half_on_target && floating_frame.is_some() {
             floating_frame
         } else {
+            None
+        }
+        .or_else(|| {
             floating_frame.or_else(|| self.windows.record(window)?.frame()).map(|frame| {
                 screen.map_or(frame, |screen| {
                     self.frame_on_display(window, frame, source_frame, screen)
                 })
             })
-        };
+        });
         let available = screen.is_some()
             && self.windows.can_place_window(window)
             && !self.refreshes_blocked()

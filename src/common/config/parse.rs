@@ -311,12 +311,9 @@ fn resolve_press_keys(
 ) -> anyhow::Result<()> {
     match command {
         WmCommand::Wm(WmCmd::PressKeys(spec)) => {
-            let Some((normalized, hotkey)) = Config::binding_hotkey(spec, combinations) else {
+            let Some((normalized, _)) = Config::binding_hotkey(spec, combinations) else {
                 bail!("Invalid press_keys shortcut `{spec}`");
             };
-            if crate::sys::hotkey::is_modifier_key(hotkey.key_code) {
-                bail!("press_keys `{spec}` must include a non-modifier key");
-            }
             *spec = normalized;
         }
         WmCommand::Sequence(steps) => {

@@ -16,7 +16,7 @@ use objc2_core_foundation::{
 use objc2_core_graphics::{
     CGDisplayBounds, CGEvent, CGEventField, CGEventFlags, CGEventMask, CGEventSource,
     CGEventSourceStateID, CGEventTapLocation as CGTapLoc, CGEventTapOptions as CGTapOpt,
-    CGEventTapProxy, CGEventType, CGSessionCopyCurrentDictionary,
+    CGEventTapProxy, CGEventType, CGMouseButton, CGSessionCopyCurrentDictionary,
 };
 use tracing::{debug, error, trace, warn};
 
@@ -46,8 +46,6 @@ const MOUSE_BUTTON_DRAG_THRESHOLD: f64 = 60.0;
 struct HeldMouseButton {
     binding: MouseButtonBinding,
     origin_x: f64,
-    ran_on_press: bool,
-    dragged: bool,
 }
 
 fn resolve_mouse_buttons(
@@ -797,7 +795,11 @@ impl Input {
         let mut state = self.state.borrow_mut();
         self.reset_gestures();
         state.captured_button = None;
-        state.held_mouse_buttons.clear();
+        state.held_mouse_buttons.retain(|&button, _| {
+            u32::try_from(button).is_ok_and(|b| {
+                CGEventSource::button_state(CGEventSourceStateID::HIDSystemState, CGMouseButton(b))
+            })
+        });
         self.events_tx.send(Event::DragCancel);
         let flags = CGEventSource::flags_state(CGEventSourceStateID::HIDSystemState);
         debug!(?flags, "Reconciling pressed keys after an input interruption");
@@ -1115,19 +1117,14 @@ impl Input {
         if !state.event_processing_enabled {
             return true;
         }
-        let Some(binding) = state.mouse_buttons.get(&button).cloned() else {
+        let Some(mut binding) = state.mouse_buttons.get(&button).cloned() else {
             return true;
         };
-        if binding.is_empty() {
-            return true;
-        }
         let has_drag = binding.drag_left.is_some() || binding.drag_right.is_some();
-        let press_command = (!has_drag).then(|| binding.click.clone()).flatten();
+        let press_command = if has_drag { None } else { binding.click.take() };
         state.held_mouse_buttons.insert(button, HeldMouseButton {
             binding,
             origin_x: CGEvent::location(Some(event)).x,
-            ran_on_press: !has_drag,
-            dragged: false,
         });
         drop(state);
         if let Some(cmd) = press_command {
@@ -1144,18 +1141,16 @@ impl Input {
             return true;
         };
         let mut drag_command = None;
-        if !held.dragged {
-            let dx = CGEvent::location(Some(event)).x - held.origin_x;
-            if dx.abs() >= MOUSE_BUTTON_DRAG_THRESHOLD {
-                let candidate = if dx < 0.0 {
-                    held.binding.drag_left.clone()
-                } else {
-                    held.binding.drag_right.clone()
-                };
-                if candidate.is_some() {
-                    held.dragged = true;
-                    drag_command = candidate;
-                }
+        let dx = CGEvent::location(Some(event)).x - held.origin_x;
+        if dx.abs() >= MOUSE_BUTTON_DRAG_THRESHOLD {
+            let candidate = if dx < 0.0 {
+                held.binding.drag_left.take()
+            } else {
+                held.binding.drag_right.take()
+            };
+            if candidate.is_some() {
+                held.binding = MouseButtonBinding::default();
+                drag_command = candidate;
             }
         }
         drop(state);
@@ -1170,14 +1165,10 @@ impl Input {
     fn handle_other_mouse_up(&self, event: &CGEvent) -> bool {
         let button =
             CGEvent::integer_value_field(Some(event), CGEventField::MouseEventButtonNumber);
-        let held = self.state.borrow_mut().held_mouse_buttons.remove(&button);
-        let Some(held) = held else {
+        let Some(held) = self.state.borrow_mut().held_mouse_buttons.remove(&button) else {
             return true;
         };
-        if !held.ran_on_press
-            && !held.dragged
-            && let Some(cmd) = held.binding.click
-        {
+        if let Some(cmd) = held.binding.click {
             self.dispatch_wm_command(&cmd);
         }
         false
@@ -3314,22 +3305,16 @@ mod tests {
 }
 
 fn allows_key_repeat(commands: &[WmCommand]) -> bool {
-    let mut saw_step = false;
-    for cmd in commands {
-        for step in cmd.steps() {
-            saw_step = true;
-            if !matches!(
+    !commands.is_empty()
+        && commands.iter().flat_map(WmCommand::steps).all(|step| {
+            matches!(
                 step,
                 WmCommand::ReactorCommand(super::reactor::Command::Layout(
                     crate::layout_engine::LayoutCommand::ResizeWindowGrow(_)
                         | crate::layout_engine::LayoutCommand::ResizeWindowShrink(_)
                 ))
-            ) {
-                return false;
-            }
-        }
-    }
-    saw_step
+            )
+        })
 }
 
 fn query_ax_role_at_point(point: CGPoint) -> Option<String> {

@@ -1,3 +1,4 @@
+// Modified in the Hajarat/rift fork, December 2026: press_keys shortcut argument.
 //! Command descriptions and editors driven by generated typed argument accessors.
 use super::*;
 mod structured;

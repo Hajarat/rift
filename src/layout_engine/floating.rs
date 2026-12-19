@@ -5,7 +5,6 @@ use serde::{Deserialize, Serialize};
 
 use crate::actor::app::{WindowId, pid_t};
 use crate::common::collections::{BTreeExt, BTreeSet, HashMap};
-use crate::common::config::GapSettings;
 use crate::layout_engine::Direction;
 use crate::layout_engine::systems::WindowLayoutConstraints;
 use crate::sys::screen::SpaceId;
@@ -200,19 +199,8 @@ impl FloatingManager {
         }
     }
 
-    pub(crate) fn set_placed_half(
-        &mut self,
-        window_id: WindowId,
-        half: Option<(SpaceId, HalfSide)>,
-    ) {
-        match half {
-            Some(entry) => {
-                self.placed_half.insert(window_id, entry);
-            }
-            None => {
-                self.placed_half.remove(&window_id);
-            }
-        }
+    pub(crate) fn set_placed_half(&mut self, window_id: WindowId, space: SpaceId, side: HalfSide) {
+        self.placed_half.insert(window_id, (space, side));
     }
 
     pub(crate) fn placed_half(&self, window_id: WindowId) -> Option<(SpaceId, HalfSide)> {
@@ -330,20 +318,6 @@ const FLOATING_EDGE_THRESHOLD: f64 = 6.0;
 const FLOATING_MIN_WIDTH: f64 = 200.0;
 const FLOATING_MIN_HEIGHT: f64 = 150.0;
 
-/// The screen area available inside the display's outer gaps.
-pub(crate) fn usable_area(screen: CGRect, gaps: &GapSettings) -> CGRect {
-    CGRect::new(
-        CGPoint::new(
-            screen.origin.x + gaps.outer.left,
-            screen.origin.y + gaps.outer.top,
-        ),
-        CGSize::new(
-            (screen.size.width - gaps.outer.left - gaps.outer.right).max(0.0),
-            (screen.size.height - gaps.outer.top - gaps.outer.bottom).max(0.0),
-        ),
-    )
-}
-
 /// The left or right half of `usable`, leaving `inner_horizontal_gap` between the two halves.
 pub(crate) fn half_frame(usable: CGRect, inner_horizontal_gap: f64, side: HalfSide) -> CGRect {
     let width = ((usable.size.width - inner_horizontal_gap) / 2.0).max(0.0);
@@ -373,21 +347,21 @@ pub(crate) fn frame_fills_half(frame: CGRect, target: CGRect) -> bool {
 pub(crate) fn resize_floating_frame(frame: CGRect, usable: CGRect, grow: bool) -> Option<CGRect> {
     let (u_left, u_right, u_top, u_bottom) =
         (usable.origin.x, usable.max().x, usable.origin.y, usable.max().y);
-    let (mut left, mut right, mut top, mut bottom) =
-        (frame.origin.x, frame.max().x, frame.origin.y, frame.max().y);
-    let mut on_left = (left - u_left).abs() <= FLOATING_EDGE_THRESHOLD || left < u_left;
-    let mut on_right = (right - u_right).abs() <= FLOATING_EDGE_THRESHOLD || right > u_right;
-    let mut on_top = (top - u_top).abs() <= FLOATING_EDGE_THRESHOLD || top < u_top;
-    let mut on_bottom = (bottom - u_bottom).abs() <= FLOATING_EDGE_THRESHOLD || bottom > u_bottom;
+    // Clamp overhanging edges into `usable` so the result never extends past it.
+    let left = frame.origin.x.clamp(u_left, u_right);
+    let right = frame.max().x.clamp(left, u_right);
+    let top = frame.origin.y.clamp(u_top, u_bottom);
+    let bottom = frame.max().y.clamp(top, u_bottom);
+
+    let mut on_left = left - u_left <= FLOATING_EDGE_THRESHOLD;
+    let mut on_right = u_right - right <= FLOATING_EDGE_THRESHOLD;
+    let mut on_top = top - u_top <= FLOATING_EDGE_THRESHOLD;
+    let mut on_bottom = u_bottom - bottom <= FLOATING_EDGE_THRESHOLD;
 
     if on_left && on_right && on_top && on_bottom {
         if grow {
             return None;
         }
-        left = left.max(u_left);
-        right = right.min(u_right);
-        top = top.max(u_top);
-        bottom = bottom.min(u_bottom);
         on_left = false;
         on_right = false;
         on_top = false;
@@ -401,32 +375,26 @@ pub(crate) fn resize_floating_frame(frame: CGRect, usable: CGRect, grow: bool) -
                        bound_start: f64,
                        bound_end: f64,
                        min_span: f64| {
-        if grow {
-            let s = if on_start {
-                start
-            } else {
-                (start - FLOATING_RESIZE_STEP).max(bound_start)
-            };
-            let e = if on_end {
-                end
-            } else {
-                (end + FLOATING_RESIZE_STEP).min(bound_end)
-            };
-            return (s, e);
-        }
-        let span = end - start;
-        let effective_min = min_span.min(bound_end - bound_start);
-        if span <= effective_min {
-            return (start, end);
-        }
-        let free = usize::from(!on_start) + usize::from(!on_end);
-        if free == 0 {
-            return (start, end);
-        }
-        let max_total_shrink = span - effective_min;
-        let step_each = (FLOATING_RESIZE_STEP).min(max_total_shrink / free as f64);
-        let s = if on_start { start } else { start + step_each };
-        let e = if on_end { end } else { end - step_each };
+        let step = if grow {
+            FLOATING_RESIZE_STEP
+        } else {
+            let effective_min = min_span.min(bound_end - bound_start);
+            let free = usize::from(!on_start) + usize::from(!on_end);
+            if free == 0 || end - start <= effective_min {
+                return (start, end);
+            }
+            -FLOATING_RESIZE_STEP.min((end - start - effective_min) / free as f64)
+        };
+        let s = if on_start {
+            start
+        } else {
+            (start - step).max(bound_start)
+        };
+        let e = if on_end {
+            end
+        } else {
+            (end + step).min(bound_end)
+        };
         (s, e)
     };
 
@@ -735,16 +703,23 @@ mod tests {
 
     #[test]
     fn halves_respect_outer_and_inner_gaps() {
+        use crate::common::config::GapSettings;
+        use crate::layout_engine::utils::compute_tiling_area;
+
         let screen = rect(0., 25., 1440., 875.);
         let mut gaps = GapSettings::default();
-        assert_eq!(usable_area(screen, &gaps), screen);
+        assert_eq!(compute_tiling_area(screen, &gaps), screen);
         assert_eq!(
-            half_frame(usable_area(screen, &gaps), gaps.inner.horizontal, HalfSide::Left),
+            half_frame(
+                compute_tiling_area(screen, &gaps),
+                gaps.inner.horizontal,
+                HalfSide::Left
+            ),
             rect(0., 25., 720., 875.)
         );
         assert_eq!(
             half_frame(
-                usable_area(screen, &gaps),
+                compute_tiling_area(screen, &gaps),
                 gaps.inner.horizontal,
                 HalfSide::Right
             ),
@@ -756,7 +731,7 @@ mod tests {
         gaps.outer.bottom = 8.0;
         gaps.outer.right = 8.0;
         gaps.inner.horizontal = 8.0;
-        let u = usable_area(screen, &gaps);
+        let u = compute_tiling_area(screen, &gaps);
         assert_eq!(u, rect(8., 33., 1424., 859.));
         let left = half_frame(u, gaps.inner.horizontal, HalfSide::Left);
         let right = half_frame(u, gaps.inner.horizontal, HalfSide::Right);
@@ -827,5 +802,11 @@ mod tests {
             resize_floating_frame(rect(310., 310., 200., 150.), usable, false),
             None
         );
+
+        // Overhanging window is clamped inside the usable area on grow.
+        let overhanging = rect(-40., 100., 400., 300.);
+        let grown = resize_floating_frame(overhanging, usable, true).unwrap();
+        assert_eq!(grown.origin.x, 8.);
+        assert_eq!(grown.max().x, 390.);
     }
 }

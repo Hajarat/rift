@@ -31,22 +31,27 @@ pub fn trackpad_vertical_swipe_key(fingers: usize) -> Option<&'static str> {
 /// Only 3- and 4-finger swipes can clash; if neither domain reports a non-zero value
 /// (or a value cannot be read), no note is shown.
 pub fn trackpad_vertical_swipe_conflicts(fingers: usize) -> bool {
+    trackpad_vertical_swipe_conflicts_with(fingers, read_int_preference)
+}
+
+fn trackpad_vertical_swipe_conflicts_with(
+    fingers: usize,
+    read: impl Fn(&str, &str) -> Option<i64>,
+) -> bool {
     let Some(key) = trackpad_vertical_swipe_key(fingers) else {
         return false;
     };
-    let builtin = read_int_preference(BUILTIN_TRACKPAD_DOMAIN, key);
-    let bluetooth = read_int_preference(BLUETOOTH_TRACKPAD_DOMAIN, key);
-    trackpad_values_conflict(fingers, builtin, bluetooth)
+    read(BUILTIN_TRACKPAD_DOMAIN, key).is_some_and(|v| v != 0)
+        || read(BLUETOOTH_TRACKPAD_DOMAIN, key).is_some_and(|v| v != 0)
 }
 
-/// Pure rule for the trackpad conflict note.
-pub fn trackpad_values_conflict(
-    fingers: usize,
-    builtin: Option<i64>,
-    bluetooth: Option<i64>,
-) -> bool {
-    trackpad_vertical_swipe_key(fingers).is_some()
-        && (builtin.is_some_and(|v| v != 0) || bluetooth.is_some_and(|v| v != 0))
+#[cfg(test)]
+fn trackpad_values_conflict(fingers: usize, builtin: Option<i64>, bluetooth: Option<i64>) -> bool {
+    trackpad_vertical_swipe_conflicts_with(fingers, |domain, _| match domain {
+        BUILTIN_TRACKPAD_DOMAIN => builtin,
+        BLUETOOTH_TRACKPAD_DOMAIN => bluetooth,
+        _ => None,
+    })
 }
 
 /// Whether macOS's title-bar double-click action would compete with Rift's.

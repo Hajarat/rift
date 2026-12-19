@@ -22,17 +22,7 @@ impl Reactor {
                 self.space_state.screen_by_space(space).map(|screen| (space, screen.frame))
             });
             single = space_frame.map(|(space, _)| space);
-            visible_space_frames = if matches!(
-                cmd,
-                LayoutCommand::ToggleWindowFloatingWithOptions(_)
-                    | LayoutCommand::MoveNode(_)
-                    | LayoutCommand::ResizeWindowGrow(_)
-                    | LayoutCommand::ResizeWindowShrink(_)
-            ) {
-                space_frame.into_iter().collect()
-            } else {
-                HashMap::default()
-            };
+            visible_space_frames = space_frame.into_iter().collect();
             single.as_slice()
         } else {
             (multiple, visible_space_frames) = self.visible_spaces_for_layout();

@@ -954,6 +954,39 @@ fn focus_suspend(f: &mut FormBuilder) -> Section {
         .footer(message)
 }
 
+fn macos_conflict_note(
+    ui: &Ui,
+    f: &mut FormBuilder,
+    model: &Rc<Model>,
+    text: &str,
+    button_label: &str,
+    url: &'static str,
+    show: impl Fn(&ConfigSource) -> bool + 'static,
+) -> Rc<HStack> {
+    let note_text = Caption::new(ui, text);
+    let open = Button::new(ui, button_label).on_click(move || {
+        Application::open(url);
+    });
+    let note = Rc::new(HStack::new(ui).spacing(8.0).push(note_text).push(open));
+    let refresh_note: Rc<dyn Fn(&HStack, &ConfigSource)> = Rc::new(move |note, source| {
+        note.set_hidden(!show(source));
+    });
+    {
+        let refresh = refresh_note.clone();
+        f.sync(&note, move |note, source| refresh(note, source));
+    }
+    {
+        let weak_model = Rc::downgrade(model);
+        let refresh = refresh_note;
+        f.on_live_refresh(&note, move |note| {
+            if let Some(model) = weak_model.upgrade() {
+                refresh(note, &model.source.borrow());
+            }
+        });
+    }
+    note
+}
+
 fn title_bar_double_click_section(ui: &Ui, f: &mut FormBuilder, model: &Rc<Model>) -> Section {
     use crate::sys::macos_defaults;
 
@@ -971,33 +1004,19 @@ fn title_bar_double_click_section(ui: &Ui, f: &mut FormBuilder, model: &Rc<Model
         row = f.schema_metadata(row, field, |s| &s.settings);
     }
 
-    let note_text = Caption::new(
+    let note = macos_conflict_note(
         ui,
+        f,
+        model,
         "macOS also does something when you double-click a title bar. \
          Set it to Do Nothing so they don’t compete.",
+        "Open Desktop & Dock…",
+        macos_defaults::DESKTOP_SETTINGS_URL,
+        |source| {
+            source.settings.maximize_on_title_bar_double_click
+                && macos_defaults::title_bar_double_click_conflicts()
+        },
     );
-    let open_desktop = Button::new(ui, "Open Desktop & Dock…").on_click(|| {
-        Application::open(macos_defaults::DESKTOP_SETTINGS_URL);
-    });
-    let note = Rc::new(HStack::new(ui).spacing(8.0).push(note_text).push(open_desktop));
-    let refresh_note: Rc<dyn Fn(&HStack, &ConfigSource)> = Rc::new(|note, source| {
-        let show = source.settings.maximize_on_title_bar_double_click
-            && macos_defaults::title_bar_double_click_conflicts();
-        note.set_hidden(!show);
-    });
-    {
-        let refresh = refresh_note.clone();
-        f.sync(&note, move |note, source| refresh(note, source));
-    }
-    {
-        let weak_model = Rc::downgrade(model);
-        let refresh = refresh_note;
-        f.on_live_refresh(&note, move |note| {
-            if let Some(model) = weak_model.upgrade() {
-                refresh(note, &model.source.borrow());
-            }
-        });
-    }
 
     Section::new(ui, "Title bar").row(row).content(note)
 }
@@ -1031,86 +1050,57 @@ fn add_overview_swipe_rows(
         |hint, enabled| hint.set_hidden(*enabled),
     );
 
-    let note_text = Caption::new(
+    let note = macos_conflict_note(
         ui,
+        f,
+        model,
         "macOS also opens Mission Control on this swipe. Turn that off so only one of them opens.",
+        "Open Trackpad…",
+        macos_defaults::TRACKPAD_SETTINGS_URL,
+        |source| {
+            source.settings.ui.mission_control.enabled
+                && source.settings.gestures.overview_swipe
+                && macos_defaults::trackpad_vertical_swipe_conflicts(
+                    source.settings.gestures.fingers,
+                )
+        },
     );
-    let open_trackpad = Button::new(ui, "Open Trackpad…").on_click(|| {
-        Application::open(macos_defaults::TRACKPAD_SETTINGS_URL);
-    });
-    let note = Rc::new(HStack::new(ui).spacing(8.0).push(note_text).push(open_trackpad));
-    let refresh_note: Rc<dyn Fn(&HStack, &ConfigSource)> = Rc::new(|note, source| {
-        let show = source.settings.ui.mission_control.enabled
-            && source.settings.gestures.overview_swipe
-            && macos_defaults::trackpad_vertical_swipe_conflicts(source.settings.gestures.fingers);
-        note.set_hidden(!show);
-    });
-    {
-        let refresh = refresh_note.clone();
-        f.sync(&note, move |note, source| refresh(note, source));
-    }
-    {
-        let weak_model = Rc::downgrade(model);
-        let refresh = refresh_note;
-        f.on_live_refresh(&note, move |note| {
-            if let Some(model) = weak_model.upgrade() {
-                refresh(note, &model.source.borrow());
-            }
-        });
-    }
 
     section.row(row).content(off_hint).content(note)
 }
 
-fn set_mouse_button_slot(
-    source: &mut ConfigSource,
-    button: &str,
-    slot: fn(&mut MouseButtonBinding) -> &mut Option<crate::actor::wm_controller::WmCommand>,
-    value: Option<crate::actor::wm_controller::WmCommand>,
-) {
-    let entry = source.mouse_buttons.entry(button.to_string()).or_default();
-    *slot(entry) = value;
-    if entry.is_empty() {
-        source.mouse_buttons.remove(button);
-    }
-}
-
 fn mouse_buttons_section(ui: &Ui, f: &mut FormBuilder, model: &Rc<Model>) -> Section {
-    let mut section = Section::new(ui, "Mouse buttons");
-    section = section.content(SubsectionTitle::new(ui, "Middle button")).row(
-        super::commands::mouse_button_slot(
-            f,
-            model,
-            "Click",
-            |s| s.mouse_buttons.get("middle").and_then(|b| b.click.clone()),
-            |s, v| set_mouse_button_slot(s, "middle", |b| &mut b.click, v),
-        ),
-    );
+    type SlotFn =
+        fn(&mut MouseButtonBinding) -> &mut Option<crate::actor::wm_controller::WmCommand>;
+    const CLICK: (&str, SlotFn) = ("Click", |b| &mut b.click);
+    const ALL_SLOTS: [(&str, SlotFn); 3] = [
+        CLICK,
+        ("Hold, move left", |b| &mut b.drag_left),
+        ("Hold, move right", |b| &mut b.drag_right),
+    ];
 
-    for (title, key) in [("Button 4", "button4"), ("Button 5", "button5")] {
-        section = section
-            .content(SubsectionTitle::new(ui, title))
-            .row(super::commands::mouse_button_slot(
+    let mut section = Section::new(ui, "Mouse buttons");
+    for (title, key, slots) in [
+        ("Middle button", "middle", &[CLICK][..]),
+        ("Button 4", "button4", &ALL_SLOTS[..]),
+        ("Button 5", "button5", &ALL_SLOTS[..]),
+    ] {
+        section = section.content(SubsectionTitle::new(ui, title));
+        for &(label, slot) in slots {
+            section = section.row(super::commands::mouse_button_slot(
                 f,
                 model,
-                "Click",
-                move |s| s.mouse_buttons.get(key).and_then(|b| b.click.clone()),
-                move |s, v| set_mouse_button_slot(s, key, |b| &mut b.click, v),
-            ))
-            .row(super::commands::mouse_button_slot(
-                f,
-                model,
-                "Hold, move left",
-                move |s| s.mouse_buttons.get(key).and_then(|b| b.drag_left.clone()),
-                move |s, v| set_mouse_button_slot(s, key, |b| &mut b.drag_left, v),
-            ))
-            .row(super::commands::mouse_button_slot(
-                f,
-                model,
-                "Hold, move right",
-                move |s| s.mouse_buttons.get(key).and_then(|b| b.drag_right.clone()),
-                move |s, v| set_mouse_button_slot(s, key, |b| &mut b.drag_right, v),
+                label,
+                move |s| s.mouse_buttons.get(key).cloned().and_then(|mut b| slot(&mut b).clone()),
+                move |s, value| {
+                    let entry = s.mouse_buttons.entry(key.to_string()).or_default();
+                    *slot(entry) = value;
+                    if entry.is_empty() {
+                        s.mouse_buttons.remove(key);
+                    }
+                },
             ));
+        }
     }
 
     section.footer(Caption::new(

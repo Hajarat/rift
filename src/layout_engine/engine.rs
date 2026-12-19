@@ -18,12 +18,12 @@ use crate::common::config::{
 use crate::layout_engine::LayoutSystem;
 use crate::layout_engine::floating::{
     FloatingFullscreenKind, HalfSide, frame_fills_half, half_frame, resize_floating_frame,
-    usable_area,
 };
 use crate::layout_engine::systems::{
     Focus, GroupEdit, HeldLayoutSystem, LayoutEdit, WindowChange, WindowLayoutConstraints,
     WindowQuery,
 };
+use crate::layout_engine::utils::compute_tiling_area;
 use crate::model::app_rules::{AppRuleFrame, AppRuleOutcome, AppRuleResize, AppRuleWorkspaceFocus};
 use crate::model::virtual_workspace::{
     VirtualWorkspace, VirtualWorkspaceId, WorkspaceContext, WorkspaceStore,
@@ -4370,9 +4370,7 @@ impl LayoutEngine {
             .or_else(|| {
                 self.active_floating_windows_in_workspace(window_store, space).first().copied()
             })
-            .filter(|&wid| {
-                self.floating.is_floating(wid) && !window_store.is_temporarily_unavailable(wid)
-            })
+            .filter(|&wid| self.floating.is_floating(wid))
     }
 
     fn toggle_floating_fullscreen(
@@ -4420,90 +4418,69 @@ impl LayoutEngine {
         wid: WindowId,
         direction: Direction,
     ) -> EventResponse {
-        if window_store.is_temporarily_unavailable(wid) {
-            return EventResponse::default();
-        }
         let side = match direction {
             Direction::Left => Some(HalfSide::Left),
             Direction::Right => Some(HalfSide::Right),
             Direction::Up | Direction::Down => None,
         };
-        if let Some(side) = side {
-            if let Some(&screen) = visible_space_frames.get(&space) {
-                let gaps = self.effective_gaps_for_space(space);
-                let usable = usable_area(screen, &gaps);
-                let target_half = half_frame(usable, gaps.inner.horizontal, side);
-                let current_frame = window_store
-                    .window(wid)
-                    .map(|w| w.frame_monotonic)
-                    .or_else(|| self.floating_positions.get(workspace_id, wid));
-                let already_fills = self.floating.fullscreen_kind(wid).is_none()
-                    && (current_frame.is_some_and(|frame| frame_fills_half(frame, target_half))
-                        || self.floating.placed_half(wid) == Some((space, side)));
-                if !already_fills {
-                    self.floating.set_fullscreen(wid, None);
-                    self.floating_positions.store(workspace_id, wid, target_half);
-                    self.floating.set_placed_half(wid, Some((space, side)));
-                    return EventResponse {
-                        changed: true,
-                        layout_space: Some(space),
-                        raise_windows: vec![wid],
-                        focus_window: Some(wid),
-                        ..EventResponse::default()
-                    };
-                }
+        if let Some(side) = side
+            && let Some(&screen) = visible_space_frames.get(&space)
+        {
+            let gaps = self.effective_gaps_for_space(space);
+            let usable = compute_tiling_area(screen, &gaps);
+            let target_half = half_frame(usable, gaps.inner.horizontal, side);
+            let current_frame = window_store
+                .window(wid)
+                .map(|w| w.frame_monotonic)
+                .or_else(|| self.floating_positions.get(workspace_id, wid));
+            let already_fills = self.floating.fullscreen_kind(wid).is_none()
+                && (current_frame.is_some_and(|frame| frame_fills_half(frame, target_half))
+                    || self.floating.placed_half(wid) == Some((space, side)));
+            if !already_fills {
+                self.floating.set_fullscreen(wid, None);
+                self.floating_positions.store(workspace_id, wid, target_half);
+                self.floating.set_placed_half(wid, space, side);
+                return EventResponse {
+                    changed: true,
+                    layout_space: Some(space),
+                    raise_windows: vec![wid],
+                    focus_window: Some(wid),
+                    ..EventResponse::default()
+                };
             }
-            let Some((dest_space, dest_workspace)) = adjacent else {
-                return EventResponse::default();
-            };
-            self.floating.set_fullscreen(wid, None);
-            if !self.relocate_window_to_workspace(
-                window_store,
-                workspace_id,
-                (dest_space, dest_workspace),
-                wid,
-                WindowRelocation::Directional(direction),
-            ) {
-                return EventResponse::default();
-            }
-            if self.floating.is_floating(wid)
-                && let Some(&dest_screen) = visible_space_frames.get(&dest_space)
-            {
-                let dest_gaps = self.effective_gaps_for_space(dest_space);
-                let dest_usable = usable_area(dest_screen, &dest_gaps);
-                let dest_side = side.opposite();
-                let dest_half = half_frame(dest_usable, dest_gaps.inner.horizontal, dest_side);
-                self.floating_positions.store(dest_workspace, wid, dest_half);
-                self.floating.set_placed_half(wid, Some((dest_space, dest_side)));
-            }
-            return EventResponse {
-                changed: true,
-                layout_space: Some(space),
-                transferred_windows: vec![wid],
-                focus_window: Some(wid),
-                ..EventResponse::default()
-            };
         }
 
         let Some((dest_space, dest_workspace)) = adjacent else {
             return EventResponse::default();
         };
-        if self.relocate_window_to_workspace(
+        if !self.relocate_window_to_workspace(
             window_store,
             workspace_id,
             (dest_space, dest_workspace),
             wid,
             WindowRelocation::Directional(direction),
         ) {
-            EventResponse {
-                changed: true,
-                layout_space: Some(space),
-                transferred_windows: vec![wid],
-                focus_window: Some(wid),
-                ..EventResponse::default()
+            return EventResponse::default();
+        }
+        if let Some(side) = side {
+            self.floating.set_fullscreen(wid, None);
+            if self.floating.is_floating(wid)
+                && let Some(&dest_screen) = visible_space_frames.get(&dest_space)
+            {
+                let dest_gaps = self.effective_gaps_for_space(dest_space);
+                let dest_usable = compute_tiling_area(dest_screen, &dest_gaps);
+                let dest_side = side.opposite();
+                let dest_half = half_frame(dest_usable, dest_gaps.inner.horizontal, dest_side);
+                self.floating_positions.store(dest_workspace, wid, dest_half);
+                self.floating.set_placed_half(wid, dest_space, dest_side);
             }
-        } else {
-            EventResponse::default()
+        }
+        EventResponse {
+            changed: true,
+            layout_space: Some(space),
+            transferred_windows: vec![wid],
+            focus_window: Some(wid),
+            ..EventResponse::default()
         }
     }
 
@@ -4515,14 +4492,11 @@ impl LayoutEngine {
         wid: WindowId,
         grow: bool,
     ) -> EventResponse {
-        if window_store.is_temporarily_unavailable(wid) {
-            return EventResponse::default();
-        }
         let Some(&screen) = visible_space_frames.get(&space) else {
             return EventResponse::default();
         };
         let gaps = self.effective_gaps_for_space(space);
-        let usable = usable_area(screen, &gaps);
+        let usable = compute_tiling_area(screen, &gaps);
         let current_frame = match self.floating.fullscreen_kind(wid) {
             Some(FloatingFullscreenKind::Full) => screen,
             Some(FloatingFullscreenKind::WithinGaps) => usable,

@@ -383,10 +383,7 @@ impl Shortcuts {
                 report(&conflict_error, &Err(message.clone()));
                 return Some(message);
             }
-            if matches!(&*pending_command.borrow(), WmCommand::Sequence(steps) if steps.is_empty())
-                || matches!(&*pending_command.borrow(), WmCommand::Wm(WmCmd::Exec(ExecCmd::String(text))) if text.trim().is_empty())
-                || matches!(&*pending_command.borrow(), WmCommand::Wm(WmCmd::PressKeys(spec)) if spec.trim().is_empty())
-            {
+            if command_is_incomplete(&pending_command.borrow()) {
                 let message = "Enter a command before recording its shortcut".to_string();
                 report(&conflict_error, &Err(message.clone()));
                 return Some(message);
@@ -1020,13 +1017,7 @@ impl Shortcuts {
         };
         show_parameters();
         let current = template(&command).unwrap_or(actions().len() - 1);
-        let groups = (0..SECTIONS.len()).map(|section| {
-            actions()
-                .iter()
-                .filter(move |(group, _, _)| *group == section)
-                .map(|(_, name, _)| *name)
-                .collect::<Vec<_>>()
-        });
+        let groups = action_groups();
         let selected = draft.clone();
         let picked = Cell::new(current);
         let (conflict_panel, conflict_message) = (conflicts.clone(), Rc::downgrade(&message));
@@ -1154,6 +1145,24 @@ impl Shortcuts {
     }
 }
 
+fn command_is_incomplete(cmd: &WmCommand) -> bool {
+    matches!(cmd, WmCommand::Sequence(steps) if steps.is_empty())
+        || matches!(cmd, WmCommand::Wm(WmCmd::Exec(ExecCmd::String(text))) if text.trim().is_empty())
+        || matches!(cmd, WmCommand::Wm(WmCmd::PressKeys(spec)) if spec.trim().is_empty())
+}
+
+fn action_groups() -> Vec<Vec<&'static str>> {
+    (0..SECTIONS.len())
+        .map(|section| {
+            actions()
+                .iter()
+                .filter(move |(group, _, _)| *group == section)
+                .map(|(_, name, _)| *name)
+                .collect()
+        })
+        .collect()
+}
+
 /// Action picker + parameter control for one mouse button slot (`click`, `drag_left`, `drag_right`).
 pub(super) fn mouse_button_slot(
     f: &mut FormBuilder,
@@ -1164,7 +1173,6 @@ pub(super) fn mouse_button_slot(
 ) -> SettingsRow {
     let ui = f.ui;
     let message = Rc::new(ValidationMessage::new(&ui));
-    let get = Rc::new(get);
     let submit = {
         let model = Rc::downgrade(model);
         let error = Rc::downgrade(&message);
@@ -1182,15 +1190,8 @@ pub(super) fn mouse_button_slot(
         })
     };
 
-    let groups: Vec<Vec<&'static str>> = std::iter::once(vec!["Nothing"])
-        .chain((0..SECTIONS.len()).map(|section| {
-            actions()
-                .iter()
-                .filter(move |(group, _, _)| *group == section)
-                .map(|(_, name, _)| *name)
-                .collect::<Vec<_>>()
-        }))
-        .collect();
+    let groups: Vec<Vec<&'static str>> =
+        std::iter::once(vec!["Nothing"]).chain(action_groups()).collect();
 
     let params_host = Rc::new(HStack::new(&ui).spacing(6.0));
     let draft: Rc<RefCell<Option<WmCommand>>> = Rc::new(RefCell::new(None));
@@ -1228,12 +1229,6 @@ pub(super) fn mouse_button_slot(
         })
     };
 
-    let is_incomplete = |cmd: &WmCommand| {
-        matches!(cmd, WmCommand::Sequence(steps) if steps.is_empty())
-            || matches!(cmd, WmCommand::Wm(WmCmd::Exec(ExecCmd::String(text))) if text.trim().is_empty())
-            || matches!(cmd, WmCommand::Wm(WmCmd::PressKeys(spec)) if spec.trim().is_empty())
-    };
-
     let picker = {
         let submit = submit.clone();
         let draft = draft.clone();
@@ -1251,7 +1246,7 @@ pub(super) fn mouse_button_slot(
                 return;
             };
             let cmd = sample.clone();
-            if is_incomplete(&cmd) {
+            if command_is_incomplete(&cmd) {
                 *draft.borrow_mut() = Some(cmd.clone());
                 rebuild(Some(cmd), true);
             } else {
@@ -1263,9 +1258,9 @@ pub(super) fn mouse_button_slot(
     };
     picker.accessibility_label(label);
 
-    let (sync_get, sync_draft, sync_rebuild) = (get.clone(), draft.clone(), rebuild_params.clone());
+    let (sync_draft, sync_rebuild) = (draft.clone(), rebuild_params.clone());
     f.sync(&picker, move |picker, source| {
-        let stored = sync_get(source);
+        let stored = get(source);
         if stored.is_some() {
             *sync_draft.borrow_mut() = None;
         }
