@@ -1,4 +1,4 @@
-// Modified in the Hajarat/rift fork, December 2026: notify reactor on session lock and overlay on active space changes; tell shown fullscreen Spaces apart.
+// Modified in the Hajarat/rift fork, December 2026: notify reactor on session lock and overlay on active space changes; tell shown fullscreen Spaces apart; feed the desktop merge actor.
 //! Authoritative native display/space state for Rift.
 //!
 //! This actor is the only place that should translate macOS display, space, and
@@ -30,7 +30,7 @@ use objc2_core_foundation::CGSize;
 use objc2_foundation::MainThreadMarker;
 
 use crate::actor;
-use crate::actor::{reactor, wm_controller};
+use crate::actor::{desktop_merge, reactor, wm_controller};
 use crate::common::collections::{HashMap, HashSet};
 use crate::sys::dispatch::DispatchExt;
 use crate::sys::screen::{CoordinateConverter, ScreenCache, ScreenInfo, SpaceId};
@@ -224,6 +224,7 @@ pub struct SpacesActor {
     reactor_tx: reactor::Sender,
     wm_tx: wm_controller::Sender,
     overlay_tx: Option<crate::actor::overlay::Sender>,
+    desktop_merge_tx: Option<desktop_merge::Sender>,
     state: AuthorityState,
 }
 
@@ -235,6 +236,17 @@ impl SpacesActor {
     pub fn with_overlay(mut self, overlay_tx: crate::actor::overlay::Sender) -> Self {
         self.overlay_tx = Some(overlay_tx);
         self
+    }
+
+    pub fn with_desktop_merge(mut self, tx: desktop_merge::Sender) -> Self {
+        self.desktop_merge_tx = Some(tx);
+        self
+    }
+
+    fn tell_desktop_merge(&self, event: desktop_merge::Event) {
+        if let Some(tx) = &self.desktop_merge_tx {
+            _ = tx.send(event);
+        }
     }
 
     fn new_with_state(
@@ -250,6 +262,7 @@ impl SpacesActor {
                 reactor_tx,
                 wm_tx,
                 overlay_tx: None,
+                desktop_merge_tx: None,
                 state,
             },
             sender,
@@ -279,6 +292,7 @@ impl SpacesActor {
         match event {
             Event::SystemWillSleep => {
                 self.state.sleeping = true;
+                self.tell_desktop_merge(desktop_merge::Event::Held(true));
                 self.invalidate_topology();
                 self.state.recovering_membership = false;
                 if let Some(screen_cache) = self.state.screen_cache.as_mut() {
@@ -287,6 +301,7 @@ impl SpacesActor {
             }
             Event::SystemDidWake => {
                 self.state.sleeping = false;
+                self.tell_desktop_merge(desktop_merge::Event::Held(self.lifecycle_quarantined()));
                 self.reactor_tx.send(reactor::Event::SystemWoke);
                 if let Some(screen_cache) = self.state.screen_cache.as_mut() {
                     screen_cache.mark_sleeping(false);
@@ -302,6 +317,7 @@ impl SpacesActor {
                     return;
                 }
                 self.state.session_inactive = true;
+                self.tell_desktop_merge(desktop_merge::Event::Held(true));
                 self.invalidate_topology();
                 self.state.recovering_membership = false;
             }
@@ -310,6 +326,7 @@ impl SpacesActor {
                     return;
                 }
                 self.state.session_inactive = false;
+                self.tell_desktop_merge(desktop_merge::Event::Held(self.lifecycle_quarantined()));
                 self.reactor_tx.send(reactor::Event::SessionDidBecomeActive);
                 if let Some(screen_cache) = self.state.screen_cache.as_mut() {
                     screen_cache.mark_dirty();
@@ -1171,6 +1188,9 @@ impl SpacesActor {
             Some(forwarded.screens.iter().map(|screen| screen.space).collect());
         self.state.awaiting_space_switch_confirmation = false;
         let membership_complete = forwarded.membership_complete;
+        self.tell_desktop_merge(desktop_merge::Event::Screens(desktop_merge::Screen::all(
+            &forwarded,
+        )));
         self.wm_tx.send(wm_controller::WmEvent::SpaceStateUpdated(forwarded, converter));
         if self.state.display_churn_active {
             tracing::info!(revision = self.state.revision,

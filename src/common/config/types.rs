@@ -1,6 +1,6 @@
 // Modified in the Hajarat/rift fork, December 2026: reasons on its allow attributes, for the lint gates.
 // Also three layouts (bsp, master_stack, scrolling) and a workspace floating flag.
-// Also new apps on the focused display.
+// Also new apps on the focused display, and merging desktops when a screen is unplugged.
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -713,15 +713,6 @@ pub struct Settings {
         aliases = "auto switch workspace activation follow focus"
     )]
     pub auto_switch_workspace_on_activation: bool,
-    /// Apps often reopen where they were last closed. With several screens, their first windows
-    /// move to the one you're using instead.
-    #[serde(default = "yes")]
-    #[setting(
-        label = "Open new apps on the screen you’re using",
-        group = "general",
-        aliases = "launch display monitor focused new window"
-    )]
-    pub open_apps_on_focused_display: bool,
     /// Apps that should not trigger automatic workspace switching when activated.
     /// List of bundle identifiers (e.g., "com.apple.Spotlight") that often
     /// inappropriately steal focus and shouldn't cause workspace switches.
@@ -767,6 +758,27 @@ pub struct Settings {
         aliases = "configuration file automatic reload toml"
     )]
     pub hot_reload: bool,
+
+    // A config file can give the settings as an array, so new ones go last.
+    /// Apps often reopen where they were last closed. With several screens, their first windows
+    /// move to the one you're using instead.
+    #[serde(default = "yes")]
+    #[setting(
+        label = "Open new apps on the screen you’re using",
+        group = "general",
+        aliases = "launch display monitor focused new window"
+    )]
+    pub open_apps_on_focused_display: bool,
+    /// When one screen is left, its desktops become one. This also closes desktops you made
+    /// yourself; their windows move to the one that stays. Mission Control opens briefly while
+    /// it happens.
+    #[serde(default = "yes")]
+    #[setting(
+        label = "Merge desktops when you unplug a screen",
+        group = "general",
+        aliases = "spaces display monitor disconnect mission control"
+    )]
+    pub merge_desktops_on_unplug: bool,
 }
 
 #[derive(Serialize, Deserialize, Debug, Copy, Clone, Eq, PartialEq)]

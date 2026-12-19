@@ -1,5 +1,5 @@
 // Modified in the Hajarat/rift fork, December 2026: reasons on its allow attributes, for the lint
-// gates; the unused from_window_id removed.
+// gates; the unused from_window_id removed; running a named action, and identifiers.
 use std::error::Error as StdError;
 use std::ffi::c_void;
 use std::fmt;
@@ -239,6 +239,12 @@ impl AXUIElement {
         Ok(string.to_string())
     }
 
+    pub fn identifier(&self) -> Result<String> {
+        let value = self.copy_required_attribute("AXIdentifier")?;
+        let string = self.downcast::<CFString>(value)?;
+        Ok(string.to_string())
+    }
+
     pub fn frontmost(&self) -> Result<bool> { self.bool_attribute("AXFrontmost") }
 
     pub fn main_window(&self) -> Result<AXUIElement> {
@@ -303,17 +309,24 @@ impl AXUIElement {
         self.set_attribute_value(attr.as_ref(), value.as_ref())
     }
 
+    /// Runs one of the element's accessibility actions, such as a button's press.
+    pub fn perform_action(&self, name: &'static str) -> Result<()> {
+        let action = CFString::from_static_str(name);
+        // SAFETY: the element and the action name are live for the call.
+        match unsafe { self.inner.perform_action(action.as_ref()) } {
+            AXError::Success => Ok(()),
+            error => Err(Error::Ax(error)),
+        }
+    }
+
     pub fn raise(&self) -> Result<()> {
-        let action = CFString::from_static_str("AXRaise");
-        let status = unsafe { self.inner.perform_action(action.as_ref()) };
         // Some apps (Rex, intermittently) refuse AXRaise. Nothing can raise such a
         // window, and a focus target is already brought front by its make-key
         // request. Failing here would leave the focus unconfirmed until the raise
         // manager's timeout, stalling focus-follows-mouse.
-        if status == AXError::Success || status == AXError::ActionUnsupported {
-            Ok(())
-        } else {
-            Err(Error::Ax(status))
+        match self.perform_action("AXRaise") {
+            Err(Error::Ax(AXError::ActionUnsupported)) => Ok(()),
+            result => result,
         }
     }
 

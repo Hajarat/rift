@@ -50,6 +50,13 @@ auto_switch_workspace_on_activation = true
 # the pointer's display.
 open_apps_on_focused_display = true
 
+# Merge the desktops into one when unplugging a display leaves a single one. macOS moves the
+# desktops of an unplugged display onto the one that is left, and each has its own workspaces.
+# This also closes desktops you made yourself; their windows move to the desktop that stays,
+# which is the one the unplugged display last showed. Mission Control opens briefly while it
+# happens. It needs macOS 27 and does nothing on macOS 26.
+merge_desktops_on_unplug = true
+
 # Prevent certain apps from stealing focus/causing workspace switches
 # Provide bundle identifiers (e.g., "com.apple.Spotlight")
 # Examples:

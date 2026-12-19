@@ -140,7 +140,8 @@ if [ ! -L "$glow" ] || [ ! -f "$mic/miclevel" ]; then
 fi
 
 # Scripts whose jobs Rift does itself: each link goes only when it is this checkout's.
-for script in rift/other-screen.sh hammerspoon/open-here.lua hammerspoon/rift-fit.lua; do
+for script in rift/other-screen.sh hammerspoon/open-here.lua hammerspoon/rift-fit.lua \
+  hammerspoon/desktop-merge.lua; do
   case "$script" in
     rift/*) old="$HOME/.config/$script" ;;
     *) old="$HOME/.$script" ;;

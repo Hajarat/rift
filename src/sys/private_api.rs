@@ -341,6 +341,9 @@ private_functions! {
     unsafe fn CoreDockGetAutoHideEnabled() -> bool;
     ["menu bar and Dock geometry", false]
     unsafe fn CoreDockGetOrientationAndPinning(orientation: *mut i32, pinning: *mut i32) -> bool;
+    /// `argument` is unused: 0.
+    ["merging desktops", Default::default()]
+    unsafe fn CoreDockSendNotification(notification: *mut CFString, argument: c_int);
     ["menu bar and Dock geometry", false]
     unsafe fn SLSGetDockRectWithReason(cid: cid_t, rect: *mut CGRect, reason: *mut i32) -> bool;
     ["window queries", std::ptr::null_mut()]

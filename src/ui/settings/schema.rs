@@ -1,4 +1,5 @@
-// Modified in the Hajarat/rift fork, December 2026: reasons on its allow attributes, for the lint gates.
+// Modified in the Hajarat/rift fork, December 2026: reasons on its allow attributes, for the lint gates;
+// no row for a setting this macOS does not support.
 //! Native controls generated from config metadata, using the same ConfigActor
 //! submission and sheet draft ownership as handcrafted Settings controls.
 use cgs::controls::{NumberField, NumberSlider, Popup, Slider, Switch};
@@ -29,7 +30,7 @@ impl FormBuilder {
         get: fn(&ConfigSource) -> &T,
         set: fn(&mut ConfigSource) -> &mut T,
     ) -> Section {
-        for field in T::fields().iter().filter(|field| field.group == group) {
+        for field in T::fields().iter().filter(|f| f.group == group && is_available(f.key)) {
             if let Some(row) = self.schema_field(field, get, set) {
                 section = section.row(row);
             }
@@ -321,6 +322,11 @@ impl FormBuilder {
         }
         row
     }
+}
+
+/// Whether a setting does anything on this macOS. One that doesn't has no row.
+pub(super) fn is_available(key: &str) -> bool {
+    key != "merge_desktops_on_unplug" || crate::actor::desktop_merge::supported()
 }
 
 pub(super) fn setting_identifier<T>(key: &str) -> String {

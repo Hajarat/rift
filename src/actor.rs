@@ -1,4 +1,4 @@
-// Modified in the Hajarat/rift fork, December 2026: overlay and dictation actor modules.
+// Modified in the Hajarat/rift fork, December 2026: overlay, dictation and desktop merge actor modules.
 use tokio::sync::mpsc::error::SendError;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tracing::Span;
@@ -6,6 +6,7 @@ use tracing::Span;
 pub mod app;
 pub mod config;
 pub mod config_watcher;
+pub mod desktop_merge;
 pub mod dictation;
 pub mod drag;
 pub mod gesture;

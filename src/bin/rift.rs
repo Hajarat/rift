@@ -1,4 +1,4 @@
-// Modified in the Hajarat/rift fork, December 2026: the crash guard, safe mode for startup errors, and the private symbol check; the dictation glow actor.
+// Modified in the Hajarat/rift fork, December 2026: the crash guard, safe mode for startup errors, and the private symbol check; the dictation glow and desktop merge actors.
 use std::future::Future;
 use std::path::PathBuf;
 use std::process;
@@ -331,7 +331,13 @@ Control), then choose Restart."
 
     let (spaces_actor, spaces_tx) =
         SpacesActor::new(events_tx.clone(), wm_controller_sender.clone());
-    let spaces_actor = spaces_actor.with_overlay(overlay_tx.clone());
+    let (merge_tx, merge_rx) = std::sync::mpsc::channel();
+    let merge_desktops = config.settings.merge_desktops_on_unplug;
+    spawn_supervised("desktop_merge", move || async move {
+        rift_wm::actor::desktop_merge::run(merge_rx, merge_desktops)
+    });
+    let wm_controller = wm_controller.with_desktop_merge(merge_tx.clone());
+    let spaces_actor = spaces_actor.with_overlay(overlay_tx.clone()).with_desktop_merge(merge_tx);
     events_tx.send(reactor::Event::RegisterSenders {
         wm: wm_controller_sender.clone(),
         spaces: spaces_tx.clone(),

@@ -1,4 +1,4 @@
-// Modified in the Hajarat/rift fork, December 2026: cover overlay Space changes.
+// Modified in the Hajarat/rift fork, December 2026: cover overlay Space changes and the desktop merge feed.
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 
 use super::*;
@@ -1194,5 +1194,24 @@ fn the_snapshot_tells_shown_fullscreen_spaces_from_hidden_ones() {
         for (screen, space) in state.screens.iter().zip([left, right]) {
             assert_eq!(screen.space, (!shown.contains(&space)).then_some(space));
         }
+    }
+}
+
+#[test]
+fn the_desktop_merge_hears_of_accepted_snapshots_and_held_sessions() {
+    let (tx, merge) = std::sync::mpsc::channel();
+    let mut rig = Rig::new();
+    rig.actor.desktop_merge_tx = Some(tx);
+    let mut heard = || merge.try_iter().map(|event| format!("{event:?}")).collect::<Vec<_>>();
+    let accepted = rig.tick(0, Some(sample(vec![screen(1, "a", 1)])));
+    assert_eq!(heard().len(), usize::from(accepted.is_some()));
+    for (event, held) in [
+        (Event::SessionDidResignActive, true),
+        (Event::SystemWillSleep, true),
+        (Event::SystemDidWake, true),
+        (Event::SessionDidBecomeActive, false),
+    ] {
+        rig.event(event);
+        assert_eq!(heard(), [format!("Held({held})")]);
     }
 }

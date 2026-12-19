@@ -1,5 +1,5 @@
 // Modified in the Hajarat/rift fork, December 2026: forward space state updates to the overlay actor.
-// Also forward the start of an app to the reactor.
+// Also forward the start of an app to the reactor, and the merge setting to its actor.
 //! The WM Controller handles major events like enabling and disabling the
 //! window manager on certain spaces and launching app threads. It also
 //! controls hotkey registration.
@@ -212,6 +212,7 @@ pub struct WmController {
     overlay_tx: Option<crate::actor::overlay::Sender>,
     mission_control_tx: Option<mission_control::Sender>,
     window_tx_store: Option<WindowTxStore>,
+    desktop_merge_tx: Option<crate::actor::desktop_merge::Sender>,
     receiver: Receiver,
     sender: Sender,
     apps: AppLifecycle,
@@ -311,6 +312,7 @@ impl WmController {
             overlay_tx: Some(overlay_tx),
             mission_control_tx,
             window_tx_store,
+            desktop_merge_tx: None,
             receiver,
             sender: sender.clone(),
             apps: AppLifecycle::default(),
@@ -318,6 +320,11 @@ impl WmController {
             next_observation: 0,
         };
         (this, sender)
+    }
+
+    pub fn with_desktop_merge(mut self, tx: crate::actor::desktop_merge::Sender) -> Self {
+        self.desktop_merge_tx = Some(tx);
+        self
     }
 
     pub async fn run(mut self) {
@@ -462,6 +469,11 @@ impl WmController {
                 if !new_cfg.settings.ui.mission_control.enabled {
                     self.mission_control_tx.take();
                     self.input_tx.send(input::Request::ReleaseMissionControl);
+                }
+                if let Some(tx) = &self.desktop_merge_tx {
+                    _ = tx.send(crate::actor::desktop_merge::Event::Enabled(
+                        new_cfg.settings.merge_desktops_on_unplug,
+                    ));
                 }
                 self.config.config = new_cfg;
 

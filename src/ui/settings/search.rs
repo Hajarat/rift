@@ -1,4 +1,4 @@
-// Modified in the Hajarat/rift fork, December 2026: three layouts (bsp, master_stack, scrolling) and a workspace floating flag; the Dictation Glow page.
+// Modified in the Hajarat/rift fork, December 2026: three layouts (bsp, master_stack, scrolling) and a workspace floating flag; the Dictation Glow page; no result for a setting this macOS does not support.
 //! Searchable settings destinations, without constructing hidden page trees.
 use cgs::settings::SettingsSearchRow;
 
@@ -332,7 +332,8 @@ fn catalog() -> &'static [Entry] {
             layout: Option<LayoutMode>,
             location: &str,
         ) {
-            for field in T::fields().iter().filter(|field| field.group == group) {
+            let fields = T::fields().iter();
+            for field in fields.filter(|f| f.group == group && super::schema::is_available(f.key)) {
                 out.push(Draft {
                     title: field.title.split(" (").next().unwrap_or(field.title),
                     location: location.to_owned(),
@@ -524,6 +525,19 @@ mod tests {
             "match every query word"
         );
         assert!(results("   ").is_empty());
+    }
+
+    #[test]
+    fn a_setting_this_macos_lacks_is_not_found() {
+        let found = |query: &str, title: &str| results(query).iter().any(|r| r.title == title);
+        assert!(found(
+            "open new apps",
+            "Open new apps on the screen you’re using"
+        ));
+        assert_eq!(
+            found("merge desktops", "Merge desktops when you unplug a screen"),
+            crate::actor::desktop_merge::supported()
+        );
     }
 
     #[test]

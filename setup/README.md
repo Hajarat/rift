@@ -16,7 +16,8 @@ Run it again after adding a file or changing a `.swift` file.
 - Rift itself is not installed from here. Take the app from the `fork-build` workflow.
 - When a feature moves into Rift, remove its Hammerspoon script in the same change, or both will react.
   The border and the dictation glow have moved (Settings › Border and Settings › Dictation Glow), and so
-  have opening apps on the focused screen (Settings › General) and the “other screen” shortcuts (the
-  `next` display). `install.sh` removes their old links when they point into this checkout.
+  have opening apps on the focused screen and merging desktops when a screen is unplugged (both in
+  Settings › General), and the “other screen” shortcuts (the `next` display). `install.sh` removes their
+  old links when they point into this checkout.
 - In macOS settings, three-finger trackpad swipes are off and double-clicking a title bar does nothing, so
   they don't compete with these.

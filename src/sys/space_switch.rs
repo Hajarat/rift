@@ -1,4 +1,5 @@
-// Modified in the Hajarat/rift fork, December 2026: cgevent_data_round_trip, the entry point of its fuzz target.
+// Modified in the Hajarat/rift fork, December 2026: cgevent_data_round_trip, the entry point of its fuzz target;
+// opening and closing macOS's Mission Control.
 // references:
 // https://github.com/mgbowen/FasterSwiper
 // https://github.com/jurplel/InstantSpaceSwitcher/issues/72
@@ -7,7 +8,7 @@ use std::mem::size_of;
 
 use dispatchr::queue;
 use dispatchr::time::Time;
-use objc2_core_foundation::{CFData, CFRetained};
+use objc2_core_foundation::{CFData, CFRetained, CFString};
 use objc2_core_graphics::{CGEvent, CGEventField};
 use objc2_foundation::NSProcessInfo;
 use once_cell::sync::Lazy;
@@ -61,6 +62,13 @@ const K_CGEVENT_DATA_HID_FIELD: u16 = 4205;
 const K_CGEVENT_DATA_VERSION: i32 = 2;
 const K_FIXED_16_16_SCALE: f64 = 65536.0;
 const K_IOHID_EVENT_PHASE_SHIFT: u32 = 24;
+
+/// Opens macOS's Mission Control, or closes it when it is open.
+pub fn toggle_mission_control() {
+    let name = CFString::from_static_str("com.apple.expose.awake");
+    // SAFETY: the name is live for the call, which takes no other pointer.
+    unsafe { super::private_api::CoreDockSendNotification(CFRetained::as_ptr(&name).as_ptr(), 0) };
+}
 
 static IS_MACOS_27_OR_NEWER: Lazy<bool> = Lazy::new(|| {
     let version = NSProcessInfo::processInfo().operatingSystemVersion();

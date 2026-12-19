@@ -99,7 +99,7 @@ if [ -L "$old/miclevel.swift" ] && in_this_repo "$old/miclevel.swift"; then
 fi
 # Rift does these jobs itself now.
 for old in "$HOME/.config/rift/other-screen.sh" "$HOME/.hammerspoon/open-here.lua" \
-  "$HOME/.hammerspoon/rift-fit.lua"; do
+  "$HOME/.hammerspoon/rift-fit.lua" "$HOME/.hammerspoon/desktop-merge.lua"; do
   if [ -L "$old" ] && in_this_repo "$old"; then
     rm -f "$old"
     echo "removed old link $old"

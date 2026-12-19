@@ -1,6 +1,7 @@
 // Modified in the Hajarat/rift fork, December 2026: reasons on its allow attributes, for the lint
 // gates; the unused diagnostic helpers removed; AppKit's visible frame when macOS lacks a function
-// that places the menu bar or the Dock; a test stand-in for the active display.
+// that places the menu bar or the Dock; a test stand-in for the active display;
+// the connected displays from any thread.
 use std::cmp::Ordering;
 use std::mem::MaybeUninit;
 use std::ptr::NonNull;
@@ -524,62 +525,74 @@ struct NSScreenInfo {
 pub struct Actual {
     mtm: MainThreadMarker,
 }
+/// The UUIDs of the displays connected right now. Unlike `ScreenCache`, callable on any thread.
+pub fn active_display_uuids() -> Vec<String> {
+    let displays = active_displays().unwrap_or_default();
+    displays.iter().map(|display| uuid_of_display(display).to_string()).collect()
+}
+
+fn active_displays() -> Result<Vec<CGScreenInfo>, CGError> {
+    const MAX_SCREENS: usize = 64;
+    let mut ids: MaybeUninit<[CGDirectDisplayID; MAX_SCREENS]> = MaybeUninit::uninit();
+    let mut count: u32 = 0;
+    let ids = unsafe {
+        let err = CGGetActiveDisplayList(
+            MAX_SCREENS as u32,
+            ids.as_mut_ptr() as *mut CGDirectDisplayID,
+            &mut count,
+        );
+        if err != CGError::Success {
+            return Err(err);
+        }
+        std::slice::from_raw_parts(ids.as_ptr() as *const u32, count as usize)
+    };
+    Ok(ids
+        .iter()
+        .map(|&cg_id| CGScreenInfo {
+            cg_id: ScreenId(cg_id),
+            bounds: CGDisplayBounds(cg_id),
+        })
+        .collect())
+}
+
+fn uuid_of_display(screen: &CGScreenInfo) -> CFRetained<CFString> {
+    unsafe {
+        if let Some(uuid) = NonNull::new(CGDisplayCreateUUIDFromDisplayID(screen.cg_id.0)) {
+            let uuid_str = CFUUIDCreateString(std::ptr::null_mut(), uuid.as_ptr());
+            CFRelease(uuid.as_ptr());
+            if let Some(uuid_str) = NonNull::new(uuid_str) {
+                return CFRetained::from_raw(uuid_str);
+            } else {
+                warn!(
+                    "CGDisplayCreateUUIDFromDisplayID returned invalid string for {:?}",
+                    screen
+                );
+            }
+        } else {
+            warn!(
+                "CGDisplayCreateUUIDFromDisplayID returned null for display {:?}",
+                screen.cg_id
+            );
+        }
+        let managed = CGSCopyBestManagedDisplayForRect(main_connection(), screen.bounds);
+        if let Some(managed) = NonNull::new(managed) {
+            CFRetained::from_raw(managed)
+        } else {
+            warn!(
+                "CGSCopyBestManagedDisplayForRect returned null for display {:?}",
+                screen.cg_id
+            );
+            CFString::from_str("")
+        }
+    }
+}
+
 #[allow(private_interfaces, reason = "the type is internal to this trait")]
 impl System for Actual {
-    fn cg_screens(&self) -> Result<Vec<CGScreenInfo>, CGError> {
-        const MAX_SCREENS: usize = 64;
-        let mut ids: MaybeUninit<[CGDirectDisplayID; MAX_SCREENS]> = MaybeUninit::uninit();
-        let mut count: u32 = 0;
-        let ids = unsafe {
-            let err = CGGetActiveDisplayList(
-                MAX_SCREENS as u32,
-                ids.as_mut_ptr() as *mut CGDirectDisplayID,
-                &mut count,
-            );
-            if err != CGError::Success {
-                return Err(err);
-            }
-            std::slice::from_raw_parts(ids.as_ptr() as *const u32, count as usize)
-        };
-        Ok(ids
-            .iter()
-            .map(|&cg_id| CGScreenInfo {
-                cg_id: ScreenId(cg_id),
-                bounds: CGDisplayBounds(cg_id),
-            })
-            .collect())
-    }
+    fn cg_screens(&self) -> Result<Vec<CGScreenInfo>, CGError> { active_displays() }
 
     fn display_uuid(&self, screen: &CGScreenInfo) -> CFRetained<CFString> {
-        unsafe {
-            if let Some(uuid) = NonNull::new(CGDisplayCreateUUIDFromDisplayID(screen.cg_id.0)) {
-                let uuid_str = CFUUIDCreateString(std::ptr::null_mut(), uuid.as_ptr());
-                CFRelease(uuid.as_ptr());
-                if let Some(uuid_str) = NonNull::new(uuid_str) {
-                    return CFRetained::from_raw(uuid_str);
-                } else {
-                    warn!(
-                        "CGDisplayCreateUUIDFromDisplayID returned invalid string for {:?}",
-                        screen
-                    );
-                }
-            } else {
-                warn!(
-                    "CGDisplayCreateUUIDFromDisplayID returned null for display {:?}",
-                    screen.cg_id
-                );
-            }
-            let managed = CGSCopyBestManagedDisplayForRect(main_connection(), screen.bounds);
-            if let Some(managed) = NonNull::new(managed) {
-                CFRetained::from_raw(managed)
-            } else {
-                warn!(
-                    "CGSCopyBestManagedDisplayForRect returned null for display {:?}",
-                    screen.cg_id
-                );
-                CFString::from_str("")
-            }
-        }
+        uuid_of_display(screen)
     }
 
     fn ns_screens(&self) -> Vec<NSScreenInfo> {

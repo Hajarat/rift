@@ -45,6 +45,9 @@ auto_switch_workspace_on_activation = true
 # Open an app's first windows on the screen in use when it starts, not where it was last closed.
 open_apps_on_focused_display = true
 
+# One desktop per screen: merge what an unplugged screen leaves behind.
+merge_desktops_on_unplug = true
+
 # Prevent certain apps from stealing focus/causing workspace switches
 # Provide bundle identifiers (e.g., "com.apple.Spotlight")
 # Examples:

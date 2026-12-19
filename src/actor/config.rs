@@ -1,4 +1,4 @@
-// Modified in the Hajarat/rift fork, December 2026: three layouts (bsp, master_stack, scrolling) and a workspace floating flag.
+// Modified in the Hajarat/rift fork, December 2026: three layouts (bsp, master_stack, scrolling) and a workspace floating flag; a note when the config asks to merge desktops and this macOS does not.
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::SyncSender;
 
@@ -259,6 +259,7 @@ impl ConfigActor {
                 for warning in crate::common::config::removed_layout_warnings(&text) {
                     tracing::warn!("{}: {warning}", self.config_path.display());
                 }
+                crate::actor::desktop_merge::note_unsupported(&text);
                 self.disk = Some(text);
             }
             ConfigCommand::Set { key, value } => {
