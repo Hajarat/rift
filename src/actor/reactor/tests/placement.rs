@@ -417,6 +417,7 @@ fn late_identification_matches_known_bundle_across_signal_combinations() {
         announce(&mut reactor);
         reactor.launches.age(Duration::from_secs(10));
         reactor.handle_event(Event::ApplicationGloballyActivated(APP));
+        reactor.handle_event(Event::ApplicationGloballyActivated(1));
         reactor.launches.age(Duration::from_secs(7));
         reactor.space_state.command_space = Some(a);
         reactor.handle_event(Event::ApplicationGloballyActivated(APP));
