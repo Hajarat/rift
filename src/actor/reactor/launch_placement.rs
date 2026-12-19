@@ -38,16 +38,19 @@ struct Announcement {
 struct Window {
     display: String,
     since: Instant,
+    /// Arrival sequence of the signal that created this window, for cross-process ordering.
+    seq: u64,
     first_window: Option<Instant>,
     /// True when this window came from a windowless activation rather than a launch start.
     from_activation: bool,
 }
 
 impl Window {
-    fn new(display: String, since: Instant, from_activation: bool) -> Self {
+    fn new(display: String, since: Instant, seq: u64, from_activation: bool) -> Self {
         Self {
             display,
             since,
+            seq,
             first_window: None,
             from_activation,
         }
@@ -64,15 +67,32 @@ impl Window {
 /// Chronological event observed for a process whose bundle is not yet known.
 #[derive(Debug)]
 enum PendingEvent {
-    Started { display: String, at: Instant },
-    Activated { display: String, at: Instant },
-    WindowOpened { at: Instant },
+    Started {
+        display: String,
+        at: Instant,
+        seq: u64,
+    },
+    Activated {
+        display: String,
+        at: Instant,
+        seq: u64,
+    },
+    WindowOpened {
+        at: Instant,
+    },
 }
 
 impl PendingEvent {
     fn at(&self) -> Instant {
         match *self {
             Self::Started { at, .. } | Self::Activated { at, .. } | Self::WindowOpened { at } => at,
+        }
+    }
+
+    fn seq(&self) -> Option<u64> {
+        match *self {
+            Self::Started { seq, .. } | Self::Activated { seq, .. } => Some(seq),
+            Self::WindowOpened { .. } => None,
         }
     }
 
@@ -99,15 +119,29 @@ struct Process {
     /// Sequence of this process's actual start (`WillLaunch` or `Carbon`), or `None` for a
     /// running process known only from a windowless activation.
     start_seq: Option<u64>,
+    /// Timestamp of that actual start, used to bound retention of past-start evidence.
+    start_at: Option<Instant>,
     carbon_reported: bool,
     state: State,
+}
+
+impl Process {
+    fn earliest_seq(&self) -> Option<u64> {
+        let pending_seq = match &self.state {
+            State::Pending { events } => events.first().and_then(PendingEvent::seq),
+            State::Resolved { window } => window.as_ref().map(|w| w.seq),
+        };
+        match (self.start_seq, pending_seq) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+    }
 }
 
 #[derive(Debug)]
 struct BundleStart {
     bundle_id: String,
     seq: u64,
-    at: Instant,
 }
 
 /// Single authoritative timeline evaluator: replays a correlated announcement (if any) and
@@ -118,17 +152,17 @@ fn resolve_timeline(
     events: &[PendingEvent],
     is_finder: bool,
 ) -> Option<Window> {
-    let mut window = announcement.map(|a| Window::new(a.display, a.since, false));
+    let mut window = announcement.map(|a| Window::new(a.display, a.since, a.seq, false));
     for event in events {
         match event {
-            PendingEvent::Started { display, at } => {
+            PendingEvent::Started { display, at, seq } => {
                 if window.is_none() {
-                    window = Some(Window::new(display.clone(), *at, false));
+                    window = Some(Window::new(display.clone(), *at, *seq, false));
                 }
             }
-            PendingEvent::Activated { display, at } => {
+            PendingEvent::Activated { display, at, seq } => {
                 if !is_finder && window.as_ref().is_none_or(|w| !w.is_current(*at)) {
-                    window = Some(Window::new(display.clone(), *at, true));
+                    window = Some(Window::new(display.clone(), *at, *seq, true));
                 }
             }
             PendingEvent::WindowOpened { at } => {
@@ -146,78 +180,57 @@ pub(super) struct Launches {
     next_seq: u64,
     unbound: Vec<Announcement>,
     processes: Vec<Process>,
-    /// Latest start sequence per bundle, retained only while an older unidentified start exists.
+    /// Latest start sequence per bundle, retained only while an older unidentified process exists.
     latest_bundle_starts: Vec<BundleStart>,
 }
 
 impl Launches {
-    fn next_start_seq(&mut self) -> u64 {
+    fn next_seq(&mut self) -> u64 {
         self.next_seq += 1;
         self.next_seq
     }
 
-    fn latest_bundle_start(&self, bundle_id: &str) -> Option<(u64, Instant)> {
+    fn latest_bundle_start(&self, bundle_id: &str) -> Option<u64> {
         self.latest_bundle_starts
             .iter()
             .find(|entry| entry.bundle_id == bundle_id)
-            .map(|entry| (entry.seq, entry.at))
+            .map(|entry| entry.seq)
     }
 
-    /// Retires earlier placement claims for `bundle_id` when a newer start arrives.
-    fn supersede_bundle(
-        &mut self,
-        exclude_pid: Option<pid_t>,
-        bundle_id: &str,
-        seq: u64,
-        at: Instant,
-    ) {
+    /// Retires placement windows for `bundle_id` created strictly before `seq`, keeping process
+    /// records so an earlier-started PID cannot later claim a newer unbound announcement.
+    fn supersede_bundle(&mut self, exclude_pid: Option<pid_t>, bundle_id: &str, seq: u64) {
         if let Some(entry) =
             self.latest_bundle_starts.iter_mut().find(|entry| entry.bundle_id == bundle_id)
         {
-            if seq >= entry.seq {
-                entry.seq = seq;
-                entry.at = at;
-            }
+            entry.seq = entry.seq.max(seq);
         } else {
             self.latest_bundle_starts.push(BundleStart {
                 bundle_id: bundle_id.to_owned(),
                 seq,
-                at,
             });
         }
-        self.processes.retain_mut(|process| {
-            if Some(process.pid) == exclude_pid
-                || process.bundle_id.as_deref() != Some(bundle_id)
-                || process.start_seq >= Some(seq)
+        for process in &mut self.processes {
+            if Some(process.pid) == exclude_pid || process.bundle_id.as_deref() != Some(bundle_id) {
+                continue;
+            }
+            if let State::Resolved { window } = &mut process.state
+                && window.as_ref().is_some_and(|w| w.seq < seq)
             {
-                return true;
-            }
-            if process.carbon_reported {
-                return false;
-            }
-            if let State::Resolved { window } = &mut process.state {
                 *window = None;
             }
-            true
-        });
+        }
     }
 
-    /// Enforces that a newer start of `bundle_id` replaces earlier ones.
-    /// Returns `None` if `seq` stays active, or `Some(superseded_at)` if a newer start already
-    /// superseded `seq`.
-    fn reconcile_bundle_start(
-        &mut self,
-        pid: pid_t,
-        bundle_id: &str,
-        seq: u64,
-        at: Instant,
-    ) -> Option<Instant> {
-        if let Some((latest_seq, latest_at)) = self.latest_bundle_start(bundle_id)
+    /// Enforces that a newer start of `bundle_id` replaces strictly older placement claims.
+    /// Returns `None` if `seq` stays newest, or `Some(latest_seq)` if a newer start supersedes it.
+    fn reconcile_bundle_start(&mut self, pid: pid_t, bundle_id: &str, seq: u64) -> Option<u64> {
+        if let Some(latest_seq) = self.latest_bundle_start(bundle_id)
             && latest_seq > seq
         {
-            return Some(latest_at);
+            return Some(latest_seq);
         }
-        self.supersede_bundle(Some(pid), bundle_id, seq, at);
+        self.supersede_bundle(Some(pid), bundle_id, seq);
         None
     }
 
@@ -230,10 +243,10 @@ impl Launches {
         now: Instant,
     ) {
         self.drop_old(now);
-        let seq = self.next_start_seq();
+        let seq = self.next_seq();
         if let Some(bundle) = bundle_id.as_deref() {
             self.unbound.retain(|announcement| announcement.bundle_id != bundle);
-            self.supersede_bundle(pid, bundle, seq, now);
+            self.supersede_bundle(pid, bundle, seq);
         }
         if let Some(pid) = pid {
             self.forget(pid);
@@ -241,9 +254,10 @@ impl Launches {
                 pid,
                 bundle_id,
                 start_seq: Some(seq),
+                start_at: Some(now),
                 carbon_reported: false,
                 state: State::Resolved {
-                    window: Some(Window::new(display, now, false)),
+                    window: Some(Window::new(display, now, seq, false)),
                 },
             });
         } else if let Some(bundle_id) = bundle_id {
@@ -256,9 +270,8 @@ impl Launches {
         }
     }
 
-    /// Keep a known process until its Carbon report or exit, even after it can no longer move
-    /// windows. An unbound announcement stays past 120 s only while a live pending process has an
-    /// earliest event within 120 s of it.
+    /// Keep a known process until its Carbon report or exit, and retain past-start evidence while
+    /// it could still register against a newer unbound announcement.
     fn drop_old(&mut self, now: Instant) {
         self.processes.retain(|process| {
             !process.carbon_reported
@@ -270,6 +283,12 @@ impl Launches {
                         .last()
                         .is_some_and(|e| now.saturating_duration_since(e.at()) <= FIRST_WINDOW),
                 }
+                || process.start_seq.is_some_and(|seq| {
+                    process
+                        .start_at
+                        .is_some_and(|at| now.saturating_duration_since(at) <= UNBOUND_ANNOUNCEMENT)
+                        || self.unbound.iter().any(|announcement| announcement.seq > seq)
+                })
         });
         self.unbound.retain(|announcement| {
             now.saturating_duration_since(announcement.since) <= UNBOUND_ANNOUNCEMENT
@@ -278,23 +297,34 @@ impl Launches {
                         &process.state,
                         State::Pending { events }
                             if events.first().is_some_and(|e| {
-                                e.at().saturating_duration_since(announcement.since)
-                                    <= UNBOUND_ANNOUNCEMENT
+                                e.seq().is_some_and(|seq| seq > announcement.seq)
+                                    && e.at().saturating_duration_since(announcement.since)
+                                        <= UNBOUND_ANNOUNCEMENT
                             })
                     )
                 })
         });
         self.latest_bundle_starts.retain(|entry| {
             self.processes.iter().any(|process| {
-                process.bundle_id.is_none() && process.start_seq.is_some_and(|seq| seq < entry.seq)
+                process.bundle_id.is_none()
+                    && process.earliest_seq().is_some_and(|seq| seq < entry.seq)
             })
         });
     }
 
-    fn take_announcement(&mut self, bundle_id: &str, earliest: Instant) -> Option<Announcement> {
+    fn take_announcement(
+        &mut self,
+        bundle_id: &str,
+        earliest_seq: u64,
+        earliest_at: Instant,
+    ) -> Option<Announcement> {
         let at = self.unbound.iter().position(|a| a.bundle_id == bundle_id)?;
+        // An announcement posted after this process's earliest event belongs to a later launch.
+        if earliest_seq < self.unbound[at].seq {
+            return None;
+        }
         let announced = self.unbound.swap_remove(at);
-        (earliest.saturating_duration_since(announced.since) <= UNBOUND_ANNOUNCEMENT)
+        (earliest_at.saturating_duration_since(announced.since) <= UNBOUND_ANNOUNCEMENT)
             .then_some(announced)
     }
 
@@ -310,13 +340,10 @@ impl Launches {
                 if self.processes[at].bundle_id.is_none() {
                     self.processes[at].bundle_id = Some(bundle.to_owned());
                     if let Some(seq) = self.processes[at].start_seq
-                        && let Some(superseded_at) =
-                            self.reconcile_bundle_start(pid, bundle, seq, now)
+                        && let Some(latest) = self.reconcile_bundle_start(pid, bundle, seq)
                         && let Some(process) = self.processes.iter_mut().find(|p| p.pid == pid)
                         && let State::Resolved { window } = &mut process.state
-                        && window
-                            .as_ref()
-                            .is_some_and(|w| !w.from_activation || w.since <= superseded_at)
+                        && window.as_ref().is_some_and(|w| w.seq < latest)
                     {
                         *window = None;
                     }
@@ -325,19 +352,21 @@ impl Launches {
             }
             let mut process = self.processes.swap_remove(at);
             if let State::Pending { events } = process.state {
-                let earliest = events.first().map_or(now, PendingEvent::at);
-                let announced = self.take_announcement(bundle, earliest);
-                let start_at = announced.as_ref().map_or(earliest, |a| a.since);
+                let earliest_at = events.first().map_or(now, PendingEvent::at);
+                let earliest_seq =
+                    events.first().and_then(PendingEvent::seq).unwrap_or_else(|| self.next_seq());
+                let announced = self.take_announcement(bundle, earliest_seq, earliest_at);
                 if let Some(ref announcement) = announced {
                     process.start_seq = Some(announcement.seq);
+                    process.start_at = Some(announcement.since);
                 }
                 let mut window = resolve_timeline(announced, &events, bundle == FINDER);
-                if let Some(seq) = process.start_seq
-                    && let Some(superseded_at) =
-                        self.reconcile_bundle_start(pid, bundle, seq, start_at)
-                    && window
-                        .as_ref()
-                        .is_some_and(|w| !w.from_activation || w.since <= superseded_at)
+                let superseded_by = match process.start_seq {
+                    Some(seq) => self.reconcile_bundle_start(pid, bundle, seq),
+                    None => self.latest_bundle_start(bundle),
+                };
+                if let Some(latest) = superseded_by
+                    && window.as_ref().is_some_and(|w| w.seq < latest)
                 {
                     window = None;
                 }
@@ -348,16 +377,18 @@ impl Launches {
             return;
         }
 
-        if let Some(announced) = self.take_announcement(bundle, now) {
+        let claim_seq = self.next_seq();
+        if let Some(announced) = self.take_announcement(bundle, claim_seq, now) {
             let seq = announced.seq;
             let window = self
-                .reconcile_bundle_start(pid, bundle, seq, announced.since)
+                .reconcile_bundle_start(pid, bundle, seq)
                 .is_none()
-                .then(|| Window::new(announced.display, announced.since, false));
+                .then(|| Window::new(announced.display, announced.since, seq, false));
             self.processes.push(Process {
                 pid,
                 bundle_id: Some(bundle.to_owned()),
                 start_seq: Some(seq),
+                start_at: Some(announced.since),
                 carbon_reported: false,
                 state: State::Resolved { window },
             });
@@ -389,12 +420,41 @@ impl Launches {
         self.drop_old(now);
         if let Some(at) = self.processes.iter().position(|p| p.pid == pid) {
             let first_report = !self.processes[at].carbon_reported;
+            if !first_report {
+                if let Some(bundle) = bundle_id.as_deref() {
+                    let existing_start = self.processes[at].start_seq;
+                    let newer_unbound = self
+                        .unbound
+                        .iter()
+                        .any(|a| a.bundle_id == bundle && existing_start.is_none_or(|s| a.seq > s));
+                    if newer_unbound {
+                        let claim_seq = self.next_seq();
+                        if let Some(announced) = self.take_announcement(bundle, claim_seq, now) {
+                            let seq = announced.seq;
+                            let window =
+                                self.reconcile_bundle_start(pid, bundle, seq).is_none().then(
+                                    || Window::new(announced.display, announced.since, seq, false),
+                                );
+                            if let Some(process) = self.processes.iter_mut().find(|p| p.pid == pid)
+                            {
+                                process.bundle_id = Some(bundle.to_owned());
+                                process.start_seq = Some(seq);
+                                process.start_at = Some(announced.since);
+                                process.state = State::Resolved { window };
+                            }
+                        }
+                    }
+                }
+                return;
+            }
             let had_start = self.processes[at].start_seq.is_some();
-            let new_seq = (first_report && !had_start).then(|| self.next_start_seq());
+            let event_seq = self.next_seq();
+            let new_seq = (!had_start).then_some(event_seq);
             let process = &mut self.processes[at];
             process.carbon_reported = true;
             if let Some(seq) = new_seq {
                 process.start_seq = Some(seq);
+                process.start_at = Some(now);
             }
             match &mut process.state {
                 State::Resolved { window } => {
@@ -406,27 +466,28 @@ impl Launches {
                         && window.is_none()
                         && let Some(display) = display
                     {
-                        *window = Some(Window::new(display, now, false));
+                        *window = Some(Window::new(display, now, event_seq, false));
                     }
                     let resolved_bundle = process.bundle_id.clone();
                     let resolved_seq = process.start_seq;
                     if (new_seq.is_some() || newly_bundled)
                         && let (Some(bundle), Some(seq)) =
                             (resolved_bundle.as_deref(), resolved_seq)
-                        && let Some(superseded_at) =
-                            self.reconcile_bundle_start(pid, bundle, seq, now)
+                        && let Some(latest) = self.reconcile_bundle_start(pid, bundle, seq)
                         && let Some(process) = self.processes.iter_mut().find(|p| p.pid == pid)
                         && let State::Resolved { window } = &mut process.state
-                        && window
-                            .as_ref()
-                            .is_some_and(|w| !w.from_activation || w.since <= superseded_at)
+                        && window.as_ref().is_some_and(|w| w.seq < latest)
                     {
                         *window = None;
                     }
                 }
                 State::Pending { events } => {
-                    if first_report && let Some(display) = display {
-                        events.push(PendingEvent::Started { display, at: now });
+                    if let Some(display) = display {
+                        events.push(PendingEvent::Started {
+                            display,
+                            at: now,
+                            seq: event_seq,
+                        });
                     }
                     if let Some(bundle) = bundle_id.as_deref() {
                         self.identify(pid, Some(bundle), now);
@@ -436,38 +497,42 @@ impl Launches {
             return;
         }
 
+        let event_seq = self.next_seq();
         if let Some(bundle) = bundle_id {
-            let (window, seq) = if let Some(announced) = self.take_announcement(&bundle, now) {
-                (
-                    Window::new(announced.display, announced.since, false),
-                    announced.seq,
-                )
-            } else if let Some(display) = display {
-                let seq = self.next_start_seq();
-                (Window::new(display, now, false), seq)
-            } else {
-                return;
-            };
-            let window = self
-                .reconcile_bundle_start(pid, &bundle, seq, window.since)
-                .is_none()
-                .then_some(window);
+            let (window, seq, start_at) =
+                if let Some(announced) = self.take_announcement(&bundle, event_seq, now) {
+                    (
+                        Window::new(announced.display, announced.since, announced.seq, false),
+                        announced.seq,
+                        announced.since,
+                    )
+                } else if let Some(display) = display {
+                    (Window::new(display, now, event_seq, false), event_seq, now)
+                } else {
+                    return;
+                };
+            let window = self.reconcile_bundle_start(pid, &bundle, seq).is_none().then_some(window);
             self.processes.push(Process {
                 pid,
                 bundle_id: Some(bundle),
                 start_seq: Some(seq),
+                start_at: Some(start_at),
                 carbon_reported: true,
                 state: State::Resolved { window },
             });
         } else if let Some(display) = display {
-            let seq = self.next_start_seq();
             self.processes.push(Process {
                 pid,
                 bundle_id: None,
-                start_seq: Some(seq),
+                start_seq: Some(event_seq),
+                start_at: Some(now),
                 carbon_reported: true,
                 state: State::Pending {
-                    events: vec![PendingEvent::Started { display, at: now }],
+                    events: vec![PendingEvent::Started {
+                        display,
+                        at: now,
+                        seq: event_seq,
+                    }],
                 },
             });
         }
@@ -479,6 +544,7 @@ impl Launches {
         if bundle_id.as_deref() == Some(FINDER) {
             return;
         }
+        let event_seq = self.next_seq();
         if let Some(process) = self.processes.iter_mut().find(|p| p.pid == pid) {
             if process.bundle_id.as_deref() == Some(FINDER) {
                 return;
@@ -486,14 +552,18 @@ impl Launches {
             match &mut process.state {
                 State::Resolved { window } => {
                     if window.as_ref().is_none_or(|w| !w.is_current(now)) {
-                        *window = Some(Window::new(display, now, true));
+                        *window = Some(Window::new(display, now, event_seq, true));
                     }
                     if process.bundle_id.is_none() && bundle_id.is_some() {
                         process.bundle_id = bundle_id;
                     }
                 }
                 State::Pending { events } => {
-                    events.push(PendingEvent::Activated { display, at: now });
+                    events.push(PendingEvent::Activated {
+                        display,
+                        at: now,
+                        seq: event_seq,
+                    });
                     if let Some(bundle) = bundle_id.as_deref() {
                         self.identify(pid, Some(bundle), now);
                     }
@@ -504,17 +574,22 @@ impl Launches {
 
         let state = if bundle_id.is_some() {
             State::Resolved {
-                window: Some(Window::new(display, now, true)),
+                window: Some(Window::new(display, now, event_seq, true)),
             }
         } else {
             State::Pending {
-                events: vec![PendingEvent::Activated { display, at: now }],
+                events: vec![PendingEvent::Activated {
+                    display,
+                    at: now,
+                    seq: event_seq,
+                }],
             }
         };
         self.processes.push(Process {
             pid,
             bundle_id,
             start_seq: None,
+            start_at: None,
             carbon_reported: false,
             state,
         });
@@ -561,10 +636,8 @@ impl Launches {
         for announcement in &mut self.unbound {
             announcement.since -= by;
         }
-        for entry in &mut self.latest_bundle_starts {
-            entry.at -= by;
-        }
         for process in &mut self.processes {
+            process.start_at = process.start_at.map(|at| at - by);
             match &mut process.state {
                 State::Resolved { window } => {
                     if let Some(window) = window {

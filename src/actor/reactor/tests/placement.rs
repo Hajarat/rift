@@ -803,6 +803,159 @@ fn second_start_replaces_earlier_claim_across_all_identification_orders() {
 }
 
 #[test]
+fn earlier_process_registration_does_not_consume_later_bundle_announcement() {
+    let next: pid_t = 99;
+    // Paired orders across both bundle variants and both registration orders, plus a 16 s delay
+    // and PID-only Carbon for the second instance.
+    for known in [true, false] {
+        for first_attaches_early in [true, false] {
+            for (delay_ms, next_carbon_known) in [(300, true), (300, false), (16_000, true)] {
+                let (mut apps, mut reactor, a, b) = displays();
+                reactor.space_state.command_space = Some(b);
+                reactor.handle_event(Event::ApplicationStarted {
+                    pid: APP,
+                    bundle_id: known.then(|| BUNDLE.into()),
+                });
+                if first_attaches_early {
+                    attach_pid(APP, Some(BUNDLE), &mut apps, &mut reactor, vec![]);
+                }
+                reactor.launches.age(Duration::from_millis(delay_ms));
+                reactor.space_state.command_space = Some(a);
+                announce(&mut reactor);
+                // An unrelated start forces drop_old before the earlier process attaches.
+                reactor.handle_event(Event::ApplicationStarted {
+                    pid: 77,
+                    bundle_id: Some("org.unrelated".into()),
+                });
+                reactor.space_state.command_space = Some(b);
+                if !first_attaches_early {
+                    attach_pid(APP, Some(BUNDLE), &mut apps, &mut reactor, vec![]);
+                }
+                let first = open(&mut reactor, 1, window(1200.));
+                assert_eq!(
+                    shown_on(&reactor, first),
+                    Some(b),
+                    "first pid must not steal later announcement: known={known} early={first_attaches_early} delay={delay_ms} next_known={next_carbon_known}"
+                );
+
+                reactor.handle_event(Event::ApplicationStarted {
+                    pid: next,
+                    bundle_id: next_carbon_known.then(|| BUNDLE.into()),
+                });
+                attach_pid(next, Some(BUNDLE), &mut apps, &mut reactor, vec![]);
+                let second = WindowId::new(next, 1);
+                reactor.handle_event(Event::WindowCreated(second, window(1200.), None, None));
+                assert_eq!(
+                    shown_on(&reactor, second),
+                    Some(a),
+                    "second pid must receive A: known={known} early={first_attaches_early} delay={delay_ms} next_known={next_carbon_known}"
+                );
+            }
+        }
+    }
+
+    // An earlier unattached activation must also not steal a later bundle-only announcement.
+    {
+        let (mut apps, mut reactor, a, b) = displays();
+        reactor.space_state.command_space = Some(b);
+        reactor.handle_event(Event::ApplicationGloballyActivated(APP));
+        reactor.launches.age(Duration::from_millis(300));
+        reactor.space_state.command_space = Some(a);
+        announce(&mut reactor);
+        reactor.space_state.command_space = Some(b);
+        attach_pid(APP, Some(BUNDLE), &mut apps, &mut reactor, vec![]);
+        let first = open(&mut reactor, 1, window(1200.));
+        assert_eq!(shown_on(&reactor, first), Some(b));
+
+        reactor.handle_event(Event::ApplicationStarted {
+            pid: next,
+            bundle_id: Some(BUNDLE.into()),
+        });
+        attach_pid(next, Some(BUNDLE), &mut apps, &mut reactor, vec![]);
+        let second = WindowId::new(next, 1);
+        reactor.handle_event(Event::WindowCreated(second, window(1200.), None, None));
+        assert_eq!(shown_on(&reactor, second), Some(a));
+    }
+}
+
+#[test]
+fn late_second_start_preserves_newer_activation_and_retires_older_claim() {
+    let next: pid_t = 99;
+    // 1. Independent post-expiry activation 300 ms AFTER a second instance starts must survive
+    // even when that second instance identifies later.
+    for known in [true, false] {
+        for early in [true, false] {
+            let (mut apps, mut reactor, a, b) = displays();
+            reactor.space_state.command_space = Some(b);
+            start(&mut reactor);
+            attach_pid(APP, Some(BUNDLE), &mut apps, &mut reactor, vec![]);
+            reactor.launches.age(Duration::from_secs(16));
+            reactor.handle_event(Event::ApplicationStarted {
+                pid: next,
+                bundle_id: known.then(|| BUNDLE.into()),
+            });
+            if early {
+                attach_pid(next, Some(BUNDLE), &mut apps, &mut reactor, vec![]);
+            }
+            reactor.launches.age(Duration::from_millis(300));
+            reactor.space_state.command_space = Some(a);
+            reactor.handle_event(Event::ApplicationGloballyActivated(APP));
+            if !early {
+                attach_pid(next, Some(BUNDLE), &mut apps, &mut reactor, vec![]);
+            }
+            let w1 = open(&mut reactor, 1, window(1200.));
+            assert_eq!(
+                shown_on(&reactor, w1),
+                Some(a),
+                "newer activation survives: known={known} early={early}"
+            );
+            assert_eq!(reactor.raw_command_space(), Some(a));
+            assert_eq!(
+                reactor.focus.pending().map(|intent| (intent.window, intent.space)),
+                Some((w1, Some(a))),
+                "follow on A: known={known} early={early}"
+            );
+        }
+    }
+
+    // 2. Paired control: a genuinely EARLIER activation (300 ms before the second instance starts)
+    // must be retired once the newer start identifies, regardless of bundle/registration timing.
+    for known in [true, false] {
+        for early in [true, false] {
+            for first_attached_early in [true, false] {
+                let (mut apps, mut reactor, a, b) = displays();
+                if first_attached_early {
+                    attach_pid(APP, Some(BUNDLE), &mut apps, &mut reactor, vec![]);
+                }
+                reactor.space_state.command_space = Some(a);
+                reactor.handle_event(Event::ApplicationGloballyActivated(APP));
+                reactor.launches.age(Duration::from_millis(300));
+                reactor.space_state.command_space = Some(b);
+                reactor.handle_event(Event::ApplicationStarted {
+                    pid: next,
+                    bundle_id: known.then(|| BUNDLE.into()),
+                });
+                if early {
+                    attach_pid(next, Some(BUNDLE), &mut apps, &mut reactor, vec![]);
+                }
+                if !first_attached_early {
+                    attach_pid(APP, Some(BUNDLE), &mut apps, &mut reactor, vec![]);
+                }
+                if !early {
+                    attach_pid(next, Some(BUNDLE), &mut apps, &mut reactor, vec![]);
+                }
+                let w1 = open(&mut reactor, 1, window(1200.));
+                assert_eq!(
+                    shown_on(&reactor, w1),
+                    Some(b),
+                    "older activation retired: known={known} early={early} first_attached_early={first_attached_early}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn a_late_report_gives_a_start_no_new_time() {
     for (case, placed) in [
         ("announced", false),
