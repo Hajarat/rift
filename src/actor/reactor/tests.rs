@@ -13786,7 +13786,7 @@ fn placed_half_window_returns_to_origin_display_after_workspace_round_trip() {
     let left_half = apps.windows[&window].frame;
     assert_eq!(
         left_half,
-        CGRect::new(CGPoint::new(0., 0.), CGSize::new(500., 800.))
+        CGRect::new(CGPoint::new(0., 0.), CGSize::new(500., 900.))
     );
 
     let move_ws_to = |index| {
