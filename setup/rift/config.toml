@@ -27,6 +27,7 @@ default_disable = false
 focus_follows_mouse = false
 mouse_follows_focus = false
 mouse_hides_on_focus = false
+maximize_on_title_bar_double_click = true
 # Treat displays stacked in macOS as a horizontal mouse crossing chain when
 # they are physically side-by-side. At a left/right edge, the cursor enters
 # the logical neighbor at the same vertical offset, if that point exists.
@@ -588,7 +589,13 @@ click = { exec = ["/usr/bin/open", "-g", "superwhisper://record"] }
 "Ctrl + Shift + Enter" = { exec = ["/bin/bash", "-c", "$HOME/.config/rift/other-screen.sh send"] }
 "Ctrl + Alt + Enter" = { exec = ["/bin/bash", "-c", "$HOME/.config/rift/other-screen.sh go"] }
 
-# Size (Ctrl+Enter, Ctrl+; / ', Ctrl+Shift+] / [ live in ~/.hammerspoon/init.lua so they also work on the floating workspace)
+# Size and halves
+"Ctrl + Enter" = "toggle_fullscreen_within_gaps"
+"Ctrl + BracketRight" = "toggle_fullscreen_within_gaps"
+"Ctrl + Semicolon" = { move_node = "left" }
+"Ctrl + Quote" = { move_node = "right" }
+"Ctrl + Shift + BracketRight" = { resize_window_grow = "horizontal" }
+"Ctrl + Shift + BracketLeft" = { resize_window_shrink = "horizontal" }
 "Ctrl + Shift + 0" = "balance"
 "Ctrl + Shift + Space" = "toggle_window_floating"
 "Ctrl + Alt + Space" = "toggle_workspace_floating"

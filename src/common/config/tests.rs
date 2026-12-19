@@ -2587,3 +2587,22 @@ drag_right = ["next_workspace", "reload_config"]
     .unwrap();
     assert!(!doc.runtime().unwrap().mouse_buttons.contains_key("button5"));
 }
+
+#[test]
+fn maximize_on_title_bar_double_click_defaults_off_and_round_trips() {
+    let default = Config::default();
+    assert!(!default.settings.maximize_on_title_bar_double_click);
+
+    let default_toml = Config::parse(include_str!("../../../rift.default.toml")).unwrap();
+    assert!(!default_toml.settings.maximize_on_title_bar_double_click);
+
+    let mut doc = ConfigDocument::parse("[settings]\n[keys]\n").unwrap();
+    assert!(!doc.runtime().unwrap().settings.maximize_on_title_bar_double_click);
+    doc.update(|s| {
+        s.settings.maximize_on_title_bar_double_click = true;
+    })
+    .unwrap();
+    let reparsed = Config::parse(&doc.to_string()).unwrap();
+    assert!(reparsed.settings.maximize_on_title_bar_double_click);
+    assert!(reparsed.validate().is_empty(), "{:?}", reparsed.validate());
+}

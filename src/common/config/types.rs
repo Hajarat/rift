@@ -748,6 +748,15 @@ pub struct Settings {
         aliases = "ffm focus follows mouse hover autofocus"
     )]
     pub focus_follows_mouse: bool,
+    /// Maximize a window within gaps when its title bar is double-clicked.
+    #[serde(default)]
+    #[setting(
+        label = "Double-click a title bar for full size",
+        group = "title_bar",
+        custom,
+        aliases = "title bar maximize fullscreen double click full size"
+    )]
+    pub maximize_on_title_bar_double_click: bool,
     /// Treat vertically stacked displays as a horizontal pointer chain.
     /// `top-to-bottom` maps higher displays to the left; `bottom-to-top` reverses it.
     #[serde(default)]

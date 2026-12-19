@@ -723,6 +723,7 @@ fn input(ui: Ui, model: &Rc<Model>) -> Page {
     let mut page = SettingsPage::new(&ui, "");
     let section = f.schema_section("Focus", "pointer", |s| &s.settings, |s| &mut s.settings);
     page = page.section(section);
+    page = page.section(title_bar_double_click_section(&ui, &mut f, model));
     let section = f.schema_section(
         "Workspace swipes",
         "main",
@@ -953,6 +954,54 @@ fn focus_suspend(f: &mut FormBuilder) -> Section {
         .footer(message)
 }
 
+fn title_bar_double_click_section(ui: &Ui, f: &mut FormBuilder, model: &Rc<Model>) -> Section {
+    use crate::sys::macos_defaults;
+
+    let mut row = f
+        .switch(
+            "Double-click a title bar for full size",
+            |s| s.settings.maximize_on_title_bar_double_click,
+            |s, v| s.settings.maximize_on_title_bar_double_click = v,
+        )
+        .description("Fills the screen within your gaps. Double-click again to go back.");
+    if let Some(field) = crate::common::config::Settings::fields()
+        .iter()
+        .find(|field| field.key == "maximize_on_title_bar_double_click")
+    {
+        row = f.schema_metadata(row, field, |s| &s.settings);
+    }
+
+    let note_text = Caption::new(
+        ui,
+        "macOS also does something when you double-click a title bar. \
+         Set it to Do Nothing so they don’t compete.",
+    );
+    let open_desktop = Button::new(ui, "Open Desktop & Dock…").on_click(|| {
+        Application::open(macos_defaults::DESKTOP_SETTINGS_URL);
+    });
+    let note = Rc::new(HStack::new(ui).spacing(8.0).push(note_text).push(open_desktop));
+    let refresh_note: Rc<dyn Fn(&HStack, &ConfigSource)> = Rc::new(|note, source| {
+        let show = source.settings.maximize_on_title_bar_double_click
+            && macos_defaults::title_bar_double_click_conflicts();
+        note.set_hidden(!show);
+    });
+    {
+        let refresh = refresh_note.clone();
+        f.sync(&note, move |note, source| refresh(note, source));
+    }
+    {
+        let weak_model = Rc::downgrade(model);
+        let refresh = refresh_note;
+        f.on_live_refresh(&note, move |note| {
+            if let Some(model) = weak_model.upgrade() {
+                refresh(note, &model.source.borrow());
+            }
+        });
+    }
+
+    Section::new(ui, "Title bar").row(row).content(note)
+}
+
 fn add_overview_swipe_rows(
     ui: &Ui,
     f: &mut FormBuilder,
@@ -961,11 +1010,16 @@ fn add_overview_swipe_rows(
 ) -> Section {
     use crate::sys::macos_defaults;
 
-    let row = f.switch(
+    let mut row = f.switch(
         "Swipe up to open the overview",
         |s| s.settings.gestures.overview_swipe,
         |s, v| s.settings.gestures.overview_swipe = v,
     );
+    if let Some(field) =
+        GestureSettings::fields().iter().find(|field| field.key == "overview_swipe")
+    {
+        row = f.schema_metadata(row, field, |s| &s.settings.gestures);
+    }
     f.enabled(&row, |s| s.settings.ui.mission_control.enabled);
     let off_hint = Rc::new(Caption::new(
         ui,

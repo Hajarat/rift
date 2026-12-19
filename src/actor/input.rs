@@ -149,6 +149,7 @@ pub struct Input {
     hotkeys_active: Cell<bool>,
     wm_sender: wm_controller::Sender,
     mission_control_tx: RefCell<Option<super::mission_control::Sender>>,
+    title_bar_role_probe: fn(CGPoint) -> Option<String>,
 }
 
 impl Drop for Input {
@@ -178,6 +179,7 @@ struct State {
     captured_button: Option<crate::actor::drag::MouseButton>,
     mouse_buttons: HashMap<i64, MouseButtonBinding>,
     held_mouse_buttons: HashMap<i64, HeldMouseButton>,
+    maximize_on_title_bar_double_click: bool,
     gesture_settings: super::gesture::Settings,
 }
 
@@ -202,6 +204,7 @@ impl Default for State {
             captured_button: None,
             mouse_buttons: HashMap::default(),
             held_mouse_buttons: HashMap::default(),
+            maximize_on_title_bar_double_click: false,
             gesture_settings: super::gesture::Settings::new(&Config::default()),
         }
     }
@@ -392,6 +395,8 @@ impl Input {
         state.mouse_features_enabled = config.settings.drag_drop.enabled;
         state.mouse_settings = config.settings.drag_drop;
         state.mouse_buttons = resolve_mouse_buttons(&config.mouse_buttons);
+        state.maximize_on_title_bar_double_click =
+            config.settings.maximize_on_title_bar_double_click;
         state.disable_hotkey_active = disable_hotkey
             .as_ref()
             .map(|target| state.compute_disable_hotkey_active(target))
@@ -433,6 +438,7 @@ impl Input {
             hotkeys_active: Cell::new(false),
             wm_sender,
             mission_control_tx: RefCell::new(mission_control_tx),
+            title_bar_role_probe: query_ax_role_at_point,
         };
         input.install_binding_specs(config.binding_mode_specs);
         input.rebuild_overview_keys(&config.settings.ui.mission_control);
@@ -678,6 +684,8 @@ impl Input {
                 }
                 state.gesture_settings = super::gesture::Settings::new(&new_config);
                 state.mouse_buttons = resolve_mouse_buttons(&new_config.mouse_buttons);
+                state.maximize_on_title_bar_double_click =
+                    new_config.settings.maximize_on_title_bar_double_click;
                 let mouse_hides_on_focus = new_config.settings.mouse_hides_on_focus;
                 let focus_follows_mouse_config_enabled = new_config.settings.focus_follows_mouse;
                 let mouse_features_enabled = new_config.settings.drag_drop.enabled;
@@ -1045,6 +1053,21 @@ impl Input {
                     && !event::is_rift_synthetic_event(event)
                 {
                     self.events_tx.send(Event::FocusInput);
+                    if state.event_processing_enabled
+                        && state.maximize_on_title_bar_double_click
+                        && state.captured_button.is_none()
+                        && CGEvent::integer_value_field(
+                            Some(event),
+                            CGEventField::MouseEventClickState,
+                        ) == 2
+                    {
+                        let point = CGEvent::location(Some(event));
+                        let tx = self.events_tx.clone();
+                        let probe = self.title_bar_role_probe;
+                        drop(state);
+                        dispatch_title_bar_double_click(point, tx, probe);
+                        return true;
+                    }
                 }
                 true
             }
@@ -1354,16 +1377,13 @@ impl Input {
                 let active_mode = self.active_mode.get();
                 let bindings = self.hotkeys.borrow();
                 if let Some(commands) = bindings.get(active_mode).and_then(|map| map.get(&hotkey)) {
-                    // A held key generates repeated KeyDown events. Hotkeys
-                    // are press-triggered, so dispatching those repeats can
-                    // execute a command over and over. This is especially
-                    // surprising for workspace_auto_back_and_forth, where
-                    // each repeat toggles back to the other workspace.
+                    // A held key generates repeated KeyDown events. Only grow/shrink
+                    // shortcuts repeat; all other shortcuts fire once per press.
                     let is_repeat = CGEvent::integer_value_field(
                         Some(event),
                         CGEventField::KeyboardEventAutorepeat,
                     ) != 0;
-                    if is_repeat {
+                    if is_repeat && !allows_key_repeat(commands) {
                         return false;
                     }
                     if commands.iter().any(|cmd| {
@@ -3146,6 +3166,185 @@ mod tests {
         ));
         assert_eq!(input.desired_event_mask() & other_mask, 0);
     }
+
+    #[test]
+    fn key_repeat_only_dispatches_grow_and_shrink_shortcuts() {
+        use crate::layout_engine::{LayoutCommand, ResizeOrientation};
+
+        let (tx, mut rx) = actor::channel();
+        let (_req_tx, req_rx) = actor::channel();
+        let (wm_tx, mut wm_rx) = actor::channel();
+        let input = Input::new(
+            Config::default(),
+            tx,
+            req_rx,
+            wm_tx,
+            None,
+            Arc::new(AtomicBool::new(false)),
+        );
+        let mut bindings = input.hotkeys.borrow_mut();
+        let map = bindings.get_mut(0).unwrap();
+        // KeyA (0): grow -> repeats
+        map.insert(Hotkey::new(Modifiers::empty(), KeyCode::KeyA), vec![
+            WmCommand::ReactorCommand(super::super::reactor::Command::Layout(
+                LayoutCommand::ResizeWindowGrow(ResizeOrientation::Horizontal),
+            )),
+        ]);
+        // KeyS (1): shrink -> repeats
+        map.insert(Hotkey::new(Modifiers::empty(), KeyCode::KeyS), vec![
+            WmCommand::ReactorCommand(super::super::reactor::Command::Layout(
+                LayoutCommand::ResizeWindowShrink(ResizeOrientation::Vertical),
+            )),
+        ]);
+        // KeyD (2): mixed sequence of grow + reload -> does NOT repeat
+        map.insert(Hotkey::new(Modifiers::empty(), KeyCode::KeyD), vec![
+            WmCommand::Sequence(vec![
+                WmCommand::ReactorCommand(super::super::reactor::Command::Layout(
+                    LayoutCommand::ResizeWindowGrow(ResizeOrientation::Smart),
+                )),
+                WmCommand::Wm(wm_controller::WmCmd::ReloadConfig),
+            ]),
+        ]);
+        // KeyF (3): resize_window_by -> does NOT repeat
+        map.insert(Hotkey::new(Modifiers::empty(), KeyCode::KeyF), vec![
+            WmCommand::ReactorCommand(super::super::reactor::Command::Layout(
+                LayoutCommand::ResizeWindowBy { amount: 0.1 },
+            )),
+        ]);
+        drop(bindings);
+
+        let key_event = |keycode: u16, repeat: bool| {
+            let ev = CGEvent::new_keyboard_event(None, keycode, true).unwrap();
+            CGEvent::set_flags(Some(&ev), CGEventFlags::empty());
+            if repeat {
+                CGEvent::set_integer_value_field(
+                    Some(&ev),
+                    CGEventField::KeyboardEventAutorepeat,
+                    1,
+                );
+            }
+            ev
+        };
+
+        // Drain helper for Reactor Command events (ignoring KeyboardInput).
+        let drain_commands = |rx: &mut actor::Receiver<Event>| -> usize {
+            let mut count = 0;
+            while let Ok((_, ev)) = rx.try_recv() {
+                if matches!(ev, Event::Command(_)) {
+                    count += 1;
+                }
+            }
+            count
+        };
+
+        // Grow and shrink repeat.
+        assert!(!input.on_event(CGEventType::KeyDown, &key_event(0, false), None));
+        assert!(!input.on_event(CGEventType::KeyDown, &key_event(0, true), None));
+        assert_eq!(drain_commands(&mut rx), 2);
+
+        assert!(!input.on_event(CGEventType::KeyDown, &key_event(1, false), None));
+        assert!(!input.on_event(CGEventType::KeyDown, &key_event(1, true), None));
+        assert_eq!(drain_commands(&mut rx), 2);
+
+        // Mixed chain fires once, repeat does not fire.
+        assert!(!input.on_event(CGEventType::KeyDown, &key_event(2, false), None));
+        assert_eq!(drain_commands(&mut rx), 1);
+        assert!(wm_rx.try_recv().is_ok());
+        assert!(!input.on_event(CGEventType::KeyDown, &key_event(2, true), None));
+        assert_eq!(drain_commands(&mut rx), 0);
+        assert!(wm_rx.try_recv().is_err());
+
+        // ResizeWindowBy fires once, repeat does not fire.
+        assert!(!input.on_event(CGEventType::KeyDown, &key_event(3, false), None));
+        assert_eq!(drain_commands(&mut rx), 1);
+        assert!(!input.on_event(CGEventType::KeyDown, &key_event(3, true), None));
+        assert_eq!(drain_commands(&mut rx), 0);
+    }
+
+    #[test]
+    fn title_bar_double_click_passes_click_through_and_dispatches_off_thread() {
+        let (tx, mut rx) = actor::channel();
+        let (_req_tx, req_rx) = actor::channel();
+        let (wm_tx, _wm_rx) = actor::channel();
+        let mut config = Config::default();
+        config.settings.maximize_on_title_bar_double_click = true;
+        let mut input =
+            Input::new(config, tx, req_rx, wm_tx, None, Arc::new(AtomicBool::new(false)));
+        input.title_bar_role_probe = |_| Some("AXToolbar".to_string());
+        input.state.borrow_mut().event_processing_enabled = true;
+
+        let click = |count: i64| {
+            let ev = CGEvent::new(None).unwrap();
+            CGEvent::set_type(Some(&ev), CGEventType::LeftMouseDown);
+            CGEvent::set_location(Some(&ev), CGPoint::new(120.0, 22.0));
+            CGEvent::set_integer_value_field(Some(&ev), CGEventField::MouseEventClickState, count);
+            ev
+        };
+
+        // Single click does not dispatch TitleBarDoubleClick.
+        assert!(input.on_event(CGEventType::LeftMouseDown, &click(1), None));
+        assert!(matches!(rx.try_recv().unwrap().1, Event::FocusInput));
+        assert!(rx.try_recv().is_err());
+
+        // Double click returns true (reaches app) and sends TitleBarDoubleClick off-thread.
+        assert!(input.on_event(CGEventType::LeftMouseDown, &click(2), None));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let mut received = None;
+        while std::time::Instant::now() < deadline {
+            if let Ok((_, Event::TitleBarDoubleClick { point, role })) = rx.try_recv() {
+                received = Some((point, role));
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(
+            received,
+            Some((CGPoint::new(120.0, 22.0), Some("AXToolbar".to_string())))
+        );
+
+        // Overview open: LeftMouseDown is swallowed by overview and does not fire title-bar double-click.
+        input.mission_control_active.set(true);
+        assert!(!input.on_event(CGEventType::LeftMouseDown, &click(2), None));
+        input.mission_control_active.set(false);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        while let Ok((_, ev)) = rx.try_recv() {
+            assert!(!matches!(ev, Event::TitleBarDoubleClick { .. }));
+        }
+    }
+}
+
+fn allows_key_repeat(commands: &[WmCommand]) -> bool {
+    let mut saw_step = false;
+    for cmd in commands {
+        for step in cmd.steps() {
+            saw_step = true;
+            if !matches!(
+                step,
+                WmCommand::ReactorCommand(super::reactor::Command::Layout(
+                    crate::layout_engine::LayoutCommand::ResizeWindowGrow(_)
+                        | crate::layout_engine::LayoutCommand::ResizeWindowShrink(_)
+                ))
+            ) {
+                return false;
+            }
+        }
+    }
+    saw_step
+}
+
+fn query_ax_role_at_point(point: CGPoint) -> Option<String> {
+    crate::sys::axuielement::AXUIElement::element_at_position(point).and_then(|el| el.role().ok())
+}
+
+fn dispatch_title_bar_double_click(
+    point: CGPoint,
+    tx: reactor::Sender,
+    probe: fn(CGPoint) -> Option<String>,
+) {
+    let _ = std::thread::Builder::new().name("title-bar-hit-test".into()).spawn(move || {
+        let role = probe(point);
+        tx.send(Event::TitleBarDoubleClick { point, role });
+    });
 }
 
 impl Input {

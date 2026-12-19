@@ -22,12 +22,17 @@ impl Reactor {
                 self.space_state.screen_by_space(space).map(|screen| (space, screen.frame))
             });
             single = space_frame.map(|(space, _)| space);
-            visible_space_frames =
-                if matches!(cmd, LayoutCommand::ToggleWindowFloatingWithOptions(_)) {
-                    space_frame.into_iter().collect()
-                } else {
-                    HashMap::default()
-                };
+            visible_space_frames = if matches!(
+                cmd,
+                LayoutCommand::ToggleWindowFloatingWithOptions(_)
+                    | LayoutCommand::MoveNode(_)
+                    | LayoutCommand::ResizeWindowGrow(_)
+                    | LayoutCommand::ResizeWindowShrink(_)
+            ) {
+                space_frame.into_iter().collect()
+            } else {
+                HashMap::default()
+            };
             single.as_slice()
         } else {
             (multiple, visible_space_frames) = self.visible_spaces_for_layout();
@@ -322,7 +327,12 @@ impl Reactor {
         }
     }
 
-    fn focus_window_in_space(&mut self, changes: &mut Changes, space: SpaceId, window: WindowId) {
+    pub(in crate::actor::reactor) fn focus_window_in_space(
+        &mut self,
+        changes: &mut Changes,
+        space: SpaceId,
+        window: WindowId,
+    ) {
         if !self.windows.is_admitted(window)
             || self.windows.is_temporarily_unavailable(window)
             || self.window_in_non_active_workspace(space, window)

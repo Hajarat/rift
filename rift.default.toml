@@ -28,6 +28,8 @@ animation_easing = "ease_in_out"
 focus_follows_mouse = true
 mouse_follows_focus = true
 mouse_hides_on_focus = true
+# Double-click a window's title bar to fill the screen within gaps (again to restore).
+maximize_on_title_bar_double_click = false
 # Treat displays stacked in macOS as a horizontal mouse crossing chain when
 # they are physically side-by-side. At a left/right edge, the cursor enters
 # the logical neighbor at the same vertical offset, if that point exists.

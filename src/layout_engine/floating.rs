@@ -5,8 +5,25 @@ use serde::{Deserialize, Serialize};
 
 use crate::actor::app::{WindowId, pid_t};
 use crate::common::collections::{BTreeExt, BTreeSet, HashMap};
+use crate::common::config::GapSettings;
 use crate::layout_engine::Direction;
 use crate::layout_engine::systems::WindowLayoutConstraints;
+use crate::sys::screen::SpaceId;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HalfSide {
+    Left,
+    Right,
+}
+
+impl HalfSide {
+    pub(crate) fn opposite(self) -> Self {
+        match self {
+            Self::Left => Self::Right,
+            Self::Right => Self::Left,
+        }
+    }
+}
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum FloatingFullscreenKind {
@@ -20,6 +37,10 @@ pub(crate) struct FloatingManager {
     last_floating_focus: Option<WindowId>,
     #[serde(skip)]
     fullscreen_windows: HashMap<WindowId, FloatingFullscreenKind>,
+    /// Last half the app placed each floating window into without an external move since.
+    /// Lets a second half press cross screens even when the app refused to shrink to half width.
+    #[serde(skip)]
+    placed_half: HashMap<WindowId, (SpaceId, HalfSide)>,
     /// Floating windows the user floated by hand that no floating workspace has laid out since.
     /// Saved with the rest; on loading, each saved window's entry carries it (see
     /// `take_persisted_windows`), so no saved identity keeps a record here.
@@ -172,10 +193,34 @@ impl FloatingManager {
         self.by_rule.remove(&window_id);
         self.opened.remove(&window_id);
         self.fullscreen_windows.remove(&window_id);
+        self.placed_half.remove(&window_id);
         self.detached.remove(&window_id);
         if self.last_floating_focus == Some(window_id) {
             self.last_floating_focus = None;
         }
+    }
+
+    pub(crate) fn set_placed_half(
+        &mut self,
+        window_id: WindowId,
+        half: Option<(SpaceId, HalfSide)>,
+    ) {
+        match half {
+            Some(entry) => {
+                self.placed_half.insert(window_id, entry);
+            }
+            None => {
+                self.placed_half.remove(&window_id);
+            }
+        }
+    }
+
+    pub(crate) fn placed_half(&self, window_id: WindowId) -> Option<(SpaceId, HalfSide)> {
+        self.placed_half.get(&window_id).copied()
+    }
+
+    pub(crate) fn clear_placed_half(&mut self, window_id: WindowId) {
+        self.placed_half.remove(&window_id);
     }
 
     pub(crate) fn set_fullscreen(
@@ -186,6 +231,7 @@ impl FloatingManager {
         match kind {
             Some(k) => {
                 self.fullscreen_windows.insert(window_id, k);
+                self.placed_half.remove(&window_id);
             }
             None => {
                 self.fullscreen_windows.remove(&window_id);
@@ -233,6 +279,14 @@ impl FloatingManager {
                 self.fullscreen_windows.remove(&to);
             }
         }
+        match self.placed_half.remove(&from) {
+            Some(half) => {
+                self.placed_half.insert(to, half);
+            }
+            None => {
+                self.placed_half.remove(&to);
+            }
+        }
 
         if self.last_floating_focus == Some(from) {
             self.last_floating_focus = Some(to);
@@ -252,6 +306,7 @@ impl FloatingManager {
         self.detached.retain(|w| w.pid != pid);
         self.opened.retain(|w, _| w.pid != pid);
         self.fullscreen_windows.retain(|w, _| w.pid != pid);
+        self.placed_half.retain(|w, _| w.pid != pid);
 
         if let Some(focus) = self.last_floating_focus {
             if focus.pid == pid {
@@ -265,6 +320,152 @@ impl FloatingManager {
 const CASCADE_STEP: f64 = 36.0;
 /// The largest share of the screen a new floating window takes on each axis.
 const NEW_WINDOW_SCREEN_SHARE: f64 = 0.7;
+/// Tolerance for deciding a floating window already fills a screen half.
+const HALF_TOLERANCE: f64 = 4.0;
+/// Step per free edge when growing or shrinking a floating window.
+const FLOATING_RESIZE_STEP: f64 = 30.0;
+/// Edges within this distance of the usable area stay put during floating resize.
+const FLOATING_EDGE_THRESHOLD: f64 = 6.0;
+/// Minimum floating window size reached by shrinking.
+const FLOATING_MIN_WIDTH: f64 = 200.0;
+const FLOATING_MIN_HEIGHT: f64 = 150.0;
+
+/// The screen area available inside the display's outer gaps.
+pub(crate) fn usable_area(screen: CGRect, gaps: &GapSettings) -> CGRect {
+    CGRect::new(
+        CGPoint::new(
+            screen.origin.x + gaps.outer.left,
+            screen.origin.y + gaps.outer.top,
+        ),
+        CGSize::new(
+            (screen.size.width - gaps.outer.left - gaps.outer.right).max(0.0),
+            (screen.size.height - gaps.outer.top - gaps.outer.bottom).max(0.0),
+        ),
+    )
+}
+
+/// The left or right half of `usable`, leaving `inner_horizontal_gap` between the two halves.
+pub(crate) fn half_frame(usable: CGRect, inner_horizontal_gap: f64, side: HalfSide) -> CGRect {
+    let width = ((usable.size.width - inner_horizontal_gap) / 2.0).max(0.0);
+    let x = match side {
+        HalfSide::Left => usable.origin.x,
+        HalfSide::Right => usable.origin.x + width + inner_horizontal_gap,
+    };
+    CGRect::new(
+        CGPoint::new(x, usable.origin.y),
+        CGSize::new(width, usable.size.height),
+    )
+}
+
+/// Whether `frame` already fills `target` within the 4 pt tolerance.
+pub(crate) fn frame_fills_half(frame: CGRect, target: CGRect) -> bool {
+    (frame.origin.x - target.origin.x).abs() <= HALF_TOLERANCE
+        && (frame.origin.y - target.origin.y).abs() <= HALF_TOLERANCE
+        && (frame.size.width - target.size.width).abs() <= HALF_TOLERANCE
+        && (frame.size.height - target.size.height).abs() <= HALF_TOLERANCE
+}
+
+/// Grow or shrink a floating window by 30 pt on every free edge.
+///
+/// Edges within 6 pt of `usable` stay put. When all four edges are on `usable`, growing does
+/// nothing and shrinking moves all four edges inward. The result never leaves `usable` and never
+/// shrinks below 200 × 150.
+pub(crate) fn resize_floating_frame(frame: CGRect, usable: CGRect, grow: bool) -> Option<CGRect> {
+    let (u_left, u_right, u_top, u_bottom) =
+        (usable.origin.x, usable.max().x, usable.origin.y, usable.max().y);
+    let (mut left, mut right, mut top, mut bottom) =
+        (frame.origin.x, frame.max().x, frame.origin.y, frame.max().y);
+    let mut on_left = (left - u_left).abs() <= FLOATING_EDGE_THRESHOLD || left < u_left;
+    let mut on_right = (right - u_right).abs() <= FLOATING_EDGE_THRESHOLD || right > u_right;
+    let mut on_top = (top - u_top).abs() <= FLOATING_EDGE_THRESHOLD || top < u_top;
+    let mut on_bottom = (bottom - u_bottom).abs() <= FLOATING_EDGE_THRESHOLD || bottom > u_bottom;
+
+    if on_left && on_right && on_top && on_bottom {
+        if grow {
+            return None;
+        }
+        left = left.max(u_left);
+        right = right.min(u_right);
+        top = top.max(u_top);
+        bottom = bottom.min(u_bottom);
+        on_left = false;
+        on_right = false;
+        on_top = false;
+        on_bottom = false;
+    }
+
+    let resize_axis = |start: f64,
+                       end: f64,
+                       on_start: bool,
+                       on_end: bool,
+                       bound_start: f64,
+                       bound_end: f64,
+                       min_span: f64| {
+        if grow {
+            let s = if on_start {
+                start
+            } else {
+                (start - FLOATING_RESIZE_STEP).max(bound_start)
+            };
+            let e = if on_end {
+                end
+            } else {
+                (end + FLOATING_RESIZE_STEP).min(bound_end)
+            };
+            return (s, e);
+        }
+        let span = end - start;
+        let effective_min = min_span.min(bound_end - bound_start);
+        if span <= effective_min {
+            return (start, end);
+        }
+        let free = usize::from(!on_start) + usize::from(!on_end);
+        if free == 0 {
+            return (start, end);
+        }
+        let max_total_shrink = span - effective_min;
+        let step_each = (FLOATING_RESIZE_STEP).min(max_total_shrink / free as f64);
+        let s = if on_start { start } else { start + step_each };
+        let e = if on_end { end } else { end - step_each };
+        (s, e)
+    };
+
+    let (next_left, next_right) = resize_axis(
+        left,
+        right,
+        on_left,
+        on_right,
+        u_left,
+        u_right,
+        FLOATING_MIN_WIDTH,
+    );
+    let (next_top, next_bottom) = resize_axis(
+        top,
+        bottom,
+        on_top,
+        on_bottom,
+        u_top,
+        u_bottom,
+        FLOATING_MIN_HEIGHT,
+    );
+
+    let next = CGRect::new(
+        CGPoint::new(next_left, next_top),
+        CGSize::new(
+            (next_right - next_left).max(0.0),
+            (next_bottom - next_top).max(0.0),
+        ),
+    );
+    if (next.origin.x - frame.origin.x).abs() < 0.01
+        && (next.origin.y - frame.origin.y).abs() < 0.01
+        && (next.size.width - frame.size.width).abs() < 0.01
+        && (next.size.height - frame.size.height).abs() < 0.01
+    {
+        None
+    } else {
+        Some(next)
+    }
+}
 
 /// The window a directional focus move from `source` reaches: the nearest candidate whose centre
 /// lies in `direction`, preferring candidates that overlap `source` across that direction.
@@ -529,6 +730,102 @@ mod tests {
         assert!(
             !floating.floated_by_hand(exiting),
             "an app's exit left its window in the hand record"
+        );
+    }
+
+    #[test]
+    fn halves_respect_outer_and_inner_gaps() {
+        let screen = rect(0., 25., 1440., 875.);
+        let mut gaps = GapSettings::default();
+        assert_eq!(usable_area(screen, &gaps), screen);
+        assert_eq!(
+            half_frame(usable_area(screen, &gaps), gaps.inner.horizontal, HalfSide::Left),
+            rect(0., 25., 720., 875.)
+        );
+        assert_eq!(
+            half_frame(
+                usable_area(screen, &gaps),
+                gaps.inner.horizontal,
+                HalfSide::Right
+            ),
+            rect(720., 25., 720., 875.)
+        );
+
+        gaps.outer.top = 8.0;
+        gaps.outer.left = 8.0;
+        gaps.outer.bottom = 8.0;
+        gaps.outer.right = 8.0;
+        gaps.inner.horizontal = 8.0;
+        let u = usable_area(screen, &gaps);
+        assert_eq!(u, rect(8., 33., 1424., 859.));
+        let left = half_frame(u, gaps.inner.horizontal, HalfSide::Left);
+        let right = half_frame(u, gaps.inner.horizontal, HalfSide::Right);
+        assert_eq!(left, rect(8., 33., 708., 859.));
+        assert_eq!(right, rect(724., 33., 708., 859.));
+        assert!(frame_fills_half(rect(11., 35., 705., 856.), left));
+        assert!(!frame_fills_half(rect(13., 33., 708., 859.), left));
+    }
+
+    #[test]
+    fn floating_resize_moves_only_free_edges_and_clamps() {
+        let usable = rect(8., 8., 1424., 884.);
+        // Free window grows and shrinks by 30 pt on all four edges.
+        let free = rect(300., 200., 400., 300.);
+        assert_eq!(
+            resize_floating_frame(free, usable, true),
+            Some(rect(270., 170., 460., 360.))
+        );
+        assert_eq!(
+            resize_floating_frame(free, usable, false),
+            Some(rect(330., 230., 340., 240.))
+        );
+
+        // Left half: left, top, and bottom are pinned; only the right edge moves.
+        let left_half = rect(8., 8., 708., 884.);
+        assert_eq!(
+            resize_floating_frame(left_half, usable, true),
+            Some(rect(8., 8., 738., 884.))
+        );
+        assert_eq!(
+            resize_floating_frame(left_half, usable, false),
+            Some(rect(8., 8., 678., 884.))
+        );
+
+        // Right half: right, top, and bottom are pinned; only the left edge moves.
+        let right_half = rect(724., 8., 708., 884.);
+        assert_eq!(
+            resize_floating_frame(right_half, usable, true),
+            Some(rect(694., 8., 738., 884.))
+        );
+        assert_eq!(
+            resize_floating_frame(right_half, usable, false),
+            Some(rect(754., 8., 678., 884.))
+        );
+
+        // Edges within 6 pt of the usable area stay put; beyond 6 pt move and clamp to usable.
+        let near_edge = rect(14., 15., 1410., 870.);
+        let grown = resize_floating_frame(near_edge, usable, true).unwrap();
+        assert_eq!(grown.origin.x, 14.); // 6 pt from left -> stays put
+        assert_eq!(grown.origin.y, 8.); // 7 pt from top -> moves, clamped to 8
+        assert_eq!(grown.max().x, 1432.); // 8 pt from right -> moves, clamped to 1432
+        assert_eq!(grown.max().y, 892.); // 7 pt from bottom -> moves, clamped to 892
+
+        // All four edges on usable: grow does nothing, shrink moves all four inward.
+        assert_eq!(resize_floating_frame(usable, usable, true), None);
+        assert_eq!(
+            resize_floating_frame(usable, usable, false),
+            Some(rect(38., 38., 1364., 824.))
+        );
+
+        // Shrink stops at 200 x 150.
+        let small = rect(300., 300., 220., 170.);
+        assert_eq!(
+            resize_floating_frame(small, usable, false),
+            Some(rect(310., 310., 200., 150.))
+        );
+        assert_eq!(
+            resize_floating_frame(rect(310., 310., 200., 150.), usable, false),
+            None
         );
     }
 }

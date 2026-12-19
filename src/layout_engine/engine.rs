@@ -12,9 +12,14 @@ use super::{Direction, FloatingManager, LayoutId, LayoutSystemKind, ResizeOrient
 use crate::actor::app::AppInfo;
 use crate::actor::app::{WindowId, pid_t};
 use crate::common::collections::{HashMap, HashSet};
-use crate::common::config::{LayoutMode, LayoutSettings, WindowInsertionPoint, WorkspaceSelector};
+use crate::common::config::{
+    GapSettings, LayoutMode, LayoutSettings, WindowInsertionPoint, WorkspaceSelector,
+};
 use crate::layout_engine::LayoutSystem;
-use crate::layout_engine::floating::FloatingFullscreenKind;
+use crate::layout_engine::floating::{
+    FloatingFullscreenKind, HalfSide, frame_fills_half, half_frame, resize_floating_frame,
+    usable_area,
+};
 use crate::layout_engine::systems::{
     Focus, GroupEdit, HeldLayoutSystem, LayoutEdit, WindowChange, WindowLayoutConstraints,
     WindowQuery,
@@ -1275,11 +1280,24 @@ impl LayoutEngine {
         is_floating: bool,
     ) -> EventResponse {
         let (space, ws_id, layout) = current;
-        let previous = if is_floating {
+        let floating_workspace = self.workspaces[ws_id].floating;
+        let floating_here = floating_workspace
+            .then(|| self.active_floating_windows_in_workspace(window_store, space));
+        let previous = if let Some(floating) = &floating_here {
+            self.focused_window.filter(|window| floating.contains(window))
+        } else if is_floating {
             self.focused_window
         } else {
             self.workspaces[ws_id].layout_system.selected_window(layout)
         };
+        let floating_source = floating_here.as_ref().and_then(|floating| {
+            previous.or_else(|| {
+                self.workspaces[ws_id]
+                    .layout_system
+                    .selected_window(layout)
+                    .filter(|window| floating.contains(window))
+            })
+        });
 
         let commit = |engine: &mut Self,
                       window_store: &mut WindowStore,
@@ -1295,7 +1313,7 @@ impl LayoutEngine {
             if engine.layout_settings.exit_fullscreen_on_move_focus
                 && let Some(previous) = previous.filter(|&previous| previous != window)
             {
-                if is_floating {
+                if floating_workspace || is_floating {
                     if engine.floating.fullscreen_kind(previous).is_some()
                         && !window_store.is_window_native_fullscreen_suspended(previous)
                     {
@@ -1326,7 +1344,7 @@ impl LayoutEngine {
                 )
             };
 
-        if is_floating && !self.active_workspace_floating_at(space) {
+        if is_floating && !floating_workspace {
             // A window floating over tiles: Left and Right cycle through the floating windows,
             // and anything else returns to the tiles.
             let windows = self.active_floating_windows_in_workspace(window_store, space);
@@ -1353,11 +1371,11 @@ impl LayoutEngine {
                 None => EventResponse::default(),
             };
         }
-        if is_floating {
-            // On a floating workspace focus moves by position, the way it moves among tiles.
-            let floating = self.active_floating_windows_in_workspace(window_store, space);
-            if let Some(window) = previous.and_then(|source| {
-                self.floating_window_in_direction(window_store, ws_id, source, &floating, direction)
+        if let Some(floating) = &floating_here {
+            // On a floating workspace focus moves by position, starting from the focused window
+            // or, when nothing here has focus, from the workspace's held selection.
+            if let Some(window) = floating_source.and_then(|source| {
+                self.floating_window_in_direction(window_store, ws_id, source, floating, direction)
             }) {
                 return commit(self, window_store, current, window, Vec::new());
             }
@@ -1416,6 +1434,17 @@ impl LayoutEngine {
                 self.workspaces[ws].layout_system.focus(layout, Focus::Select(window));
                 return commit(self, window_store, target, window, raise);
             }
+        }
+        if let Some(floating) = floating_here {
+            if previous.is_some() {
+                // No display that way either: focus stays put.
+                return EventResponse::default();
+            }
+            // Nothing on this floating workspace had focus: focus the held selection.
+            return match floating_source.or_else(|| floating.first().copied()) {
+                Some(window) => commit(self, window_store, current, window, Vec::new()),
+                None => EventResponse::default(),
+            };
         }
         if is_floating {
             // No display that way either: focus stays put.
@@ -2775,33 +2804,7 @@ impl LayoutEngine {
                 LayoutCommand::ToggleFullscreenWithinGaps => FloatingFullscreenKind::WithinGaps,
                 _ => FloatingFullscreenKind::Full,
             };
-            if self.floating.fullscreen_kind(wid) == Some(target) {
-                self.floating.set_fullscreen(wid, None);
-            } else {
-                // Only save the pre-fullscreen frame when switching from a non-fullscreen state,
-                // and _not_ when switching between fullscreen kinds.
-                if self.floating.fullscreen_kind(wid).is_none()
-                    && let Some(space) = space
-                {
-                    let ws = self
-                        .workspaces()
-                        .workspace_for_window(&window_store, space, wid)
-                        .or_else(|| self.workspaces.active_workspace(space));
-                    if let (Some(ws), Some(frame)) =
-                        (ws, window_store.window(wid).map(|w| w.frame_monotonic))
-                    {
-                        self.floating_positions.store(ws, wid, frame);
-                    }
-                }
-                self.floating.set_fullscreen(wid, Some(target));
-            }
-            return EventResponse {
-                changed: true,
-                raise_windows: vec![wid],
-                focus_window: Some(wid),
-
-                ..EventResponse::default()
-            };
+            return self.toggle_floating_fullscreen(window_store, space, wid, target);
         }
 
         let Some(space) = space else {
@@ -2952,34 +2955,36 @@ impl LayoutEngine {
                         let (workspace, layout) = self.workspaces.active_layout_for_space(space)?;
                         Some((space, workspace, layout))
                     });
-                let floating_workspace = self.workspaces[workspace_id].floating;
-                // A floating workspace has no tiles to move: its focused window goes to the
-                // display that way.
-                let changed = !floating_workspace
-                    && self.workspaces[workspace_id]
-                        .layout_system
-                        .edit(layout, LayoutEdit::Move {
-                            direction,
-                            has_display_neighbor: adjacent.is_some(),
-                        })
-                        .changed();
+                if let Some(wid) =
+                    self.floating_command_target(window_store, space, workspace_id, layout)
+                {
+                    return self.move_floating_window(
+                        window_store,
+                        (space, workspace_id),
+                        visible_space_frames,
+                        adjacent.map(|(dest_space, dest_ws, _)| (dest_space, dest_ws)),
+                        wid,
+                        direction,
+                    );
+                }
+                if self.workspaces[workspace_id].floating {
+                    return EventResponse::default();
+                }
+                let changed = self.workspaces[workspace_id]
+                    .layout_system
+                    .edit(layout, LayoutEdit::Move {
+                        direction,
+                        has_display_neighbor: adjacent.is_some(),
+                    })
+                    .changed();
                 let mut response = EventResponse {
                     changed,
                     ..EventResponse::default()
                 };
                 if !changed && let Some((space, target_workspace, _)) = adjacent {
-                    let windows = if floating_workspace {
-                        self.focused_window
-                            .filter(|&window| {
-                                window_store.workspace_for_window(window) == Some(workspace_id)
-                            })
-                            .into_iter()
-                            .collect()
-                    } else {
-                        self.workspaces[workspace_id]
-                            .layout_system
-                            .windows(layout, WindowQuery::Selection)
-                    };
+                    let windows = self.workspaces[workspace_id]
+                        .layout_system
+                        .windows(layout, WindowQuery::Selection);
                     for wid in windows {
                         if self.relocate_window_to_workspace(
                             window_store,
@@ -2996,6 +3001,19 @@ impl LayoutEngine {
             }
             LayoutCommand::ToggleFullscreen | LayoutCommand::ToggleFullscreenWithinGaps => {
                 let within_gaps = matches!(command, LayoutCommand::ToggleFullscreenWithinGaps);
+                if let Some(wid) =
+                    self.floating_command_target(window_store, space, workspace_id, layout)
+                {
+                    let target = if within_gaps {
+                        FloatingFullscreenKind::WithinGaps
+                    } else {
+                        FloatingFullscreenKind::Full
+                    };
+                    return self.toggle_floating_fullscreen(window_store, Some(space), wid, target);
+                }
+                if self.workspaces[workspace_id].floating {
+                    return EventResponse::default();
+                }
                 let windows = self.workspaces[workspace_id]
                     .layout_system
                     .edit(layout, LayoutEdit::Fullscreen { within_gaps })
@@ -3045,7 +3063,23 @@ impl LayoutEngine {
             LayoutCommand::ResizeWindowGrow(_)
             | LayoutCommand::ResizeWindowShrink(_)
             | LayoutCommand::ResizeWindowBy { .. } => {
-                if is_floating {
+                if let Some(wid) =
+                    self.floating_command_target(window_store, space, workspace_id, layout)
+                {
+                    let grow = match command {
+                        LayoutCommand::ResizeWindowGrow(_) => true,
+                        LayoutCommand::ResizeWindowShrink(_) => false,
+                        _ => return EventResponse::default(),
+                    };
+                    return self.resize_floating_window(
+                        window_store,
+                        (space, workspace_id),
+                        visible_space_frames,
+                        wid,
+                        grow,
+                    );
+                }
+                if is_floating || self.workspaces[workspace_id].floating {
                     return EventResponse::default();
                 }
                 let (amount, orientation) = match command {
@@ -4205,6 +4239,7 @@ impl LayoutEngine {
         self.native_layouts.remove(&source);
         self.native_layouts.remove(&destination);
         self.floating.attach(window);
+        self.floating.clear_placed_half(window);
         if self.workspaces[source].layout_system.window_participates(window)
             && self.active_workspace_contains_window(self.workspaces[source].space, source, window)
         {
@@ -4308,6 +4343,259 @@ impl LayoutEngine {
             .is_some_and(|id| self.workspaces[id].floating)
     }
 
+    fn effective_gaps_for_space(&self, space: SpaceId) -> GapSettings {
+        self.layout_settings
+            .gaps
+            .effective_for_display(self.display_uuid_for_space(space))
+    }
+
+    fn floating_command_target(
+        &self,
+        window_store: &WindowStore,
+        space: SpaceId,
+        workspace_id: VirtualWorkspaceId,
+        layout: LayoutId,
+    ) -> Option<WindowId> {
+        if let Some(wid) = self.focused_window
+            && window_store.workspace_for_window(wid) == Some(workspace_id)
+            && !window_store.is_temporarily_unavailable(wid)
+        {
+            return self.floating.is_floating(wid).then_some(wid);
+        }
+        if !self.workspaces[workspace_id].floating {
+            return None;
+        }
+        let selected = self.workspaces[workspace_id].layout_system.selected_window(layout);
+        self.filter_active_workspace_window(window_store, space, selected)
+            .or_else(|| {
+                self.active_floating_windows_in_workspace(window_store, space).first().copied()
+            })
+            .filter(|&wid| {
+                self.floating.is_floating(wid) && !window_store.is_temporarily_unavailable(wid)
+            })
+    }
+
+    fn toggle_floating_fullscreen(
+        &mut self,
+        window_store: &WindowStore,
+        space: Option<SpaceId>,
+        wid: WindowId,
+        target: FloatingFullscreenKind,
+    ) -> EventResponse {
+        if window_store.is_temporarily_unavailable(wid) {
+            return EventResponse::default();
+        }
+        let ws = window_store
+            .workspace_for_window(wid)
+            .or_else(|| space.and_then(|s| self.workspaces.active_workspace(s)));
+        let layout_space = ws.map(|id| self.workspaces[id].space).or(space);
+        if self.floating.fullscreen_kind(wid) == Some(target) {
+            self.floating.set_fullscreen(wid, None);
+        } else {
+            // Only save the pre-fullscreen frame when switching from a non-fullscreen state,
+            // and _not_ when switching between fullscreen kinds.
+            if self.floating.fullscreen_kind(wid).is_none()
+                && let (Some(ws), Some(frame)) =
+                    (ws, window_store.window(wid).map(|w| w.frame_monotonic))
+            {
+                self.floating_positions.store(ws, wid, frame);
+            }
+            self.floating.set_fullscreen(wid, Some(target));
+        }
+        EventResponse {
+            changed: true,
+            layout_space,
+            raise_windows: vec![wid],
+            focus_window: Some(wid),
+            ..EventResponse::default()
+        }
+    }
+
+    fn move_floating_window(
+        &mut self,
+        window_store: &mut WindowStore,
+        (space, workspace_id): (SpaceId, VirtualWorkspaceId),
+        visible_space_frames: &HashMap<SpaceId, CGRect>,
+        adjacent: Option<(SpaceId, VirtualWorkspaceId)>,
+        wid: WindowId,
+        direction: Direction,
+    ) -> EventResponse {
+        if window_store.is_temporarily_unavailable(wid) {
+            return EventResponse::default();
+        }
+        let side = match direction {
+            Direction::Left => Some(HalfSide::Left),
+            Direction::Right => Some(HalfSide::Right),
+            Direction::Up | Direction::Down => None,
+        };
+        if let Some(side) = side {
+            if let Some(&screen) = visible_space_frames.get(&space) {
+                let gaps = self.effective_gaps_for_space(space);
+                let usable = usable_area(screen, &gaps);
+                let target_half = half_frame(usable, gaps.inner.horizontal, side);
+                let current_frame = window_store
+                    .window(wid)
+                    .map(|w| w.frame_monotonic)
+                    .or_else(|| self.floating_positions.get(workspace_id, wid));
+                let already_fills = self.floating.fullscreen_kind(wid).is_none()
+                    && (current_frame.is_some_and(|frame| frame_fills_half(frame, target_half))
+                        || self.floating.placed_half(wid) == Some((space, side)));
+                if !already_fills {
+                    self.floating.set_fullscreen(wid, None);
+                    self.floating_positions.store(workspace_id, wid, target_half);
+                    self.floating.set_placed_half(wid, Some((space, side)));
+                    return EventResponse {
+                        changed: true,
+                        layout_space: Some(space),
+                        raise_windows: vec![wid],
+                        focus_window: Some(wid),
+                        ..EventResponse::default()
+                    };
+                }
+            }
+            let Some((dest_space, dest_workspace)) = adjacent else {
+                return EventResponse::default();
+            };
+            self.floating.set_fullscreen(wid, None);
+            if !self.relocate_window_to_workspace(
+                window_store,
+                workspace_id,
+                (dest_space, dest_workspace),
+                wid,
+                WindowRelocation::Directional(direction),
+            ) {
+                return EventResponse::default();
+            }
+            if self.floating.is_floating(wid)
+                && let Some(&dest_screen) = visible_space_frames.get(&dest_space)
+            {
+                let dest_gaps = self.effective_gaps_for_space(dest_space);
+                let dest_usable = usable_area(dest_screen, &dest_gaps);
+                let dest_side = side.opposite();
+                let dest_half = half_frame(dest_usable, dest_gaps.inner.horizontal, dest_side);
+                self.floating_positions.store(dest_workspace, wid, dest_half);
+                self.floating.set_placed_half(wid, Some((dest_space, dest_side)));
+            }
+            return EventResponse {
+                changed: true,
+                layout_space: Some(space),
+                transferred_windows: vec![wid],
+                focus_window: Some(wid),
+                ..EventResponse::default()
+            };
+        }
+
+        let Some((dest_space, dest_workspace)) = adjacent else {
+            return EventResponse::default();
+        };
+        if self.relocate_window_to_workspace(
+            window_store,
+            workspace_id,
+            (dest_space, dest_workspace),
+            wid,
+            WindowRelocation::Directional(direction),
+        ) {
+            EventResponse {
+                changed: true,
+                layout_space: Some(space),
+                transferred_windows: vec![wid],
+                focus_window: Some(wid),
+                ..EventResponse::default()
+            }
+        } else {
+            EventResponse::default()
+        }
+    }
+
+    fn resize_floating_window(
+        &mut self,
+        window_store: &WindowStore,
+        (space, workspace_id): (SpaceId, VirtualWorkspaceId),
+        visible_space_frames: &HashMap<SpaceId, CGRect>,
+        wid: WindowId,
+        grow: bool,
+    ) -> EventResponse {
+        if window_store.is_temporarily_unavailable(wid) {
+            return EventResponse::default();
+        }
+        let Some(&screen) = visible_space_frames.get(&space) else {
+            return EventResponse::default();
+        };
+        let gaps = self.effective_gaps_for_space(space);
+        let usable = usable_area(screen, &gaps);
+        let current_frame = match self.floating.fullscreen_kind(wid) {
+            Some(FloatingFullscreenKind::Full) => screen,
+            Some(FloatingFullscreenKind::WithinGaps) => usable,
+            None => self
+                .floating_positions
+                .get(workspace_id, wid)
+                .or_else(|| window_store.window(wid).map(|w| w.frame_monotonic))
+                .unwrap_or(usable),
+        };
+        let Some(next_frame) = resize_floating_frame(current_frame, usable, grow) else {
+            return EventResponse::default();
+        };
+        self.floating.set_fullscreen(wid, None);
+        self.floating.clear_placed_half(wid);
+        self.floating_positions.store(workspace_id, wid, next_frame);
+        EventResponse {
+            changed: true,
+            layout_space: Some(space),
+            raise_windows: vec![wid],
+            focus_window: Some(wid),
+            ..EventResponse::default()
+        }
+    }
+
+    pub fn toggle_fullscreen_within_gaps_for_window(
+        &mut self,
+        window_store: &WindowStore,
+        space: SpaceId,
+        window: WindowId,
+    ) -> EventResponse {
+        if window_store.is_temporarily_unavailable(window) {
+            return EventResponse::default();
+        }
+        let Some(workspace_id) = self.workspaces.active_workspace(space) else {
+            return EventResponse::default();
+        };
+        if window_store.workspace_for_window(window) != Some(workspace_id) {
+            return EventResponse::default();
+        }
+        if self.floating.is_floating(window) {
+            return self.toggle_floating_fullscreen(
+                window_store,
+                Some(space),
+                window,
+                FloatingFullscreenKind::WithinGaps,
+            );
+        }
+        let Some(layout) = self.workspaces.active_layout(space, workspace_id) else {
+            return EventResponse::default();
+        };
+        if !self.workspaces[workspace_id].layout_system.contains_window(layout, window) {
+            return EventResponse::default();
+        }
+        self.forget_native_layout_for_workspace(workspace_id);
+        let _ = self.workspaces[workspace_id].layout_system.focus(layout, Focus::Select(window));
+        if self.workspaces[workspace_id].layout_system.selected_window(layout) != Some(window) {
+            return EventResponse::default();
+        }
+        let windows = self.workspaces[workspace_id]
+            .layout_system
+            .edit(layout, LayoutEdit::Fullscreen { within_gaps: true })
+            .into_windows();
+        let mut response = Self::response_for_raised_windows(windows);
+        response.changed = true;
+        response.layout_space = Some(space);
+        response.focus_window = Some(window);
+        response
+    }
+
+    pub(crate) fn has_placed_half_on_space(&self, window: WindowId, space: SpaceId) -> bool {
+        self.floating.placed_half(window).is_some_and(|(s, _)| s == space)
+    }
+
     /// Requested geometry is presentation intent, never native membership evidence.
     pub(crate) fn prepare_window_placement(
         &mut self,
@@ -4321,7 +4609,7 @@ impl LayoutEngine {
         if self.is_window_floating(window)
             && let Some(assignment) = windows.workspace_for_window(window)
         {
-            self.store_floating_position(assignment, window, frame);
+            self.floating_positions.store(assignment, window, frame);
         }
     }
 
@@ -4331,6 +4619,7 @@ impl LayoutEngine {
         window: WindowId,
         frame: CGRect,
     ) {
+        self.floating.clear_placed_half(window);
         self.floating_positions.store(workspace, window, frame);
     }
 
@@ -4414,7 +4703,7 @@ impl LayoutEngine {
                 {
                     continue;
                 }
-                self.store_floating_position(workspace, window, frame);
+                self.floating_positions.store(workspace, window, frame);
             }
         }
     }
@@ -5340,6 +5629,16 @@ mod floating_workspace_tests {
         float(&mut engine, &mut store, left, None);
         let _ = layout(&mut engine, &mut store, left);
         let _ = engine.handle_event(&mut store, LayoutEvent::WindowFocused(left, w(2)));
+        // First press fills the right half; second press crosses to the right display.
+        let first = engine.handle_command(
+            &mut store,
+            Some(left),
+            &[left, right],
+            &frames,
+            LayoutCommand::MoveNode(Direction::Right),
+        );
+        assert!(first.transferred_windows.is_empty());
+        let _ = layout(&mut engine, &mut store, left);
         let response = engine.handle_command(
             &mut store,
             Some(left),
@@ -9876,6 +10175,8 @@ mod verify_11_focus_repros {
                             "move_node to the other display" => {
                                 let _ =
                                     rig.command(left, LayoutCommand::MoveNode(Direction::Right));
+                                let _ =
+                                    rig.command(left, LayoutCommand::MoveNode(Direction::Right));
                                 assert_eq!(rig.space_of(leaves), right, "the window crossed");
                             }
                             "closed" => rig.close(leaves),
@@ -10018,6 +10319,495 @@ mod verify_11_focus_repros {
                 failures.len(),
                 failures.join("\n")
             );
+        }
+    }
+
+    mod stage4_floating_window_keys_tests {
+        use objc2_core_foundation::{CGPoint, CGRect, CGSize};
+
+        use super::*;
+        use crate::common::config::{
+            GapOverride, GapSettings, InnerGaps, LayoutMode, LayoutSettings, OuterGaps,
+            VirtualWorkspaceSettings, WorkspaceLayoutRule,
+        };
+        use crate::model::reactor::WindowState;
+        use crate::model::virtual_workspace::WorkspaceContext;
+
+        const W: f64 = 1440.;
+        const H: f64 = 900.;
+        const MODES: [LayoutMode; 3] = [
+            LayoutMode::Bsp,
+            LayoutMode::MasterStack,
+            LayoutMode::Scrolling,
+        ];
+        const STARTS: [Start; 3] = [Start::Command, Start::Default, Start::Rule];
+
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Start {
+            Command,
+            Default,
+            Rule,
+        }
+
+        fn rect(x: f64, y: f64, w: f64, h: f64) -> CGRect {
+            CGRect::new(CGPoint::new(x, y), CGSize::new(w, h))
+        }
+
+        fn w(idx: u32) -> WindowId { WindowId::new(1, idx) }
+
+        fn id(window: Option<WindowId>) -> Option<u32> { window.map(|window| window.idx.get()) }
+
+        struct Rig {
+            engine: LayoutEngine,
+            store: WindowStore,
+            left: SpaceId,
+            right: SpaceId,
+            gaps: GapSettings,
+        }
+
+        impl Rig {
+            fn new_with_gaps(mode: LayoutMode, start: Start, gaps: GapSettings) -> Self {
+                let settings = VirtualWorkspaceSettings {
+                    workspace_rules: if start == Start::Rule {
+                        vec![WorkspaceLayoutRule {
+                            workspace: WorkspaceSelector::Index(0),
+                            layout: Some(mode),
+                            display: None,
+                            floating: Some(true),
+                        }]
+                    } else {
+                        Vec::new()
+                    },
+                    ..VirtualWorkspaceSettings::default()
+                };
+                let layout = LayoutSettings {
+                    mode,
+                    floating: start == Start::Default,
+                    gaps: gaps.clone(),
+                    ..LayoutSettings::default()
+                };
+                let mut engine = LayoutEngine::new(&settings, &layout);
+                let mut store = WindowStore::default();
+                let (left, right) = (SpaceId::new(1), SpaceId::new(2));
+                engine.workspaces.ensure_visible_spaces(&[left, right], 2, |_| None);
+                engine.update_space_display(left, Some("disp-left"));
+                engine.update_space_display(right, Some("disp-right"));
+                for space in [left, right] {
+                    let _ = engine.handle_event(
+                        &mut store,
+                        LayoutEvent::SpaceExposed(space, CGSize::new(W, H)),
+                    );
+                }
+                let mut rig = Self {
+                    engine,
+                    store,
+                    left,
+                    right,
+                    gaps,
+                };
+                if start == Start::Command {
+                    rig.flag(left, true);
+                }
+                rig
+            }
+
+            fn new(mode: LayoutMode, start: Start) -> Self {
+                Self::new_with_gaps(mode, start, GapSettings::default())
+            }
+
+            fn flag(&mut self, space: SpaceId, on: bool) {
+                let command = LayoutCommand::SetWorkspaceFloating { workspace: None, floating: on };
+                let _ = self.engine.handle_virtual_workspace_command(
+                    &mut self.store,
+                    WorkspaceContext {
+                        space,
+                        visible: &[self.left, self.right],
+                    },
+                    &command,
+                );
+            }
+
+            fn screens(&self) -> [(SpaceId, CGRect); 2] {
+                [
+                    (self.left, rect(0., 0., W, H)),
+                    (self.right, rect(W, 0., W, H)),
+                ]
+            }
+
+            fn open(&mut self, space: SpaceId, idx: u32) {
+                let x = if space == self.left { 0. } else { W };
+                let frame = rect(x + 30. + 170. * idx as f64, 30. + 90. * idx as f64, 280., 300.);
+                let mut state: WindowState =
+                    crate::actor::reactor::testing::make_window_info(frame, None, "Window", None)
+                        .into();
+                state.is_manageable = true;
+                self.store.insert_window(w(idx), state);
+                let info = WindowLayoutInfo {
+                    window_id: w(idx),
+                    title: None,
+                    ax_role: None,
+                    ax_subrole: None,
+                    is_resizable: true,
+                    current_size: frame.size,
+                    min_size: None,
+                    max_size: None,
+                };
+                let _ = self.engine.handle_event(
+                    &mut self.store,
+                    LayoutEvent::windows_observed(space, 1, vec![info], None),
+                );
+                self.layout();
+                if self.engine.active_workspace_floating_at(space) {
+                    let workspace = self.store.workspace_for_window(w(idx)).unwrap();
+                    self.store.window_mut(w(idx)).unwrap().frame_monotonic = frame;
+                    self.engine.store_floating_position(workspace, w(idx), frame);
+                    self.layout();
+                }
+                self.focus(idx);
+            }
+
+            fn layout(&mut self) {
+                let all: Vec<CGRect> = self.screens().iter().map(|(_, screen)| *screen).collect();
+                for (space, screen) in self.screens() {
+                    let display = self.engine.display_uuid_for_space(space);
+                    let effective_gaps = self.gaps.effective_for_display(display);
+                    let store = &self.store;
+                    let frames: Vec<(WindowId, CGRect)> = self
+                        .engine
+                        .calculate_layout_with_virtual_workspaces(
+                            store,
+                            space,
+                            screen,
+                            &effective_gaps,
+                            Default::default(),
+                            |window| store.window(window).map(|state| state.frame_monotonic),
+                            &all,
+                        )
+                        .into_iter()
+                        .collect();
+                    for (window, frame) in frames {
+                        self.store.window_mut(window).unwrap().frame_monotonic = frame;
+                    }
+                }
+            }
+
+            fn space_of(&self, idx: u32) -> SpaceId {
+                let workspace = self.store.workspace_for_window(w(idx)).unwrap();
+                self.engine.workspaces[workspace].space
+            }
+
+            fn frame_of(&self, idx: u32) -> CGRect {
+                self.store.window(w(idx)).unwrap().frame_monotonic
+            }
+
+            fn focus(&mut self, idx: u32) {
+                let space = self.space_of(idx);
+                let _ = self
+                    .engine
+                    .handle_event(&mut self.store, LayoutEvent::WindowFocused(space, w(idx)));
+            }
+
+            fn leaves(&mut self, idx: u32, how: &str) {
+                if how == "closes" {
+                    let _ = self
+                        .engine
+                        .handle_event(&mut self.store, LayoutEvent::WindowRemoved(w(idx)));
+                    self.store.remove_window(w(idx));
+                } else {
+                    self.store.window_mut(w(idx)).unwrap().info.is_minimized = true;
+                    let _ = self
+                        .engine
+                        .handle_event(&mut self.store, LayoutEvent::WindowSuspended(w(idx)));
+                }
+                self.layout();
+            }
+
+            fn command(&mut self, space: SpaceId, command: LayoutCommand) -> EventResponse {
+                let frames: HashMap<SpaceId, CGRect> = self.screens().into_iter().collect();
+                let response = self.engine.handle_command(
+                    &mut self.store,
+                    Some(space),
+                    &[self.left, self.right],
+                    &frames,
+                    command,
+                );
+                self.layout();
+                response
+            }
+        }
+
+        fn after_departure(mode: LayoutMode, start: Start, how: &str) -> Rig {
+            let mut rig = Rig::new(mode, start);
+            let left = rig.left;
+            for idx in 1..=4 {
+                rig.open(left, idx);
+            }
+            rig.focus(2);
+            rig.leaves(2, how);
+            rig
+        }
+
+        #[test]
+        fn bug9_move_focus_after_departure_starts_from_held_selection() {
+            let scenes = [("closes", [1, 4, 1, 4]), ("is minimised", [1, 3, 1, 3])];
+            let directions = [
+                Direction::Left,
+                Direction::Right,
+                Direction::Up,
+                Direction::Down,
+            ];
+            for mode in MODES {
+                for start in STARTS {
+                    for (how, expected) in scenes {
+                        for (direction, expected) in directions.into_iter().zip(expected) {
+                            let mut rig = after_departure(mode, start, how);
+                            let left = rig.left;
+                            let answer = rig.command(left, LayoutCommand::MoveFocus(direction));
+                            assert_eq!(
+                                id(answer.focus_window),
+                                Some(expected),
+                                "{mode:?} {start:?} 2 {how} {direction:?}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn bug10_move_node_without_focus_fills_half_then_crosses_screen() {
+            for mode in MODES {
+                for start in STARTS {
+                    for (how, expected) in [("closes", 3), ("is minimised", 1)] {
+                        let mut rig = after_departure(mode, start, how);
+                        let (left, right) = (rig.left, rig.right);
+                        // First press fills the right half on left display.
+                        let first = rig.command(left, LayoutCommand::MoveNode(Direction::Right));
+                        assert!(first.transferred_windows.is_empty());
+                        assert_eq!(rig.space_of(expected), left);
+                        assert_eq!(rig.frame_of(expected), rect(W / 2., 0., W / 2., H));
+
+                        // Second press crosses to right display and fills its left half (if floating).
+                        let second = rig.command(left, LayoutCommand::MoveNode(Direction::Right));
+                        assert_eq!(second.transferred_windows, vec![w(expected)]);
+                        assert_eq!(rig.space_of(expected), right);
+                        if rig.engine.is_window_floating(w(expected)) {
+                            assert_eq!(rig.frame_of(expected), rect(W, 0., W / 2., H));
+                        }
+                    }
+
+                    // Focus on the other display, command aimed at left floating workspace.
+                    let mut rig = Rig::new(mode, start);
+                    let (left, right) = (rig.left, rig.right);
+                    for idx in 1..=3 {
+                        rig.open(left, idx);
+                    }
+                    rig.focus(2);
+                    rig.open(right, 5);
+                    let first = rig.command(left, LayoutCommand::MoveNode(Direction::Right));
+                    assert!(first.transferred_windows.is_empty());
+                    assert_eq!(rig.frame_of(2), rect(W / 2., 0., W / 2., H));
+                    let second = rig.command(left, LayoutCommand::MoveNode(Direction::Right));
+                    assert_eq!(second.transferred_windows, vec![w(2)]);
+                    assert_eq!(rig.space_of(2), right);
+                }
+            }
+        }
+
+        #[test]
+        fn bug11_toggle_fullscreen_without_focus_uses_held_selection() {
+            for mode in MODES {
+                for start in STARTS {
+                    for (how, expected) in [("closes", 3), ("is minimised", 1)] {
+                        let mut rig = after_departure(mode, start, how);
+                        let left = rig.left;
+                        let _ = rig.command(left, LayoutCommand::ToggleFullscreen);
+                        assert_eq!(
+                            rig.frame_of(expected),
+                            rect(0., 0., W, H),
+                            "{mode:?} {start:?} 2 {how} ToggleFullscreen"
+                        );
+
+                        let mut rig_gaps = after_departure(mode, start, how);
+                        let _ = rig_gaps.command(left, LayoutCommand::ToggleFullscreenWithinGaps);
+                        assert_eq!(
+                            rig_gaps.frame_of(expected),
+                            rect(0., 0., W, H),
+                            "{mode:?} {start:?} 2 {how} ToggleFullscreenWithinGaps"
+                        );
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn halves_and_screen_crossing_respect_per_display_gaps_and_min_size_refusal() {
+            let mut per_display = HashMap::default();
+            per_display.insert("disp-right".to_string(), GapOverride {
+                outer: Some(OuterGaps {
+                    top: 20.,
+                    left: 20.,
+                    bottom: 20.,
+                    right: 20.,
+                }),
+                inner: Some(InnerGaps { horizontal: 16., vertical: 16. }),
+            });
+            let gaps = GapSettings {
+                outer: OuterGaps {
+                    top: 8.,
+                    left: 8.,
+                    bottom: 8.,
+                    right: 8.,
+                },
+                inner: InnerGaps { horizontal: 8., vertical: 8. },
+                per_display,
+            };
+            let mut rig = Rig::new_with_gaps(LayoutMode::Bsp, Start::Default, gaps);
+            let (left, right) = (rig.left, rig.right);
+            rig.open(left, 1);
+
+            // Right half on left display (8 px outer + 8 px inner -> width = (1424 - 8)/2 = 708).
+            let _ = rig.command(left, LayoutCommand::MoveNode(Direction::Right));
+            assert_eq!(rig.frame_of(1), rect(724., 8., 708., 884.));
+
+            // Simulate an app that refuses to shrink below 900 px wide (no external drag).
+            rig.store.window_mut(w(1)).unwrap().frame_monotonic = rect(724., 8., 900., 884.);
+
+            // Second MoveNode(Right) still recognizes it was placed in the right half and crosses
+            // to right display's left half using disp-right's per-display gaps (20 outer, 16 inner).
+            let crossed = rig.command(left, LayoutCommand::MoveNode(Direction::Right));
+            assert_eq!(crossed.transferred_windows, vec![w(1)]);
+            assert_eq!(rig.space_of(1), right);
+            // Usable on disp-right: (1460, 20, 1400, 860); half width = (1400 - 16)/2 = 692.
+            assert_eq!(rig.frame_of(1), rect(1460., 20., 692., 860.));
+
+            // External drag clears placed_half: pressing Left again refills the left half instead of crossing.
+            let ws_right = rig.store.workspace_for_window(w(1)).unwrap();
+            let dragged = rect(1600., 120., 500., 400.);
+            rig.store.window_mut(w(1)).unwrap().frame_monotonic = dragged;
+            rig.engine.store_floating_position(ws_right, w(1), dragged);
+            let back_to_half = rig.command(right, LayoutCommand::MoveNode(Direction::Left));
+            assert!(back_to_half.transferred_windows.is_empty());
+            assert_eq!(rig.space_of(1), right);
+            assert_eq!(rig.frame_of(1), rect(1460., 20., 692., 860.));
+
+            // Pressing Left again crosses back to left display's right half.
+            let back_left = rig.command(right, LayoutCommand::MoveNode(Direction::Left));
+            assert_eq!(back_left.transferred_windows, vec![w(1)]);
+            assert_eq!(rig.space_of(1), left);
+            assert_eq!(rig.frame_of(1), rect(724., 8., 708., 884.));
+
+            // Left half on left display; pressing Left again with no display to the left does nothing.
+            let _ = rig.command(left, LayoutCommand::MoveNode(Direction::Left));
+            assert_eq!(rig.frame_of(1), rect(8., 8., 708., 884.));
+            let noop = rig.command(left, LayoutCommand::MoveNode(Direction::Left));
+            assert!(!noop.changed);
+            assert!(noop.transferred_windows.is_empty());
+            assert_eq!(rig.frame_of(1), rect(8., 8., 708., 884.));
+        }
+
+        #[test]
+        fn fullscreen_within_gaps_and_halves_compose_and_grow_shrink_work_on_floats() {
+            let gaps = GapSettings {
+                outer: OuterGaps {
+                    top: 8.,
+                    left: 8.,
+                    bottom: 8.,
+                    right: 8.,
+                },
+                inner: InnerGaps { horizontal: 8., vertical: 8. },
+                per_display: HashMap::default(),
+            };
+            let mut rig = Rig::new_with_gaps(LayoutMode::Bsp, Start::Command, gaps);
+            let left = rig.left;
+            rig.open(left, 1);
+
+            // Half -> full size within gaps -> back to half.
+            let _ = rig.command(left, LayoutCommand::MoveNode(Direction::Left));
+            let left_half = rect(8., 8., 708., 884.);
+            assert_eq!(rig.frame_of(1), left_half);
+
+            let _ = rig.command(left, LayoutCommand::ToggleFullscreenWithinGaps);
+            assert_eq!(rig.frame_of(1), rect(8., 8., 1424., 884.));
+
+            let _ = rig.command(left, LayoutCommand::ToggleFullscreenWithinGaps);
+            assert_eq!(rig.frame_of(1), left_half);
+
+            // Full size -> half replaces full size.
+            let _ = rig.command(left, LayoutCommand::ToggleFullscreenWithinGaps);
+            assert_eq!(rig.frame_of(1), rect(8., 8., 1424., 884.));
+            let _ = rig.command(left, LayoutCommand::MoveNode(Direction::Right));
+            assert_eq!(rig.frame_of(1), rect(724., 8., 708., 884.));
+            assert_eq!(rig.engine.floating.fullscreen_kind(w(1)), None);
+
+            // Grow on right half moves only the free left edge; horizontal/vertical/smart match.
+            let _ = rig.command(
+                left,
+                LayoutCommand::ResizeWindowGrow(ResizeOrientation::Vertical),
+            );
+            assert_eq!(rig.frame_of(1), rect(694., 8., 738., 884.));
+            let _ = rig.command(left, LayoutCommand::ResizeWindowShrink(ResizeOrientation::Smart));
+            assert_eq!(rig.frame_of(1), rect(724., 8., 708., 884.));
+
+            // ResizeWindowBy still does nothing for floating windows.
+            let noop_by = rig.command(left, LayoutCommand::ResizeWindowBy { amount: 0.1 });
+            assert!(!noop_by.changed);
+            assert_eq!(rig.frame_of(1), rect(724., 8., 708., 884.));
+
+            // Full size: grow does nothing; shrink moves all four edges inward and keeps the frame.
+            let _ = rig.command(left, LayoutCommand::ToggleFullscreenWithinGaps);
+            let grow_full = rig.command(
+                left,
+                LayoutCommand::ResizeWindowGrow(ResizeOrientation::Horizontal),
+            );
+            assert!(!grow_full.changed);
+            assert_eq!(rig.frame_of(1), rect(8., 8., 1424., 884.));
+            let shrink_full = rig.command(
+                left,
+                LayoutCommand::ResizeWindowShrink(ResizeOrientation::Horizontal),
+            );
+            assert!(shrink_full.changed);
+            assert_eq!(rig.engine.floating.fullscreen_kind(w(1)), None);
+            assert_eq!(rig.frame_of(1), rect(38., 38., 1364., 824.));
+
+            // Hand-floated window on a tiled workspace gets the same halves & resize rules.
+            let right = rig.right;
+            rig.open(right, 2);
+            let _ = rig.command(right, LayoutCommand::ToggleWindowFloating);
+            assert!(rig.engine.is_window_floating(w(2)));
+            let _ = rig.command(right, LayoutCommand::MoveNode(Direction::Left));
+            assert_eq!(rig.frame_of(2), rect(1448., 8., 708., 884.));
+            let _ = rig.command(
+                right,
+                LayoutCommand::ResizeWindowGrow(ResizeOrientation::Horizontal),
+            );
+            assert_eq!(rig.frame_of(2), rect(1448., 8., 738., 884.));
+        }
+
+        #[test]
+        fn toggle_fullscreen_within_gaps_for_window_targets_by_id() {
+            // Tiled workspace: window 2 is focused, toggle window 1 by ID.
+            let mut rig = Rig::new(LayoutMode::Bsp, Start::Command);
+            let right = rig.right;
+            rig.open(right, 1);
+            rig.open(right, 2);
+            rig.focus(2);
+            let resp = rig.engine.toggle_fullscreen_within_gaps_for_window(&rig.store, right, w(1));
+            assert!(resp.changed);
+            rig.layout();
+            assert_eq!(rig.frame_of(1), rect(W, 0., W, H));
+
+            // Floating workspace: window 4 is focused, toggle window 3 by ID.
+            let left = rig.left;
+            rig.open(left, 3);
+            rig.open(left, 4);
+            rig.focus(4);
+            let before_4 = rig.frame_of(4);
+            let resp = rig.engine.toggle_fullscreen_within_gaps_for_window(&rig.store, left, w(3));
+            assert!(resp.changed);
+            rig.layout();
+            assert_eq!(rig.frame_of(3), rect(0., 0., W, H));
+            assert_eq!(rig.frame_of(4), before_4);
         }
     }
 }

@@ -5,7 +5,7 @@ tiling, swipes and window keys. Fork-only; none of it goes upstream.
 
 | Folder | What it is |
 |---|---|
-| `rift/` | Rift's config, and the scripts its shortcuts and the mouse buttons call |
+| `rift/` | Rift's config, and the remaining display-switching script its shortcuts call |
 | `hammerspoon/` | What Rift doesn't do yet. Each file's header says what it is for |
 
 `./setup/install.sh` links these files into `~/.config` and `~/.hammerspoon`.
@@ -15,7 +15,7 @@ Run it again after adding or removing a file.
   `setup/` breaks it. Keep the checkout that is installed on `main`, and work on other branches elsewhere.
 - Rift itself is not installed from here. Take the app from the `fork-build` workflow.
 - When a feature moves into Rift, remove its Hammerspoon script in the same change, or both will react.
-  The border, dictation glow, overview swipes and mouse buttons have moved into Rift, and
-  `install.sh` removes their old links and helpers when they point into this checkout.
+  The border, dictation glow, overview swipes, mouse buttons, window keys and title-bar double-click
+  have moved into Rift, and `install.sh` removes their old links and helpers when they point into this checkout.
 - In macOS settings, three-finger trackpad swipes are off and double-clicking a title bar does nothing, so
   they don't compete with these.

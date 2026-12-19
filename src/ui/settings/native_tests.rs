@@ -2036,6 +2036,44 @@ fn interface_controls(
     document.save(&path).unwrap();
     let loaded = ConfigDocument::read(&path).unwrap().source().unwrap();
     assert_eq!(loaded.settings.ui, source.settings.ui);
+
+    // Mouse & Trackpad: overview swipe (gated on Overview enabled), title-bar double-click,
+    // and mouse buttons section.
+    source.settings.ui.mission_control.enabled = false;
+    settings.synchronize(source.clone());
+    settings.router.navigate(Category::Mouse);
+    let overview_swipe = named::<NSSwitch>(&root, "Swipe up to open the overview").unwrap();
+    assert!(
+        !overview_swipe.isEnabled(),
+        "overview swipe switch must be disabled while Overview is off"
+    );
+    source.settings.ui.mission_control.enabled = true;
+    settings.synchronize(source.clone());
+    assert!(
+        overview_swipe.isEnabled(),
+        "overview swipe switch must enable once Overview is on"
+    );
+    toggle("Swipe up to open the overview", true);
+    commit(&mut source, pending);
+    assert!(source.settings.gestures.overview_swipe);
+    toggle("Double-click a title bar for full size", true);
+    commit(&mut source, pending);
+    assert!(source.settings.maximize_on_title_bar_double_click);
+    let mut mouse_texts = Vec::new();
+    collect_texts(&root, &mut mouse_texts);
+    for expected in [
+        "Mouse buttons",
+        "Middle button",
+        "Button 4",
+        "Button 5",
+        "Fills the screen within your gaps. Double-click again to go back.",
+    ] {
+        assert!(
+            mouse_texts.iter().any(|text| text == expected),
+            "Mouse & Trackpad page missing expected text: {expected}"
+        );
+    }
+
     settings.synchronize(original);
     settings.router.navigate(Category::General);
 }

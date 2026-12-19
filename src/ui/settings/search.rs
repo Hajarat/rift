@@ -357,6 +357,13 @@ fn catalog() -> &'static [Entry] {
         append::<Settings>(&mut out, "general", General, None, "General › Window behavior");
         append::<Settings>(&mut out, "advanced", Advanced, None, "Advanced");
         append::<Settings>(&mut out, "pointer", Mouse, None, "Mouse & Trackpad › Focus");
+        append::<Settings>(
+            &mut out,
+            "title_bar",
+            Mouse,
+            None,
+            "Mouse & Trackpad › Title bar",
+        );
         append::<VirtualWorkspaceSettings>(&mut out, "", Workspaces, None, "Workspaces");
         append::<GestureSettings>(
             &mut out,

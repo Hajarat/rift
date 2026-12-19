@@ -2,11 +2,11 @@
 # clippy: clippy 0.1.100 (20ddd01716 2026-11-25)
 [counts]
 "clippy::allow_attributes_without_reason" = 0
-"clippy::expect_used" = 56
-"clippy::multiple_unsafe_ops_per_block" = 55
+"clippy::expect_used" = 55
+"clippy::multiple_unsafe_ops_per_block" = 54
 "clippy::panic" = 7
 "clippy::todo" = 0
-"clippy::undocumented_unsafe_blocks" = 438
+"clippy::undocumented_unsafe_blocks" = 436
 "clippy::unimplemented" = 0
 "clippy::unreachable" = 56
 "clippy::unwrap_used" = 149

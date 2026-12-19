@@ -3227,8 +3227,16 @@ mod floating_changes_focus_and_reasons {
         );
         assert!(eng.is_window_floating(w_float));
 
-        // Move w_move from floating `left` onto tiled `right` via MoveNode(Right).
+        // Move w_move from floating `left` onto tiled `right` via MoveNode(Right):
+        // first press fills the right half, second press crosses to `right`.
         let _ = eng.handle_event(&mut st, LayoutEvent::WindowFocused(left, w_move));
+        let _ = eng.handle_command(
+            &mut st,
+            Some(left),
+            &[left, right],
+            &frames,
+            LayoutCommand::MoveNode(Direction::Right),
+        );
         let moved = eng.handle_command(
             &mut st,
             Some(left),
@@ -8069,6 +8077,13 @@ mod verify_11_floating_repros {
         let mut frames = HashMap::default();
         frames.insert(s1, screen());
         frames.insert(s2, rect(1440., 0., 1440., 900.));
+        let _ = eng.handle_command(
+            &mut st,
+            Some(s1),
+            &[s1, s2],
+            &frames,
+            LayoutCommand::MoveNode(Direction::Right),
+        );
         let resp = eng.handle_command(
             &mut st,
             Some(s1),

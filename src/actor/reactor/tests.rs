@@ -15313,3 +15313,206 @@ fn a_floating_workspace_reports_its_windows_own_frames() {
         state.container_tree.children
     );
 }
+
+#[test]
+fn title_bar_double_click_rules_with_fake_hit_test() {
+    let (mut apps, mut reactor) = test_context();
+    reactor.config.settings.maximize_on_title_bar_double_click = true;
+    reactor.config.settings.layout.gaps.outer.top = 8.0;
+    reactor.config.settings.layout.gaps.outer.left = 8.0;
+    reactor.config.settings.layout.gaps.outer.bottom = 8.0;
+    reactor.config.settings.layout.gaps.outer.right = 8.0;
+    reactor
+        .layout_manager
+        .layout_engine
+        .set_layout_settings(&reactor.config.settings.layout);
+    let space = SpaceId::new(1);
+    let screen = CGRect::new(CGPoint::new(0., 0.), CGSize::new(1000., 800.));
+    reactor.handle_event(space_state_event(vec![screen], vec![Some(space)]));
+    apps.make_app_and_settle_on_screen(&mut reactor, screen, space, 1, make_windows(2));
+
+    let w1 = WindowId::new(1, 1);
+    let w2 = WindowId::new(1, 2);
+    let s1 = reactor.windows.window(w1).unwrap().info.sys_id.unwrap();
+    let s2 = reactor.windows.window(w2).unwrap().info.sys_id.unwrap();
+
+    // Focus w2, then double-click w1's title bar: must target w1 by ID, not focused w2.
+    reactor.handle_test_layout_event(LayoutEvent::WindowFocused(space, w2));
+    let f1 = reactor.windows.window(w1).unwrap().frame_monotonic;
+    let f2_before = reactor.windows.window(w2).unwrap().frame_monotonic;
+
+    let run = |reactor: &mut Reactor,
+               apps: &mut Apps,
+               point: CGPoint,
+               role: Option<&str>,
+               hit: Option<WindowServerId>|
+     -> bool {
+        let mut changes = Changes::default();
+        let acted =
+            reactor.handle_title_bar_double_click_with_hit_test(&mut changes, point, role, |_| hit);
+        reactor.finish(changes, None, None);
+        apps.simulate_until_quiet(reactor);
+        acted
+    };
+
+    // Below the 40 pt title band -> ignored.
+    assert!(!run(
+        &mut reactor,
+        &mut apps,
+        CGPoint::new(f1.origin.x + 20.0, f1.origin.y + 41.0),
+        Some("AXToolbar"),
+        Some(s1),
+    ));
+
+    // All 11 interactive roles -> ignored.
+    for skip_role in [
+        "AXButton",
+        "AXTextField",
+        "AXRadioButton",
+        "AXTab",
+        "AXMenuButton",
+        "AXCheckBox",
+        "AXPopUpButton",
+        "AXComboBox",
+        "AXSearchField",
+        "AXTextArea",
+        "AXLink",
+    ] {
+        assert!(
+            !run(
+                &mut reactor,
+                &mut apps,
+                CGPoint::new(f1.origin.x + 20.0, f1.origin.y + 15.0),
+                Some(skip_role),
+                Some(s1),
+            ),
+            "role {skip_role} must not trigger title-bar maximize"
+        );
+    }
+
+    // Setting off -> ignored.
+    reactor.config.settings.maximize_on_title_bar_double_click = false;
+    assert!(!run(
+        &mut reactor,
+        &mut apps,
+        CGPoint::new(f1.origin.x + 20.0, f1.origin.y + 15.0),
+        None,
+        Some(s1),
+    ));
+    reactor.config.settings.maximize_on_title_bar_double_click = true;
+
+    // Native Mission Control active -> ignored.
+    reactor.mission_control_state = MissionControlState::Active;
+    assert!(!run(
+        &mut reactor,
+        &mut apps,
+        CGPoint::new(f1.origin.x + 20.0, f1.origin.y + 15.0),
+        None,
+        Some(s1),
+    ));
+    reactor.mission_control_state = MissionControlState::Inactive;
+
+    // Exact 40 pt boundary on unfocused tiled w1 -> focuses w1 and maximizes w1 within gaps!
+    assert!(run(
+        &mut reactor,
+        &mut apps,
+        CGPoint::new(f1.origin.x + 20.0, f1.origin.y + 40.0),
+        Some("AXToolbar"),
+        Some(s1),
+    ));
+    assert_eq!(reactor.layout_manager.layout_engine.focused_window(), Some(w1));
+    assert_eq!(
+        reactor.windows.window(w1).unwrap().frame_monotonic,
+        CGRect::new(CGPoint::new(8., 8.), CGSize::new(984., 784.))
+    );
+    assert_eq!(reactor.windows.window(w2).unwrap().frame_monotonic, f2_before);
+
+    // Double-click again -> restores w1.
+    let f1_max = reactor.windows.window(w1).unwrap().frame_monotonic;
+    assert!(run(
+        &mut reactor,
+        &mut apps,
+        CGPoint::new(f1_max.origin.x + 20.0, f1_max.origin.y + 15.0),
+        None,
+        Some(s1),
+    ));
+    assert_eq!(reactor.windows.window(w1).unwrap().frame_monotonic, f1);
+
+    // Works on floating windows too, and single-screen half/grow work via dispatch_layout_command.
+    reactor.handle_test_layout_command(LayoutCommand::SetWorkspaceFloating {
+        workspace: None,
+        floating: true,
+    });
+    apps.simulate_until_quiet(&mut reactor);
+    reactor.handle_test_layout_event(LayoutEvent::WindowFocused(space, w2));
+    reactor.handle_test_layout_command(LayoutCommand::MoveNode(Direction::Left));
+    apps.simulate_until_quiet(&mut reactor);
+    let half_w2 = reactor.windows.window(w2).unwrap().frame_monotonic;
+    assert_eq!(
+        half_w2,
+        CGRect::new(CGPoint::new(8., 8.), CGSize::new(492., 784.))
+    );
+    reactor.handle_test_layout_command(LayoutCommand::ResizeWindowGrow(
+        crate::layout_engine::ResizeOrientation::Horizontal,
+    ));
+    apps.simulate_until_quiet(&mut reactor);
+    assert_eq!(
+        reactor.windows.window(w2).unwrap().frame_monotonic,
+        CGRect::new(CGPoint::new(8., 8.), CGSize::new(522., 784.))
+    );
+
+    // Double-click floating w2 title bar -> fills screen within gaps; again -> restores.
+    let before_max = reactor.windows.window(w2).unwrap().frame_monotonic;
+    assert!(run(
+        &mut reactor,
+        &mut apps,
+        CGPoint::new(before_max.origin.x + 20.0, before_max.origin.y + 15.0),
+        None,
+        Some(s2),
+    ));
+    assert_eq!(
+        reactor.windows.window(w2).unwrap().frame_monotonic,
+        CGRect::new(CGPoint::new(8., 8.), CGSize::new(984., 784.))
+    );
+    assert!(run(
+        &mut reactor,
+        &mut apps,
+        CGPoint::new(28.0, 23.0),
+        None,
+        Some(s2),
+    ));
+    assert_eq!(reactor.windows.window(w2).unwrap().frame_monotonic, before_max);
+
+    // Native fullscreen suspended window -> ignored.
+    reactor.windows.suspend_window_to_native_fullscreen(
+        w2,
+        Some(s2),
+        Some(space),
+        SpaceId::new(99),
+        crate::model::window_store::NativeFullscreenTransition::Suspended,
+    );
+    assert!(!run(
+        &mut reactor,
+        &mut apps,
+        CGPoint::new(before_max.origin.x + 20.0, before_max.origin.y + 15.0),
+        None,
+        Some(s2),
+    ));
+
+    // Non-standard (unadmitted) window -> ignored.
+    let unstandard = WindowId::new(1, 99);
+    let s_unstandard = WindowServerId::new(9999);
+    let u_frame = CGRect::new(CGPoint::new(100., 100.), CGSize::new(300., 200.));
+    let mut u_state: crate::model::reactor::WindowState =
+        make_window_info(u_frame, Some(s_unstandard), "Dialog", None).into();
+    u_state.is_manageable = false;
+    reactor.windows.insert_window(unstandard, u_state);
+    reactor.windows.track_window_server_id(s_unstandard, unstandard);
+    assert!(!run(
+        &mut reactor,
+        &mut apps,
+        CGPoint::new(120.0, 115.0),
+        None,
+        Some(s_unstandard),
+    ));
+}

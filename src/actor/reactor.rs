@@ -333,6 +333,11 @@ pub enum Event {
         action: crate::common::config::MouseAction,
     },
     #[serde(skip)]
+    TitleBarDoubleClick {
+        point: CGPoint,
+        role: Option<String>,
+    },
+    #[serde(skip)]
     DragCancel,
     /// Forwarded by the spaces actor after wake has been observed.
     ///
@@ -948,6 +953,87 @@ impl Reactor {
     }
 
     fn is_in_drag(&self) -> bool { self.drag_manager.actor.is_active() }
+
+    fn handle_title_bar_double_click_with_hit_test(
+        &mut self,
+        changes: &mut Changes,
+        point: CGPoint,
+        role: Option<&str>,
+        hit_test: impl FnOnce(CGPoint) -> Option<WindowServerId>,
+    ) -> bool {
+        const TITLE_BAR_BAND_PT: f64 = 40.0;
+        const TITLE_BAR_SKIP_ROLES: &[&str] = &[
+            "AXButton",
+            "AXTextField",
+            "AXRadioButton",
+            "AXTab",
+            "AXMenuButton",
+            "AXCheckBox",
+            "AXPopUpButton",
+            "AXComboBox",
+            "AXSearchField",
+            "AXTextArea",
+            "AXLink",
+        ];
+
+        if !self.config.settings.maximize_on_title_bar_double_click
+            || self.is_in_drag()
+            || self.is_mission_control_active()
+            || self.refreshes_blocked()
+        {
+            return false;
+        }
+        if role.is_some_and(|role| TITLE_BAR_SKIP_ROLES.contains(&role)) {
+            return false;
+        }
+        let Some(server_id) = hit_test(point) else {
+            return false;
+        };
+        if self.is_known_fullscreen_window(server_id) {
+            return false;
+        }
+        let Some(window) = self.windows.tracked_window_id(server_id) else {
+            return false;
+        };
+        if !self.window_is_standard(window)
+            || self.windows.is_temporarily_unavailable(window)
+            || self.windows.is_window_native_fullscreen_suspended(window)
+        {
+            return false;
+        }
+        let Some(space) = self
+            .assigned_space_for_window_id(window)
+            .filter(|&space| self.is_space_active(space))
+        else {
+            return false;
+        };
+        if self.window_in_non_active_workspace(space, window) {
+            return false;
+        }
+        let Some(frame) = self.windows.window(window).map(|state| state.frame_monotonic) else {
+            return false;
+        };
+        let in_title_band = point.x >= frame.origin.x
+            && point.x <= frame.max().x
+            && point.y >= frame.origin.y
+            && point.y <= frame.max().y
+            && point.y - frame.origin.y <= TITLE_BAR_BAND_PT;
+        if !in_title_band {
+            return false;
+        }
+        self.focus_window_in_space(changes, space, window);
+        let response = self.layout_manager.layout_engine.toggle_fullscreen_within_gaps_for_window(
+            &self.windows,
+            space,
+            window,
+        );
+        let changed = response.changed;
+        if changed {
+            changes.arrange(Some(space), Presentation::Animated).layout_changed = true;
+            self.reconcile_layout_response(changes, response, None);
+        }
+        changed
+    }
 
     fn is_dragging_window(&self, window: WindowId) -> bool {
         self.drag_manager.actor.source().is_some_and(|source| source.window == window)
@@ -2037,6 +2123,15 @@ impl Reactor {
             }
             Event::DragCancel => {
                 self.cancel_drag(changes);
+                return Ok(());
+            }
+            Event::TitleBarDoubleClick { point, role } => {
+                self.handle_title_bar_double_click_with_hit_test(
+                    changes,
+                    point,
+                    role.as_deref(),
+                    window_server::get_window_at_point,
+                );
                 return Ok(());
             }
             Event::ModifierMouseDown { button, point, action } => {
@@ -4099,17 +4194,24 @@ impl Reactor {
             .filter(|_| self.is_space_active(target))
             .map(|screen| screen.frame);
         let engine = &self.layout_manager.layout_engine;
-        let frame = self
+        let placed_half_on_target = engine.has_placed_half_on_space(window, target);
+        let floating_frame = self
             .windows
             .workspace_for_window(window)
             .filter(|_| engine.is_window_floating(window))
-            .and_then(|workspace| engine.get_floating_position(workspace, window))
-            .or_else(|| self.windows.record(window)?.frame())
-            .map(|frame| {
+            .and_then(|workspace| engine.get_floating_position(workspace, window));
+        if placed_half_on_target {
+            self.windows.clear_floating_display_geometry(window);
+        }
+        let frame = if placed_half_on_target && floating_frame.is_some() {
+            floating_frame
+        } else {
+            floating_frame.or_else(|| self.windows.record(window)?.frame()).map(|frame| {
                 screen.map_or(frame, |screen| {
                     self.frame_on_display(window, frame, source_frame, screen)
                 })
-            });
+            })
+        };
         let available = screen.is_some()
             && self.windows.can_place_window(window)
             && !self.refreshes_blocked()
