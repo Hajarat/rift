@@ -283,6 +283,8 @@ spacing = 0.0
 [settings.gestures]
 # Enable horizontal swipes to switch virtual workspaces
 enabled = true
+# Swipe up to open the overview and down to close it
+overview_swipe = true
 # If true, Rift consumes horizontal swipes handled by its trackpad gesture handlers
 # so macOS and the foreground app do not also handle them
 consume_dock_swipe = true
@@ -475,6 +477,17 @@ app_rules = []
 #   "comb1 + H" = { move_node = "left" }
 [modifier_combinations]
 comb1 = "Alt + Shift"
+
+[mouse_buttons.middle]
+click = "show_mission_control_all"
+
+[mouse_buttons.button4]
+click = { press_keys = "Meta + BracketLeft" }
+drag_left = "prev_workspace"
+drag_right = "next_workspace"
+
+[mouse_buttons.button5]
+click = { exec = ["/usr/bin/open", "-g", "superwhisper://record"] }
 
 [keys]
 # Key binding syntax

@@ -1,3 +1,5 @@
+// Modified in the Hajarat/rift fork, December 2026: overview swipe scroll blocking,
+// [mouse_buttons] handling, and overview-open vertical swipe recognition.
 //! Keyboard, mouse and native gesture arbitration on one HID input thread.
 
 use std::cell::{Cell, RefCell};
@@ -25,7 +27,7 @@ use crate::actor::wm_controller::{self, WmCommand, WmEvent};
 use crate::common::collections::{HashMap, HashSet};
 use crate::common::config::{
     BindingModeSpecs, Config, DragDropSettings, HorizontalMouseWarp, MissionControlSettings,
-    MouseAction, MouseModifier, OverviewCommand,
+    MouseAction, MouseButtonBinding, MouseModifier, OverviewCommand, mouse_button_number,
 };
 use crate::sys::event::{self, Hotkey, KeyCode};
 use crate::sys::hotkey::{
@@ -38,6 +40,29 @@ use crate::sys::{gesture, power, window_server};
 
 const MOUSE_MOVE_MIN_INTERVAL_NS_NORMAL: u64 = 16_000_000; // 16ms ~= 62 Hz
 const MOUSE_MOVE_MIN_INTERVAL_NS_LOW_POWER: u64 = 32_000_000; // 32ms ~= 31 Hz
+const MOUSE_BUTTON_DRAG_THRESHOLD: f64 = 60.0;
+
+#[derive(Debug, Clone)]
+struct HeldMouseButton {
+    binding: MouseButtonBinding,
+    origin_x: f64,
+    ran_on_press: bool,
+    dragged: bool,
+}
+
+fn resolve_mouse_buttons(
+    buttons: &std::collections::BTreeMap<String, MouseButtonBinding>,
+) -> HashMap<i64, MouseButtonBinding> {
+    let mut map = HashMap::default();
+    for (name, binding) in buttons {
+        if !binding.is_empty()
+            && let Some(number) = mouse_button_number(name)
+        {
+            map.insert(number, binding.clone());
+        }
+    }
+    map
+}
 
 #[derive(Debug)]
 pub enum Request {
@@ -151,6 +176,8 @@ struct State {
     mouse_features_enabled: bool,
     mouse_settings: DragDropSettings,
     captured_button: Option<crate::actor::drag::MouseButton>,
+    mouse_buttons: HashMap<i64, MouseButtonBinding>,
+    held_mouse_buttons: HashMap<i64, HeldMouseButton>,
     gesture_settings: super::gesture::Settings,
 }
 
@@ -173,6 +200,8 @@ impl Default for State {
             mouse_features_enabled: false,
             mouse_settings: DragDropSettings::default(),
             captured_button: None,
+            mouse_buttons: HashMap::default(),
+            held_mouse_buttons: HashMap::default(),
             gesture_settings: super::gesture::Settings::new(&Config::default()),
         }
     }
@@ -192,6 +221,7 @@ struct CallbackCtx {
 enum Recovery {
     TapInvalidated(u64),
     NativeGestureHeld,
+    MaskChanged,
 }
 
 unsafe fn drop_input_ctx(ptr: *mut std::ffi::c_void) {
@@ -259,6 +289,11 @@ impl Input {
         }
         if state.gesture_settings.enabled() || self.mission_control_active.get() {
             mask |= gesture::EVENT_MASK;
+        }
+        if !state.mouse_buttons.is_empty() || !state.held_mouse_buttons.is_empty() {
+            mask |= (1u64 << CGEventType::OtherMouseDown.0)
+                | (1u64 << CGEventType::OtherMouseUp.0)
+                | (1u64 << CGEventType::OtherMouseDragged.0);
         }
         mask
     }
@@ -356,6 +391,7 @@ impl Input {
         state.focus_follows_mouse_config_enabled = config.settings.focus_follows_mouse;
         state.mouse_features_enabled = config.settings.drag_drop.enabled;
         state.mouse_settings = config.settings.drag_drop;
+        state.mouse_buttons = resolve_mouse_buttons(&config.mouse_buttons);
         state.disable_hotkey_active = disable_hotkey
             .as_ref()
             .map(|target| state.compute_disable_hotkey_active(target))
@@ -452,6 +488,9 @@ impl Input {
                     let Some(recovery) = maybe_recovery else { break };
                     match recovery {
                         Recovery::NativeGestureHeld => {}
+                        Recovery::MaskChanged => {
+                            this.rebuild_event_tap_mask_if_needed(&recovery_tx);
+                        }
                         Recovery::TapInvalidated(generation) => {
                             this.rebuild_invalidated_event_tap(generation, &recovery_tx);
                         }
@@ -638,6 +677,7 @@ impl Input {
                     self.events_tx.send(Event::DragCancel);
                 }
                 state.gesture_settings = super::gesture::Settings::new(&new_config);
+                state.mouse_buttons = resolve_mouse_buttons(&new_config.mouse_buttons);
                 let mouse_hides_on_focus = new_config.settings.mouse_hides_on_focus;
                 let focus_follows_mouse_config_enabled = new_config.settings.focus_follows_mouse;
                 let mouse_features_enabled = new_config.settings.drag_drop.enabled;
@@ -706,7 +746,8 @@ impl Input {
         if configure_gestures {
             self.gesture_control.configure(
                 state.gesture_settings,
-                state.event_processing_enabled && !self.mission_control_active.get(),
+                state.event_processing_enabled,
+                self.mission_control_active.get(),
                 state
                     .screen_spaces
                     .iter()
@@ -748,6 +789,7 @@ impl Input {
         let mut state = self.state.borrow_mut();
         self.reset_gestures();
         state.captured_button = None;
+        state.held_mouse_buttons.clear();
         self.events_tx.send(Event::DragCancel);
         let flags = CGEventSource::flags_state(CGEventSourceStateID::HIDSystemState);
         debug!(?flags, "Reconciling pressed keys after an input interruption");
@@ -771,6 +813,15 @@ impl Input {
         event: &CGEvent,
         proxy: Option<CGEventTapProxy>,
     ) -> bool {
+        if event_type == CGEventType::ScrollWheel {
+            let momentum = CGEvent::integer_value_field(
+                Some(event),
+                CGEventField::ScrollWheelEventMomentumPhase,
+            ) != 0;
+            if self.gesture_control.should_block_scroll(std::time::Instant::now(), momentum) {
+                return false;
+            }
+        }
         if self.mission_control_active.get()
             && matches!(
                 event_type,
@@ -1024,7 +1075,108 @@ impl Input {
                 }
                 !captured
             }
+            CGEventType::OtherMouseDown => self.handle_other_mouse_down(event),
+            CGEventType::OtherMouseDragged => self.handle_other_mouse_dragged(event),
+            CGEventType::OtherMouseUp => self.handle_other_mouse_up(event),
             _ => true,
+        }
+    }
+
+    fn handle_other_mouse_down(&self, event: &CGEvent) -> bool {
+        let button =
+            CGEvent::integer_value_field(Some(event), CGEventField::MouseEventButtonNumber);
+        let mut state = self.state.borrow_mut();
+        if state.hide_count > 0 {
+            state.show_mouse();
+        }
+        if !state.event_processing_enabled {
+            return true;
+        }
+        let Some(binding) = state.mouse_buttons.get(&button).cloned() else {
+            return true;
+        };
+        if binding.is_empty() {
+            return true;
+        }
+        let has_drag = binding.drag_left.is_some() || binding.drag_right.is_some();
+        let press_command = (!has_drag).then(|| binding.click.clone()).flatten();
+        state.held_mouse_buttons.insert(button, HeldMouseButton {
+            binding,
+            origin_x: CGEvent::location(Some(event)).x,
+            ran_on_press: !has_drag,
+            dragged: false,
+        });
+        drop(state);
+        if let Some(cmd) = press_command {
+            self.dispatch_wm_command(&cmd);
+        }
+        false
+    }
+
+    fn handle_other_mouse_dragged(&self, event: &CGEvent) -> bool {
+        let button =
+            CGEvent::integer_value_field(Some(event), CGEventField::MouseEventButtonNumber);
+        let mut state = self.state.borrow_mut();
+        let Some(held) = state.held_mouse_buttons.get_mut(&button) else {
+            return true;
+        };
+        let mut drag_command = None;
+        if !held.dragged {
+            let dx = CGEvent::location(Some(event)).x - held.origin_x;
+            if dx.abs() >= MOUSE_BUTTON_DRAG_THRESHOLD {
+                let candidate = if dx < 0.0 {
+                    held.binding.drag_left.clone()
+                } else {
+                    held.binding.drag_right.clone()
+                };
+                if candidate.is_some() {
+                    held.dragged = true;
+                    drag_command = candidate;
+                }
+            }
+        }
+        drop(state);
+        if let Some(cmd) = drag_command {
+            self.dispatch_wm_command(&cmd);
+        }
+        // Keep the pointer moving without delivering a button drag to apps.
+        CGEvent::set_type(Some(event), CGEventType::MouseMoved);
+        true
+    }
+
+    fn handle_other_mouse_up(&self, event: &CGEvent) -> bool {
+        let button =
+            CGEvent::integer_value_field(Some(event), CGEventField::MouseEventButtonNumber);
+        let held = self.state.borrow_mut().held_mouse_buttons.remove(&button);
+        let Some(held) = held else {
+            return true;
+        };
+        if !held.ran_on_press
+            && !held.dragged
+            && let Some(cmd) = held.binding.click
+        {
+            self.dispatch_wm_command(&cmd);
+        }
+        false
+    }
+
+    fn dispatch_wm_command(&self, command: &WmCommand) {
+        for step in command.steps() {
+            if self.mission_control_active.get()
+                && let Some(input) = super::mission_control::Input::from_command(step)
+            {
+                self.send_overview(super::mission_control::Event::Input(input));
+                continue;
+            }
+            match step {
+                WmCommand::Wm(wm_controller::WmCmd::BindingMode(target)) => {
+                    self.transition_binding_mode(target);
+                }
+                WmCommand::ReactorCommand(command) => {
+                    self.events_tx.send(Event::Command(command.clone()));
+                }
+                _ => self.wm_sender.send(WmEvent::Command(step.clone())),
+            }
         }
     }
 
@@ -1234,21 +1386,7 @@ impl Input {
                         self.overview_hotkey.set(None);
                     }
                     for cmd in commands {
-                        if self.mission_control_active.get()
-                            && let Some(input) = super::mission_control::Input::from_command(cmd)
-                        {
-                            self.send_overview(super::mission_control::Event::Input(input));
-                            continue;
-                        }
-                        match cmd {
-                            WmCommand::Wm(wm_controller::WmCmd::BindingMode(target)) => {
-                                self.transition_binding_mode(target);
-                            }
-                            WmCommand::ReactorCommand(command) => {
-                                self.events_tx.send(Event::Command(command.clone()))
-                            }
-                            _ => self.wm_sender.send(WmEvent::Command(cmd.clone())),
-                        }
+                        self.dispatch_wm_command(cmd);
                     }
                     return false;
                 }
@@ -1426,6 +1564,10 @@ unsafe extern "C-unwind" fn input_callback(
 
     if !was_holding && this.gesture_filter.borrow().hold_deadline().is_some() {
         let _ = ctx.recovery_tx.send(Recovery::NativeGestureHeld);
+    }
+    if event_type == CGEventType::OtherMouseUp && this.desired_event_mask() != this.event_mask.get()
+    {
+        let _ = ctx.recovery_tx.send(Recovery::MaskChanged);
     }
     match result {
         Ok(true) => event_ref.as_ptr(),
@@ -2814,6 +2956,195 @@ mod tests {
 
         assert!(state.pressed_keys.is_empty());
         assert_eq!(state.current_flags, live_flags);
+    }
+
+    #[test]
+    fn mouse_button_mask_click_drag_reload_and_overview_handling() {
+        let (input, mut wm_rx, _events_rx) = input();
+        let (recovery, _) = tokio::sync::mpsc::unbounded_channel();
+        let other_mask = (1u64 << CGEventType::OtherMouseDown.0)
+            | (1u64 << CGEventType::OtherMouseUp.0)
+            | (1u64 << CGEventType::OtherMouseDragged.0);
+        // Empty [mouse_buttons] does not ask the event tap for OtherMouse events.
+        assert_eq!(input.desired_event_mask() & other_mask, 0);
+
+        let config = Config::parse(
+            r#"
+            [settings]
+            [mouse_buttons.middle]
+            click = "show_mission_control_all"
+            [mouse_buttons.button4]
+            click = { press_keys = "Meta + BracketLeft" }
+            drag_left = "prev_workspace"
+            drag_right = "next_workspace"
+            [mouse_buttons.button5]
+            click = "reload_config"
+            drag_right = "next_workspace"
+            [keys]
+            "#,
+        )
+        .unwrap();
+        input.on_request(Request::ConfigUpdated(Arc::new(config)), &recovery);
+        assert_eq!(input.desired_event_mask() & other_mask, other_mask);
+
+        let other_event = |ty, button: i64, x: f64| {
+            let e = CGEvent::new_mouse_event(
+                None,
+                ty,
+                CGPoint::new(x, 100.0),
+                objc2_core_graphics::CGMouseButton::Center,
+            )
+            .unwrap();
+            CGEvent::set_integer_value_field(
+                Some(&e),
+                CGEventField::MouseEventButtonNumber,
+                button,
+            );
+            e
+        };
+
+        // While event processing is off, events pass untouched.
+        assert!(input.on_event(
+            CGEventType::OtherMouseDown,
+            &other_event(CGEventType::OtherMouseDown, 2, 100.0),
+            None
+        ));
+        assert!(wm_rx.try_recv().is_err());
+
+        input.on_request(Request::SetEventProcessing(true), &recovery);
+
+        // Unbound button 6 (number 5) passes untouched.
+        assert!(input.on_event(
+            CGEventType::OtherMouseDown,
+            &other_event(CGEventType::OtherMouseDown, 5, 100.0),
+            None
+        ));
+        assert!(input.on_event(
+            CGEventType::OtherMouseUp,
+            &other_event(CGEventType::OtherMouseUp, 5, 100.0),
+            None
+        ));
+
+        // Middle button (no drag actions): click runs on press, release swallowed, drag becomes MouseMoved.
+        assert!(!input.on_event(
+            CGEventType::OtherMouseDown,
+            &other_event(CGEventType::OtherMouseDown, 2, 100.0),
+            None
+        ));
+        assert!(matches!(
+            wm_rx.try_recv().unwrap().1,
+            WmEvent::Command(WmCommand::Wm(wm_controller::WmCmd::ShowMissionControlAll))
+        ));
+        let drag = other_event(CGEventType::OtherMouseDragged, 2, 120.0);
+        assert!(input.on_event(CGEventType::OtherMouseDragged, &drag, None));
+        assert_eq!(CGEvent::r#type(Some(&drag)), CGEventType::MouseMoved);
+        assert!(!input.on_event(
+            CGEventType::OtherMouseUp,
+            &other_event(CGEventType::OtherMouseUp, 2, 120.0),
+            None
+        ));
+        assert!(wm_rx.try_recv().is_err());
+
+        // Overview open: middle button still routes through the same command path to close it.
+        input.mission_control_active.set(true);
+        assert!(!input.on_event(
+            CGEventType::OtherMouseDown,
+            &other_event(CGEventType::OtherMouseDown, 2, 100.0),
+            None
+        ));
+        assert!(matches!(
+            wm_rx.try_recv().unwrap().1,
+            WmEvent::Command(WmCommand::Wm(wm_controller::WmCmd::ShowMissionControlAll))
+        ));
+        assert!(!input.on_event(
+            CGEventType::OtherMouseUp,
+            &other_event(CGEventType::OtherMouseUp, 2, 100.0),
+            None
+        ));
+        input.mission_control_active.set(false);
+
+        // Button 4 (click + drag): plain click runs on release, not on press.
+        assert!(!input.on_event(
+            CGEventType::OtherMouseDown,
+            &other_event(CGEventType::OtherMouseDown, 3, 200.0),
+            None
+        ));
+        assert!(wm_rx.try_recv().is_err());
+        let small_drag = other_event(CGEventType::OtherMouseDragged, 3, 259.0);
+        assert!(input.on_event(CGEventType::OtherMouseDragged, &small_drag, None));
+        assert_eq!(CGEvent::r#type(Some(&small_drag)), CGEventType::MouseMoved);
+        assert!(wm_rx.try_recv().is_err());
+        assert!(!input.on_event(
+            CGEventType::OtherMouseUp,
+            &other_event(CGEventType::OtherMouseUp, 3, 259.0),
+            None
+        ));
+        assert!(matches!(
+            wm_rx.try_recv().unwrap().1,
+            WmEvent::Command(WmCommand::Wm(wm_controller::WmCmd::PressKeys(spec))) if spec == "Meta + BracketLeft"
+        ));
+
+        // Button 4 drag >= 60 pt right runs next_workspace once and suppresses click on release.
+        assert!(!input.on_event(
+            CGEventType::OtherMouseDown,
+            &other_event(CGEventType::OtherMouseDown, 3, 200.0),
+            None
+        ));
+        let drag_right = other_event(CGEventType::OtherMouseDragged, 3, 260.0);
+        assert!(input.on_event(CGEventType::OtherMouseDragged, &drag_right, None));
+        assert!(matches!(
+            wm_rx.try_recv().unwrap().1,
+            WmEvent::Command(WmCommand::Wm(wm_controller::WmCmd::NextWorkspace))
+        ));
+        let drag_more = other_event(CGEventType::OtherMouseDragged, 3, 400.0);
+        assert!(input.on_event(CGEventType::OtherMouseDragged, &drag_more, None));
+        assert!(wm_rx.try_recv().is_err());
+        assert!(!input.on_event(
+            CGEventType::OtherMouseUp,
+            &other_event(CGEventType::OtherMouseUp, 3, 400.0),
+            None
+        ));
+        assert!(wm_rx.try_recv().is_err());
+
+        // Button 5 has only drag_right: dragging left does nothing and release still runs click.
+        assert!(!input.on_event(
+            CGEventType::OtherMouseDown,
+            &other_event(CGEventType::OtherMouseDown, 4, 200.0),
+            None
+        ));
+        let drag_left = other_event(CGEventType::OtherMouseDragged, 4, 100.0);
+        assert!(input.on_event(CGEventType::OtherMouseDragged, &drag_left, None));
+        assert!(wm_rx.try_recv().is_err());
+        assert!(!input.on_event(
+            CGEventType::OtherMouseUp,
+            &other_event(CGEventType::OtherMouseUp, 4, 100.0),
+            None
+        ));
+        assert!(matches!(
+            wm_rx.try_recv().unwrap().1,
+            WmEvent::Command(WmCommand::Wm(wm_controller::WmCmd::ReloadConfig))
+        ));
+
+        // Reload removes all mouse buttons while button 4 is held: release is still swallowed
+        // and the event mask stays armed until release.
+        assert!(!input.on_event(
+            CGEventType::OtherMouseDown,
+            &other_event(CGEventType::OtherMouseDown, 3, 200.0),
+            None
+        ));
+        let empty_cfg = Config::parse("[settings]\n[keys]\n").unwrap();
+        input.on_request(Request::ConfigUpdated(Arc::new(empty_cfg)), &recovery);
+        assert_eq!(input.desired_event_mask() & other_mask, other_mask);
+        assert!(!input.on_event(
+            CGEventType::OtherMouseUp,
+            &other_event(CGEventType::OtherMouseUp, 3, 200.0),
+            None
+        ));
+        assert!(matches!(
+            wm_rx.try_recv().unwrap().1,
+            WmEvent::Command(WmCommand::Wm(wm_controller::WmCmd::PressKeys(_)))
+        ));
+        assert_eq!(input.desired_event_mask() & other_mask, 0);
     }
 }
 

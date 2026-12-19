@@ -1,5 +1,6 @@
 // Modified in the Hajarat/rift fork, December 2026: reasons on its allow attributes, for the lint gates.
-// Also three layouts (bsp, master_stack, scrolling) and a workspace floating flag.
+// Also three layouts (bsp, master_stack, scrolling), a workspace floating flag, overview_swipe,
+// and [mouse_buttons].
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -589,6 +590,55 @@ impl VirtualWorkspaceSettings {
     }
 }
 
+/// Actions bound to one extra mouse button (`middle`, `button4`..=`button32`).
+#[derive(Serialize, Deserialize, Debug, PartialEq, Clone, Default)]
+#[serde(deny_unknown_fields)]
+pub struct MouseButtonBinding {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub click: Option<WmCommand>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drag_left: Option<WmCommand>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drag_right: Option<WmCommand>,
+}
+
+impl MouseButtonBinding {
+    pub fn is_empty(&self) -> bool {
+        self.click.is_none() && self.drag_left.is_none() && self.drag_right.is_none()
+    }
+
+    pub fn commands(&self) -> impl Iterator<Item = (&'static str, &WmCommand)> {
+        [
+            ("click", self.click.as_ref()),
+            ("drag_left", self.drag_left.as_ref()),
+            ("drag_right", self.drag_right.as_ref()),
+        ]
+        .into_iter()
+        .filter_map(|(slot, cmd)| cmd.map(|cmd| (slot, cmd)))
+    }
+
+    pub fn commands_mut(&mut self) -> impl Iterator<Item = &mut WmCommand> {
+        [&mut self.click, &mut self.drag_left, &mut self.drag_right]
+            .into_iter()
+            .flatten()
+    }
+}
+
+/// Maps a config button name (`middle`, `button4`..=`button32`) to macOS's
+/// `CGEventField::MouseEventButtonNumber` (`2`..=`31`).
+pub fn mouse_button_number(name: &str) -> Option<i64> {
+    if name == "middle" {
+        return Some(2);
+    }
+    let rest = name.strip_prefix("button")?;
+    let number: u8 = rest.parse().ok()?;
+    if (4..=32).contains(&number) && format!("button{number}") == name {
+        Some(i64::from(number - 1))
+    } else {
+        None
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct ConfigSource {
@@ -597,6 +647,8 @@ pub struct ConfigSource {
     #[serde(default)]
     pub binding_modes:
         std::collections::BTreeMap<String, std::collections::BTreeMap<String, WmCommand>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub mouse_buttons: std::collections::BTreeMap<String, MouseButtonBinding>,
     #[serde(default)]
     pub virtual_workspaces: VirtualWorkspaceSettings,
     /// Modifier combinations that can be reused in key bindings
@@ -611,6 +663,8 @@ pub struct Config {
     pub keys: Vec<(Hotkey, WmCommand)>,
     #[serde(default)]
     pub binding_mode_specs: BindingModeSpecs,
+    #[serde(default)]
+    pub mouse_buttons: std::collections::BTreeMap<String, MouseButtonBinding>,
     pub virtual_workspaces: VirtualWorkspaceSettings,
 }
 
@@ -1001,6 +1055,15 @@ pub struct GestureSettings {
     #[serde(default)]
     #[setting(label = "Enabled", group = "main")]
     pub enabled: bool,
+    /// Swipe up to open the overview and down to close it (uses the same finger count).
+    #[serde(default)]
+    #[setting(
+        label = "Swipe up to open the overview",
+        group = "main",
+        custom,
+        aliases = "overview mission control vertical trackpad swipe"
+    )]
+    pub overview_swipe: bool,
     /// If true, consume horizontal swipe events owned by Rift so macOS and the
     /// foreground app do not also handle them.
     #[serde(default = "yes")]
@@ -1040,6 +1103,7 @@ impl Default for GestureSettings {
     fn default() -> Self {
         Self {
             enabled: false,
+            overview_swipe: false,
             consume_dock_swipe: true,
             invert_horizontal_swipe: false,
             swipe_vertical_tolerance: default_swipe_vertical_tolerance(),
@@ -2483,6 +2547,7 @@ impl ConfigSource {
             .keys
             .values_mut()
             .chain(self.binding_modes.values_mut().flat_map(|map| map.values_mut()))
+            .chain(self.mouse_buttons.values_mut().flat_map(MouseButtonBinding::commands_mut))
         {
             rewrite(command, old, target);
         }

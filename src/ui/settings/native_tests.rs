@@ -2215,6 +2215,7 @@ fn source() -> ConfigSource {
         settings: crate::common::config::Config::default().settings,
         keys: Default::default(),
         binding_modes: Default::default(),
+        mouse_buttons: Default::default(),
         virtual_workspaces: Default::default(),
         modifier_combinations: Default::default(),
     }

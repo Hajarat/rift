@@ -27,6 +27,7 @@ pub mod haptics;
 pub mod hotkey;
 pub mod installed_apps;
 pub mod mach;
+pub mod macos_defaults;
 pub mod mic_meter;
 pub mod observer;
 pub mod overlay_panel;

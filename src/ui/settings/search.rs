@@ -1,4 +1,5 @@
-// Modified in the Hajarat/rift fork, December 2026: three layouts (bsp, master_stack, scrolling) and a workspace floating flag; the Dictation Glow page.
+// Modified in the Hajarat/rift fork, December 2026: three layouts (bsp, master_stack, scrolling) and a workspace floating flag;
+// the Dictation Glow page, overview swipe, and mouse buttons.
 //! Searchable settings destinations, without constructing hidden page trees.
 use cgs::settings::SettingsSearchRow;
 
@@ -224,6 +225,13 @@ const MANUAL: &[(Category, Option<LayoutMode>, &str, &str, &str)] = &[
         "Mouse & Trackpad",
         "Drag & Drop",
         "mouse modifier move resize swap stack drop",
+    ),
+    (
+        Mouse,
+        None,
+        "Mouse & Trackpad",
+        "Mouse buttons",
+        "middle button button4 button5 click drag press keys",
     ),
     (
         Mouse,

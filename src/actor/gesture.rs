@@ -1,7 +1,9 @@
-// Modified in the Hajarat/rift fork, December 2026: three layouts (bsp, master_stack, scrolling) and a workspace floating flag.
+// Modified in the Hajarat/rift fork, December 2026: three layouts (bsp, master_stack, scrolling),
+// a workspace floating flag, and vertical trackpad swipes for the overview with scroll blocking.
 //! One recognizer per physical device; semantic lifecycle and latest motion.
+use std::collections::HashSet;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use multitouch::{GestureEndReason, GestureEvent, GesturePhase, GestureRecognizer, GestureTypes};
@@ -38,6 +40,7 @@ pub struct ActionConfig {
 pub struct Settings {
     scroll: Option<ActionConfig>,
     workspace: Option<ActionConfig>,
+    overview: Option<usize>,
     consume: bool,
     skip_empty: Option<bool>,
     haptic: Option<HapticPattern>,
@@ -54,6 +57,8 @@ impl Settings {
             consume: g.consume_dock_swipe,
             skip_empty: Some(g.skip_empty),
             haptic: g.haptics_enabled.then_some(g.haptic_pattern),
+            overview: (g.overview_swipe && config.settings.ui.mission_control.enabled)
+                .then_some(g.fingers.max(1)),
             workspace: g.enabled.then_some(ActionConfig {
                 fingers: g.fingers.max(1),
                 invert: g.invert_horizontal_swipe,
@@ -77,9 +82,11 @@ impl Settings {
         }
     }
 
-    pub fn enabled(self) -> bool { self.scroll.is_some() || self.workspace.is_some() }
+    pub fn enabled(self) -> bool {
+        self.scroll.is_some() || self.workspace.is_some() || self.overview.is_some()
+    }
 
-    fn accepts_count(self, fingers: usize) -> bool {
+    fn accepts_horizontal_count(self, fingers: usize) -> bool {
         self.scroll.into_iter().chain(self.workspace).any(|a| a.fingers == fingers)
     }
 
@@ -115,6 +122,9 @@ pub enum Lifecycle {
         next: bool,
         control: Control,
     },
+    Overview {
+        open: bool,
+    },
     Reset,
 }
 #[derive(Debug)]
@@ -124,14 +134,64 @@ struct Routing {
     ui_session: u64,
     settings: Settings,
     enabled: bool,
+    overview_open: bool,
     screens: Vec<(CGRect, SpaceId, LayoutMode)>,
 }
+
+/// Drops trackpad scroll events during an undecided or vertical overview swipe,
+/// through staggered finger lifts, for `OVERVIEW_SCROLL_SETTLE` after all fingers
+/// lift, and for momentum scrolling up to `OVERVIEW_SCROLL_MOMENTUM_CAP`.
+#[derive(Debug, Default)]
+struct OverviewScrollBlock {
+    blocking_devices: HashSet<u64>,
+    lifted_at: Option<Instant>,
+}
+
+const OVERVIEW_TRIGGER: f64 = 0.07;
+const OVERVIEW_VERTICAL_RATIO: f64 = 1.6;
+const OVERVIEW_HORIZONTAL_LOCK: f64 = OVERVIEW_TRIGGER * 1.5;
+const OVERVIEW_SCROLL_SETTLE: Duration = Duration::from_millis(250);
+const OVERVIEW_SCROLL_MOMENTUM_CAP: Duration = Duration::from_millis(1500);
+
+impl OverviewScrollBlock {
+    fn begin(&mut self, device_id: u64) { self.blocking_devices.insert(device_id); }
+
+    /// Sideways swipe took over: stop overview scroll blocking without starting the lift timer.
+    fn cancel(&mut self, device_id: u64) { self.blocking_devices.remove(&device_id); }
+
+    /// All fingers lifted (or device disconnected): start the settle/momentum window once no
+    /// blocking device remains down.
+    fn end(&mut self, device_id: u64, now: Instant) {
+        if self.blocking_devices.remove(&device_id) && self.blocking_devices.is_empty() {
+            self.lifted_at = Some(now);
+        }
+    }
+
+    fn clear(&mut self) {
+        self.blocking_devices.clear();
+        self.lifted_at = None;
+    }
+
+    fn should_block(&self, now: Instant, momentum: bool) -> bool {
+        if !self.blocking_devices.is_empty() {
+            return true;
+        }
+        let Some(lifted_at) = self.lifted_at else {
+            return false;
+        };
+        let elapsed = now.saturating_duration_since(lifted_at);
+        elapsed < OVERVIEW_SCROLL_SETTLE || (momentum && elapsed < OVERVIEW_SCROLL_MOMENTUM_CAP)
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Control {
     routing: Arc<Mutex<Routing>>,
     motion: Arc<Mutex<Option<Motion>>>,
     owner: Arc<Mutex<Ownership>>,
+    scroll_block: Arc<Mutex<OverviewScrollBlock>>,
     stop: Arc<AtomicBool>,
+    next_device_id: Arc<AtomicU64>,
 }
 impl Control {
     pub fn publish(&self, motion: Motion) { *self.motion.lock() = Some(motion); }
@@ -148,19 +208,26 @@ impl Control {
                 ui_session: 0,
                 settings: Settings::new(config),
                 enabled: false,
+                overview_open: false,
                 screens: Vec::new(),
             })),
             motion: Arc::default(),
             owner: Arc::default(),
+            scroll_block: Arc::default(),
             stop: Arc::default(),
+            next_device_id: Arc::new(AtomicU64::new(1)),
         }
     }
 
     pub fn ownership_guard(&self) -> parking_lot::MutexGuard<'_, Ownership> { self.owner.lock() }
 
+    pub fn should_block_scroll(&self, now: Instant, momentum: bool) -> bool {
+        self.scroll_block.lock().should_block(now, momentum)
+    }
+
     fn claim(&self, context: &Context) -> bool {
         let routing = self.routing.lock();
-        if routing.epoch != context.epoch || !routing.enabled {
+        if routing.epoch != context.epoch || !routing.enabled || routing.overview_open {
             return false;
         }
         let mut owner = self.owner.lock();
@@ -181,18 +248,20 @@ impl Control {
 
     pub fn valid(&self, epoch: u64) -> bool {
         let r = self.routing.lock();
-        r.epoch == epoch && r.enabled
+        r.epoch == epoch && r.enabled && !r.overview_open
     }
 
     pub fn configure(
         &self,
         settings: Settings,
         enabled: bool,
+        overview_open: bool,
         screens: Vec<(CGRect, SpaceId, LayoutMode)>,
     ) {
         let mut r = self.routing.lock();
         r.settings = settings;
         r.enabled = enabled;
+        r.overview_open = overview_open;
         r.screens = screens;
     }
 
@@ -217,13 +286,18 @@ impl Control {
 
     pub fn stop(&self, tx: &Sender) {
         self.stop.store(true, Ordering::Release);
+        self.scroll_block.lock().clear();
         self.reset(tx);
     }
 
     fn begin(&self, time: Duration, fingers: usize) -> Option<DeviceSession> {
         let epoch = {
             let r = self.routing.lock();
-            if !r.enabled || r.ui_session != 0 || !r.settings.accepts_count(fingers) {
+            if !r.enabled
+                || r.overview_open
+                || r.ui_session != 0
+                || !r.settings.accepts_horizontal_count(fingers)
+            {
                 return None;
             }
             r.epoch
@@ -241,7 +315,7 @@ impl Control {
         epoch: u64,
     ) -> Option<DeviceSession> {
         let mut r = self.routing.lock();
-        if !r.enabled || r.ui_session != 0 || r.epoch != epoch {
+        if !r.enabled || r.overview_open || r.ui_session != 0 || r.epoch != epoch {
             return None;
         }
         // CGEvent locations and ScreenInfo frames both use Quartz coordinates.
@@ -270,8 +344,11 @@ impl Control {
         let control = self.clone();
         let origin = Instant::now();
         let monitor = multitouch::Monitor::with_device_handler(move |_| {
+            let device_id = control.next_device_id.fetch_add(1, Ordering::Relaxed);
             let state = Arc::new(Mutex::new(DeviceInput {
+                device_id,
                 session: None,
+                overview: None,
                 control: control.clone(),
                 tx: tx.clone(),
                 origin,
@@ -478,11 +555,115 @@ impl DeviceSession {
         }
     }
 }
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum OverviewSwipeState {
+    Undecided,
+    LockedHorizontal,
+    Vertical { last_up: bool, peak: f64 },
+}
+
+#[derive(Debug)]
+struct OverviewSwipe {
+    fingers: usize,
+    x0: f64,
+    y0: f64,
+    state: OverviewSwipeState,
+    /// Tracks the overview state we last requested during this physical stroke so an
+    /// immediate mid-swipe reversal undoes it even before the async state update arrives.
+    expected_open: Option<bool>,
+}
+
+impl OverviewSwipe {
+    fn new(fingers: usize, x0: f64, y0: f64) -> Self {
+        Self {
+            fingers,
+            x0,
+            y0,
+            state: OverviewSwipeState::Undecided,
+            expected_open: None,
+        }
+    }
+
+    fn is_vertical(&self) -> bool { matches!(self.state, OverviewSwipeState::Vertical { .. }) }
+
+    /// Process an average contact position for `self.fingers` active contacts.
+    /// Returns `Some(true)` to open the overview, `Some(false)` to close it, or `None`.
+    fn update(
+        &mut self,
+        x: f64,
+        y: f64,
+        horizontal_claimed: bool,
+        horizontal_enabled: bool,
+        overview_open: bool,
+    ) -> Option<bool> {
+        match &mut self.state {
+            OverviewSwipeState::LockedHorizontal => None,
+            OverviewSwipeState::Undecided => {
+                if horizontal_claimed {
+                    self.state = OverviewSwipeState::LockedHorizontal;
+                    return None;
+                }
+                let dx = x - self.x0;
+                let dy = y - self.y0;
+                if dy.abs() >= OVERVIEW_TRIGGER && dy.abs() >= OVERVIEW_VERTICAL_RATIO * dx.abs() {
+                    let up = dy > 0.0;
+                    self.state = OverviewSwipeState::Vertical { last_up: up, peak: y };
+                    return self.emit_if_needed(up, overview_open);
+                }
+                if !horizontal_enabled
+                    && dx.abs() >= OVERVIEW_HORIZONTAL_LOCK
+                    && dx.abs() > dy.abs()
+                {
+                    self.state = OverviewSwipeState::LockedHorizontal;
+                }
+                None
+            }
+            OverviewSwipeState::Vertical { last_up, peak } => {
+                if *last_up {
+                    if y > *peak {
+                        *peak = y;
+                    }
+                    if *peak - y >= OVERVIEW_TRIGGER {
+                        *last_up = false;
+                        *peak = y;
+                        return self.emit_if_needed(false, overview_open);
+                    }
+                } else {
+                    if y < *peak {
+                        *peak = y;
+                    }
+                    if y - *peak >= OVERVIEW_TRIGGER {
+                        *last_up = true;
+                        *peak = y;
+                        return self.emit_if_needed(true, overview_open);
+                    }
+                }
+                None
+            }
+        }
+    }
+
+    fn emit_if_needed(&mut self, up: bool, overview_open: bool) -> Option<bool> {
+        let open_now = self.expected_open.unwrap_or(overview_open);
+        if up && !open_now {
+            self.expected_open = Some(true);
+            Some(true)
+        } else if !up && open_now {
+            self.expected_open = Some(false);
+            Some(false)
+        } else {
+            None
+        }
+    }
+}
+
 /// One state per physical device. The native subscription serializes contact
 /// deliveries; this lock also synchronizes the single delayed lift callback.
-/// CGEventTap only reads `Control::owner`, never this state or the recognizer.
+/// CGEventTap only reads `Control::owner` and `Control::scroll_block`, never this state.
 struct DeviceInput {
+    device_id: u64,
     session: Option<DeviceSession>,
+    overview: Option<OverviewSwipe>,
     control: Control,
     tx: Sender,
     origin: Instant,
@@ -490,15 +671,24 @@ struct DeviceInput {
 }
 impl DeviceInput {
     fn deliver(state: &Arc<Mutex<Self>>, event: multitouch::ContactEvent<'_>) {
+        Self::deliver_at(state, event, Instant::now());
+    }
+
+    fn deliver_at(state: &Arc<Mutex<Self>>, event: multitouch::ContactEvent<'_>, now: Instant) {
         let mut input = state.lock();
-        let time = input.origin.elapsed();
+        let time = now.saturating_duration_since(input.origin);
         let contacts = match event {
             multitouch::ContactEvent::Stopped => {
-                input.finish(true, time);
+                input.finish(true, time, now);
                 return;
             }
             multitouch::ContactEvent::Reset => {
-                let Self { session, control, tx, .. } = &mut *input;
+                let device_id = input.device_id;
+                let Self {
+                    session, overview, control, tx, ..
+                } = &mut *input;
+                *overview = None;
+                control.scroll_block.lock().end(device_id, now);
                 if let Some(s) = session {
                     s.end(tx, true, time);
                     s.owner = Owner::System;
@@ -509,12 +699,37 @@ impl DeviceInput {
             multitouch::ContactEvent::Frame(contacts) => contacts,
         };
         if input.control.stop.load(Ordering::Acquire) || input.tx.is_closed() {
-            input.finish(true, time);
+            input.finish(true, time, now);
             return;
         }
-        let count = contacts.iter().filter(|c| !c.is_palm() && c.state().is_active()).count();
+        let mut count = 0usize;
+        let mut sx = 0.0f64;
+        let mut sy = 0.0f64;
+        for contact in contacts {
+            if !contact.is_palm() && contact.state().is_active() {
+                count += 1;
+                sx += f64::from(contact.normalized.position.x);
+                sy += f64::from(contact.normalized.position.y);
+            }
+        }
         let count_changed = count != input.last_count;
-        if !count_changed
+        if count == 0 {
+            input.finish(false, time, now);
+            return;
+        }
+        let (routing_enabled, overview_open, overview_fingers, horizontal_enabled_for_count) = {
+            let r = input.control.routing.lock();
+            (
+                r.enabled,
+                r.overview_open,
+                r.settings.overview,
+                !r.overview_open && r.settings.accepts_horizontal_count(count),
+            )
+        };
+        let needs_overview =
+            input.overview.is_some() || (routing_enabled && overview_fingers == Some(count));
+        if !needs_overview
+            && !count_changed
             && input
                 .session
                 .as_ref()
@@ -523,53 +738,102 @@ impl DeviceInput {
             return;
         }
         input.last_count = count;
-        if count == 0 {
-            input.finish(false, time);
-            return;
-        }
-        if input.session.is_none() && count_changed {
+
+        let locked_vertical = input.overview.as_ref().is_some_and(OverviewSwipe::is_vertical);
+        if !locked_vertical && input.session.is_none() && count_changed {
             input.session = input.control.begin(time, count);
         }
-        let Self { session, tx, control, .. } = &mut *input;
-        let Some(s) = session else { return };
-        let prior_lift = s.lifting;
-        s.frame(contacts, count, time, tx, control);
-        {
-            let routing = control.routing.lock();
-            if routing.ui_session == s.sample.session
-                && routing.epoch == s.context.epoch
-                && routing.enabled
-            {
-                let consume = s.context.consume
-                    && (count == s.recognizer.required_finger_count || s.owner == Owner::Rift);
-                let mut owner = control.owner.lock();
-                if owner.session == s.sample.session && owner.owner == Owner::System {
-                    s.owner = Owner::System;
+        if !locked_vertical {
+            let Self { session, tx, control, .. } = &mut *input;
+            if let Some(s) = session {
+                let prior_lift = s.lifting;
+                s.frame(contacts, count, time, tx, control);
+                {
+                    let routing = control.routing.lock();
+                    if routing.ui_session == s.sample.session
+                        && routing.epoch == s.context.epoch
+                        && routing.enabled
+                        && !routing.overview_open
+                    {
+                        let consume = s.context.consume
+                            && (count == s.recognizer.required_finger_count
+                                || s.owner == Owner::Rift);
+                        let mut owner = control.owner.lock();
+                        if owner.session == s.sample.session && owner.owner == Owner::System {
+                            s.owner = Owner::System;
+                        }
+                        *owner = Ownership {
+                            session: s.sample.session,
+                            owner: s.owner,
+                            consume,
+                            touching: true,
+                            dock_owner: owner.dock_owner,
+                        };
+                    }
                 }
-                *owner = Ownership {
-                    session: s.sample.session,
-                    owner: s.owner,
-                    consume,
-                    touching: true,
-                    dock_owner: owner.dock_owner,
-                };
+                if prior_lift != s.lifting
+                    && let Some(deadline) = s.lifting
+                {
+                    let weak = Arc::downgrade(state);
+                    let session = s.sample.session;
+                    let delay = deadline.saturating_sub(time).as_nanos() as i64;
+                    gesture_deadline_queue().after_f_s(
+                        dispatchr::time::Time::new_after(dispatchr::time::Time::NOW, delay),
+                        (weak, session, deadline),
+                        |(state, session, deadline)| {
+                            if let Some(state) = state.upgrade() {
+                                state.lock().expire_lift(session, deadline);
+                            }
+                        },
+                    );
+                }
             }
         }
-        if prior_lift != s.lifting
-            && let Some(deadline) = s.lifting
+
+        let horizontal_claimed = input.session.as_ref().is_some_and(|s| s.owner == Owner::Rift);
+        let device_id = input.device_id;
+        if input.overview.is_none()
+            && routing_enabled
+            && overview_fingers == Some(count)
+            && !horizontal_claimed
         {
-            let weak = Arc::downgrade(state);
-            let session = s.sample.session;
-            let delay = deadline.saturating_sub(time).as_nanos() as i64;
-            gesture_deadline_queue().after_f_s(
-                dispatchr::time::Time::new_after(dispatchr::time::Time::NOW, delay),
-                (weak, session, deadline),
-                |(state, session, deadline)| {
-                    if let Some(state) = state.upgrade() {
-                        state.lock().expire_lift(session, deadline);
+            let avg_x = sx / count as f64;
+            let avg_y = sy / count as f64;
+            input.overview = Some(OverviewSwipe::new(count, avg_x, avg_y));
+            input.control.scroll_block.lock().begin(device_id);
+        } else if let Some(ov) = &mut input.overview {
+            if count == ov.fingers {
+                let avg_x = sx / count as f64;
+                let avg_y = sy / count as f64;
+                let emit = ov.update(
+                    avg_x,
+                    avg_y,
+                    horizontal_claimed,
+                    horizontal_enabled_for_count,
+                    overview_open,
+                );
+                let state = ov.state;
+                if let Some(open) = emit {
+                    input.tx.send(Event::Gesture(Lifecycle::Overview { open }));
+                }
+                match state {
+                    OverviewSwipeState::LockedHorizontal => {
+                        input.control.scroll_block.lock().cancel(device_id);
                     }
-                },
-            );
+                    OverviewSwipeState::Vertical { .. } => {
+                        input.control.scroll_block.lock().begin(device_id);
+                        if let Some(s) = &mut input.session {
+                            s.owner = Owner::System;
+                            s.blocked = true;
+                        }
+                    }
+                    OverviewSwipeState::Undecided => {
+                        input.control.scroll_block.lock().begin(device_id);
+                    }
+                }
+            } else if count > ov.fingers {
+                input.overview = None;
+            }
         }
     }
 
@@ -584,7 +848,9 @@ impl DeviceInput {
         }
     }
 
-    fn finish(&mut self, cancelled: bool, time: Duration) {
+    fn finish(&mut self, cancelled: bool, time: Duration, now: Instant) {
+        self.overview = None;
+        self.control.scroll_block.lock().end(self.device_id, now);
         if let Some(mut s) = self.session.take() {
             let expired = s.lifting.is_some_and(|deadline| time >= deadline);
             s.end(&self.tx, cancelled || expired, time);
@@ -637,7 +903,9 @@ mod tests {
         let (session, control, tx, mut rx) = setup(true);
         control.routing.lock().ui_session = 1;
         let input = Arc::new(Mutex::new(DeviceInput {
+            device_id: 1,
             session: Some(session),
+            overview: None,
             control: control.clone(),
 
             tx: tx.clone(),
@@ -645,7 +913,9 @@ mod tests {
             last_count: 0,
         }));
         let other = Arc::new(Mutex::new(DeviceInput {
+            device_id: 2,
             session: None,
+            overview: None,
             control: control.clone(),
 
             tx: tx.clone(),
@@ -686,7 +956,7 @@ mod tests {
         ] {
             let (_, control, _, _) = setup(true);
             let settings = control.routing.lock().settings;
-            control.configure(settings, true, vec![
+            control.configure(settings, true, false, vec![
                 (
                     CGRect::new(CGPoint::ZERO, objc2_core_foundation::CGSize::new(1440.0, 900.0)),
                     SpaceId::new(10),
@@ -711,7 +981,7 @@ mod tests {
     fn ordinary_contacts_do_not_reserve_routing_before_a_gesture_candidate() {
         let (_, control, tx, mut rx) = setup_settings(true, 4, false);
         let settings = control.routing.lock().settings;
-        control.configure(settings, true, vec![(
+        control.configure(settings, true, false, vec![(
             CGRect::new(
                 objc2_core_foundation::CGPoint::new(-1e9, -1e9),
                 objc2_core_foundation::CGSize::new(2e9, 2e9),
@@ -719,9 +989,12 @@ mod tests {
             SpaceId::new(10),
             LayoutMode::Scrolling,
         )]);
+        let next_id = AtomicU64::new(1);
         let device = || {
             Arc::new(Mutex::new(DeviceInput {
+                device_id: next_id.fetch_add(1, Ordering::Relaxed),
                 session: None,
+                overview: None,
                 control: control.clone(),
                 tx: tx.clone(),
                 origin: Instant::now(),
@@ -786,17 +1059,19 @@ mod tests {
                 SpaceId::new(10),
                 LayoutMode::Bsp,
             )];
-            let device = || {
+            let device = |device_id| {
                 Arc::new(Mutex::new(DeviceInput {
+                    device_id,
                     session: None,
+                    overview: None,
                     control: control.clone(),
                     tx: tx.clone(),
                     origin: Instant::now(),
                     last_count: 0,
                 }))
             };
-            let a = device();
-            let b = device();
+            let a = device(1);
+            let b = device(2);
             for count in [1, 2, 3, 3] {
                 DeviceInput::deliver(&a, multitouch::ContactEvent::Frame(&frame(count, 0.5, 0.5)));
                 assert_eq!(
@@ -824,7 +1099,9 @@ mod tests {
         let (session, control, tx, mut rx) = setup(true);
         control.routing.lock().ui_session = 1;
         let input = Arc::new(Mutex::new(DeviceInput {
+            device_id: 1,
             session: Some(session),
+            overview: None,
             control,
             tx,
             origin: Instant::now(),
@@ -862,7 +1139,9 @@ mod tests {
             control.routing.lock().ui_session = 1;
             control.owner.lock().session = 1;
             let input = Arc::new(Mutex::new(DeviceInput {
+                device_id: 1,
                 session: Some(session),
+                overview: None,
                 control: control.clone(),
 
                 tx,
@@ -939,7 +1218,7 @@ mod tests {
         } else {
             LayoutMode::Bsp
         };
-        control.configure(settings, true, Vec::new());
+        control.configure(settings, true, false, Vec::new());
         let c = Context::new(
             1,
             0,
@@ -1169,5 +1448,302 @@ mod tests {
         assert!(rx.try_recv().is_err());
         s.frame(&[], 0, Duration::from_millis(90), &tx, &c);
         assert!(rx.try_recv().is_err());
+    }
+
+    fn overview_device(
+        workspace_swipes: bool,
+        overview_enabled: bool,
+        overview_open: bool,
+    ) -> (Control, Sender, crate::actor::Receiver<Event>) {
+        let mut config = Config::default();
+        config.settings.gestures.enabled = workspace_swipes;
+        config.settings.gestures.overview_swipe = true;
+        config.settings.gestures.fingers = 3;
+        config.settings.gestures.haptics_enabled = false;
+        config.settings.layout.scrolling.gestures.enabled = false;
+        config.settings.ui.mission_control.enabled = overview_enabled;
+        let settings = Settings::new(&config);
+        let control = Control::new(&config);
+        control.configure(settings, true, overview_open, vec![(
+            CGRect::new(
+                CGPoint::new(-1e9, -1e9),
+                objc2_core_foundation::CGSize::new(2e9, 2e9),
+            ),
+            SpaceId::new(10),
+            LayoutMode::Bsp,
+        )]);
+        let (tx, rx) = crate::actor::channel();
+        (control, tx, rx)
+    }
+
+    #[test]
+    fn overview_swipe_opens_closes_undoes_and_ignores_redundant_directions() {
+        let (control, tx, mut rx) = overview_device(false, true, false);
+        let t0 = Instant::now();
+        let dev = Arc::new(Mutex::new(DeviceInput {
+            device_id: 1,
+            session: None,
+            overview: None,
+            control: control.clone(),
+            tx: tx.clone(),
+            origin: t0,
+            last_count: 0,
+        }));
+
+        // Down while closed does nothing.
+        DeviceInput::deliver_at(&dev, multitouch::ContactEvent::Frame(&frame(3, 0.5, 0.5)), t0);
+        DeviceInput::deliver_at(
+            &dev,
+            multitouch::ContactEvent::Frame(&frame(3, 0.5, 0.40)),
+            t0 + Duration::from_millis(10),
+        );
+        assert!(rx.try_recv().is_err());
+        DeviceInput::deliver_at(
+            &dev,
+            multitouch::ContactEvent::Frame(&[]),
+            t0 + Duration::from_millis(20),
+        );
+
+        // Up while closed opens once, and reversing mid-swipe by 0.07 undoes it.
+        DeviceInput::deliver_at(
+            &dev,
+            multitouch::ContactEvent::Frame(&frame(3, 0.5, 0.40)),
+            t0 + Duration::from_millis(30),
+        );
+        DeviceInput::deliver_at(
+            &dev,
+            multitouch::ContactEvent::Frame(&frame(3, 0.5, 0.48)),
+            t0 + Duration::from_millis(40),
+        );
+        assert!(matches!(
+            rx.try_recv().unwrap().1,
+            Event::Gesture(Lifecycle::Overview { open: true })
+        ));
+        // Further upward travel updates peak without firing again.
+        DeviceInput::deliver_at(
+            &dev,
+            multitouch::ContactEvent::Frame(&frame(3, 0.5, 0.60)),
+            t0 + Duration::from_millis(50),
+        );
+        assert!(rx.try_recv().is_err());
+        // Small pullback (< 0.07) does not undo.
+        DeviceInput::deliver_at(
+            &dev,
+            multitouch::ContactEvent::Frame(&frame(3, 0.5, 0.55)),
+            t0 + Duration::from_millis(60),
+        );
+        assert!(rx.try_recv().is_err());
+        // Reversing by >= 0.07 from peak (0.60 -> 0.52) closes it.
+        DeviceInput::deliver_at(
+            &dev,
+            multitouch::ContactEvent::Frame(&frame(3, 0.5, 0.52)),
+            t0 + Duration::from_millis(70),
+        );
+        assert!(matches!(
+            rx.try_recv().unwrap().1,
+            Event::Gesture(Lifecycle::Overview { open: false })
+        ));
+        DeviceInput::deliver_at(
+            &dev,
+            multitouch::ContactEvent::Frame(&[]),
+            t0 + Duration::from_millis(80),
+        );
+
+        // With overview open: up does nothing, down closes.
+        let settings = control.routing.lock().settings;
+        let screens = control.routing.lock().screens.clone();
+        control.configure(settings, true, true, screens);
+        DeviceInput::deliver_at(
+            &dev,
+            multitouch::ContactEvent::Frame(&frame(3, 0.5, 0.40)),
+            t0 + Duration::from_millis(90),
+        );
+        DeviceInput::deliver_at(
+            &dev,
+            multitouch::ContactEvent::Frame(&frame(3, 0.5, 0.50)),
+            t0 + Duration::from_millis(100),
+        );
+        assert!(rx.try_recv().is_err());
+        DeviceInput::deliver_at(
+            &dev,
+            multitouch::ContactEvent::Frame(&[]),
+            t0 + Duration::from_millis(110),
+        );
+        DeviceInput::deliver_at(
+            &dev,
+            multitouch::ContactEvent::Frame(&frame(3, 0.5, 0.50)),
+            t0 + Duration::from_millis(120),
+        );
+        DeviceInput::deliver_at(
+            &dev,
+            multitouch::ContactEvent::Frame(&frame(3, 0.5, 0.42)),
+            t0 + Duration::from_millis(130),
+        );
+        assert!(matches!(
+            rx.try_recv().unwrap().1,
+            Event::Gesture(Lifecycle::Overview { open: false })
+        ));
+    }
+
+    #[test]
+    fn overview_swipe_disabled_when_mission_control_off_and_independent_of_sideways() {
+        // Overview switched off -> swipe does nothing.
+        let (control, tx, mut rx) = overview_device(false, false, false);
+        let t0 = Instant::now();
+        let dev = Arc::new(Mutex::new(DeviceInput {
+            device_id: 1,
+            session: None,
+            overview: None,
+            control: control.clone(),
+            tx: tx.clone(),
+            origin: t0,
+            last_count: 0,
+        }));
+        DeviceInput::deliver_at(&dev, multitouch::ContactEvent::Frame(&frame(3, 0.5, 0.4)), t0);
+        DeviceInput::deliver_at(
+            &dev,
+            multitouch::ContactEvent::Frame(&frame(3, 0.5, 0.55)),
+            t0 + Duration::from_millis(10),
+        );
+        assert!(rx.try_recv().is_err());
+        assert!(!control.should_block_scroll(t0 + Duration::from_millis(10), false));
+
+        // Sideways swipe locks out vertical overview swipe, and vertical locks out sideways.
+        let (control, tx, mut rx) = overview_device(true, true, false);
+        let dev = Arc::new(Mutex::new(DeviceInput {
+            device_id: 1,
+            session: None,
+            overview: None,
+            control: control.clone(),
+            tx: tx.clone(),
+            origin: t0,
+            last_count: 0,
+        }));
+        DeviceInput::deliver_at(&dev, multitouch::ContactEvent::Frame(&frame(3, 0.5, 0.5)), t0);
+        DeviceInput::deliver_at(
+            &dev,
+            multitouch::ContactEvent::Frame(&frame(3, 0.4, 0.5)),
+            t0 + Duration::from_millis(10),
+        );
+        assert!(matches!(
+            rx.try_recv().unwrap().1,
+            Event::Gesture(Lifecycle::Workspace { .. })
+        ));
+        // Later vertical drift in the same sideways stroke must NOT open overview.
+        DeviceInput::deliver_at(
+            &dev,
+            multitouch::ContactEvent::Frame(&frame(3, 0.4, 0.7)),
+            t0 + Duration::from_millis(20),
+        );
+        assert!(rx.try_recv().is_err());
+        DeviceInput::deliver_at(
+            &dev,
+            multitouch::ContactEvent::Frame(&[]),
+            t0 + Duration::from_millis(30),
+        );
+
+        // Vertical swipe first, then sideways drift must NOT switch workspace.
+        DeviceInput::deliver_at(
+            &dev,
+            multitouch::ContactEvent::Frame(&frame(3, 0.5, 0.4)),
+            t0 + Duration::from_millis(40),
+        );
+        DeviceInput::deliver_at(
+            &dev,
+            multitouch::ContactEvent::Frame(&frame(3, 0.5, 0.5)),
+            t0 + Duration::from_millis(50),
+        );
+        assert!(matches!(
+            rx.try_recv().unwrap().1,
+            Event::Gesture(Lifecycle::Overview { open: true })
+        ));
+        DeviceInput::deliver_at(
+            &dev,
+            multitouch::ContactEvent::Frame(&frame(3, 0.2, 0.5)),
+            t0 + Duration::from_millis(60),
+        );
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn overview_swipe_blocks_scroll_across_staggered_lift_and_two_devices() {
+        let (control, tx, mut rx) = overview_device(false, true, false);
+        let t0 = Instant::now();
+        let make_dev = |id| {
+            Arc::new(Mutex::new(DeviceInput {
+                device_id: id,
+                session: None,
+                overview: None,
+                control: control.clone(),
+                tx: tx.clone(),
+                origin: t0,
+                last_count: 0,
+            }))
+        };
+        let pad_a = make_dev(1);
+        let pad_b = make_dev(2);
+
+        // Two-finger scroll on pad B is never blocked when idle.
+        DeviceInput::deliver_at(&pad_b, multitouch::ContactEvent::Frame(&frame(2, 0.5, 0.5)), t0);
+        assert!(!control.should_block_scroll(t0, false));
+
+        // Three-finger swipe up on pad A blocks scroll immediately.
+        DeviceInput::deliver_at(&pad_a, multitouch::ContactEvent::Frame(&frame(3, 0.5, 0.4)), t0);
+        assert!(control.should_block_scroll(t0, false));
+        DeviceInput::deliver_at(
+            &pad_a,
+            multitouch::ContactEvent::Frame(&frame(3, 0.5, 0.5)),
+            t0 + Duration::from_millis(10),
+        );
+        assert!(matches!(
+            rx.try_recv().unwrap().1,
+            Event::Gesture(Lifecycle::Overview { open: true })
+        ));
+
+        // Fingers lift one at a time (3 -> 2 -> 1): scroll remains blocked!
+        DeviceInput::deliver_at(
+            &pad_a,
+            multitouch::ContactEvent::Frame(&frame(2, 0.5, 0.5)),
+            t0 + Duration::from_millis(20),
+        );
+        assert!(control.should_block_scroll(t0 + Duration::from_millis(20), false));
+        DeviceInput::deliver_at(
+            &pad_a,
+            multitouch::ContactEvent::Frame(&frame(1, 0.5, 0.5)),
+            t0 + Duration::from_millis(30),
+        );
+        assert!(control.should_block_scroll(t0 + Duration::from_millis(30), false));
+
+        // Full lift at t_lift = t0 + 40ms.
+        let t_lift = t0 + Duration::from_millis(40);
+        DeviceInput::deliver_at(&pad_a, multitouch::ContactEvent::Frame(&[]), t_lift);
+        // Settle window: < 250ms blocks both normal and momentum scroll.
+        assert!(control.should_block_scroll(t_lift + Duration::from_millis(249), false));
+        assert!(control.should_block_scroll(t_lift + Duration::from_millis(249), true));
+        // Between 250ms and 1500ms: normal scroll passes, momentum scroll still blocked.
+        assert!(!control.should_block_scroll(t_lift + Duration::from_millis(250), false));
+        assert!(control.should_block_scroll(t_lift + Duration::from_millis(250), true));
+        assert!(control.should_block_scroll(t_lift + Duration::from_millis(1499), true));
+        // At 1500ms: momentum passes too.
+        assert!(!control.should_block_scroll(t_lift + Duration::from_millis(1500), true));
+
+        // Independent second device can also swipe down to close overview.
+        let settings = control.routing.lock().settings;
+        let screens = control.routing.lock().screens.clone();
+        control.configure(settings, true, true, screens);
+        DeviceInput::deliver_at(
+            &pad_b,
+            multitouch::ContactEvent::Frame(&frame(3, 0.5, 0.6)),
+            t_lift + Duration::from_millis(1600),
+        );
+        DeviceInput::deliver_at(
+            &pad_b,
+            multitouch::ContactEvent::Frame(&frame(3, 0.5, 0.5)),
+            t_lift + Duration::from_millis(1610),
+        );
+        assert!(matches!(
+            rx.try_recv().unwrap().1,
+            Event::Gesture(Lifecycle::Overview { open: false })
+        ));
     }
 }

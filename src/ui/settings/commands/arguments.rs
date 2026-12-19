@@ -163,6 +163,13 @@ pub(super) fn argument(
         ReactorCommand(Command::Layout(L::MoveStackTab { window, target })) => {
             format!("{}:{} → {}:{}", window.pid, window.idx, target.pid, target.idx)
         }
+        WmCommand::Wm(WmCmd::PressKeys(spec)) => {
+            if spec.trim().is_empty() {
+                String::new()
+            } else {
+                glyphs(spec, s)
+            }
+        }
         WmCommand::Wm(WmCmd::Exec(ExecCmd::String(text))) => text.clone(),
         WmCommand::Wm(WmCmd::Exec(ExecCmd::Array(args))) => {
             shell_script(args).map_or_else(|| args.join(" "), str::to_string)
@@ -294,6 +301,8 @@ pub(super) fn command_argument(command: &WmCommand) -> Option<(Arg, bool)> {
     match command {
         // This legacy form keeps its full TOML editor, including follow/window targets.
         WmCommand::ReactorCommand(Command::Layout(L::MoveWindowToWorkspace { .. })) => None,
+        // PressKeys edits as a recorded key shortcut rather than a keymap selector.
+        WmCommand::Wm(WmCmd::PressKeys(_)) => None,
         WmCommand::Wm(command) => command.command_argument(),
         WmCommand::ReactorCommand(Command::Layout(command)) => command.command_argument(),
         WmCommand::ReactorCommand(Command::Reactor(command)) => command.command_argument(),
@@ -327,6 +336,7 @@ pub(super) fn raw_parameters(cmd: &WmCommand) -> bool {
     has_parameters(cmd)
         && !(simple_parameter(cmd)
             || floating_options(cmd).is_some()
+            || matches!(cmd, WmCommand::Wm(WmCmd::PressKeys(_)))
             || matches!(cmd, WmCommand::Wm(WmCmd::Exec(ExecCmd::String(_))))
             || matches!(cmd, WmCommand::Wm(WmCmd::Exec(ExecCmd::Array(args))) if shell_script(args).is_some()))
 }
@@ -351,6 +361,13 @@ pub(super) fn summary(cmd: &WmCommand, source: &ConfigSource, displays: &[Screen
                 "Configure command…".into()
             } else {
                 format!("{} actions", steps.len())
+            }
+        }
+        WmCommand::Wm(WmCmd::PressKeys(spec)) => {
+            if spec.trim().is_empty() {
+                "Record shortcut…".into()
+            } else {
+                glyphs(spec, source)
             }
         }
         WmCommand::Wm(WmCmd::Exec(ExecCmd::String(script))) => {
@@ -403,7 +420,7 @@ pub(super) fn search_query(query: &str) -> String {
 /// keystroke; saved bindings apply committed values, so typing doesn't rebuild the row.
 pub(super) fn parameters(
     ui: Ui,
-    model: &Model,
+    model: &Rc<Model>,
     cmd: &WmCommand,
     draft: bool,
     set: Setter,
@@ -655,6 +672,28 @@ pub(super) fn parameters(
                 move |value| with_argument(&command, value),
                 &set,
             )
+        }
+        WmCommand::Wm(WmCmd::PressKeys(spec)) => {
+            let current = s.hotkey(&spec).map(|hotkey| shortcut(&hotkey));
+            let (set, error_report) = (set.clone(), error.clone());
+            let recorder = KeyRecorder::new(&ui)
+                .capture(recording_guard(Rc::downgrade(model), error))
+                .on_change(move |value| {
+                    let Some(value) = value else {
+                        return;
+                    };
+                    let Some(key) = recorded_key(&value) else {
+                        report(
+                            &error_report,
+                            &Err("Rift cannot send this key. Choose a different shortcut.".into()),
+                        );
+                        return;
+                    };
+                    report(&error_report, &Ok(()));
+                    set(wm(WmCmd::PressKeys(key)));
+                });
+            recorder.set_value(current);
+            Box::new(recorder) as Box<dyn NativeView>
         }
         WmCommand::Wm(WmCmd::Exec(ExecCmd::String(command))) => text(
             &command,

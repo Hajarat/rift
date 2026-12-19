@@ -217,6 +217,7 @@ fn patch(
         if let toml::Value::Table(new_table) = new
             && path != "keys"
             && !(path.starts_with("binding_modes."))
+            && !(path.starts_with("mouse_buttons."))
         {
             if table.get(actual).is_none() {
                 let mut child = Table::new();
@@ -256,7 +257,9 @@ fn patch(
         }
         // A changed command keeps the text of the parts the edit leaves alone (a removed layout
         // name in another step of its sequence), as an array of tables too.
-        if (path == "keys" || path.starts_with("binding_modes."))
+        if (path == "keys"
+            || path.starts_with("binding_modes.")
+            || path.starts_with("mouse_buttons."))
             && let Some(old) = before.get(key)
         {
             if let Some(tables) = table.get_mut(actual).and_then(Item::as_array_of_tables_mut)

@@ -9,13 +9,6 @@ export HOME="$fixture/home"
 mkdir -p "$fixture/checkout" "$HOME/.config/borders" "$fixture/elsewhere"
 cp -R setup "$fixture/checkout/"
 setup="$fixture/checkout/setup"
-for helper in trackswipe; do
-  dir="$HOME/.hammerspoon/$helper"
-  mkdir -p "$dir"
-  touch "$dir/$helper"
-  chmod +x "$dir/$helper"
-  shasum -a 256 "$setup/hammerspoon/$helper/$helper.swift" | cut -d' ' -f1 > "$dir/.built-from"
-done
 
 rc="$HOME/.config/borders/bordersrc"
 other="$fixture/elsewhere/bordersrc"
@@ -136,6 +129,33 @@ ln -s "$other" "$rc"
 check unrelated-glow-kept link "$installer"
 if [ ! -L "$glow" ] || [ ! -f "$mic/miclevel" ]; then
   echo "unrelated-glow-kept: a glow file that is not this checkout's was removed" >&2
+  failed=1
+fi
+
+# The old mouse script, trackpad swipe script, and trackswipe helper go only when they are ours.
+mouse="$HOME/.config/rift/mouse.sh"
+swipe="$HOME/.hammerspoon/trackpad-swipe.lua"
+trackswipe="$HOME/.hammerspoon/trackswipe"
+mkdir -p "$trackswipe"
+ln -s "$setup/rift/mouse.sh" "$mouse"
+ln -s "$setup/hammerspoon/trackpad-swipe.lua" "$swipe"
+ln -s "$setup/hammerspoon/trackswipe/trackswipe.swift" "$trackswipe/trackswipe.swift"
+touch "$trackswipe/trackswipe" "$trackswipe/.built-from"
+ln -s "$other" "$rc"
+check old-input-helpers-removed link "$installer"
+if [ -e "$mouse" ] || [ -L "$mouse" ] || [ -e "$swipe" ] || [ -L "$swipe" ] || [ -e "$trackswipe" ]; then
+  echo "old-input-helpers-removed: an old mouse or swipe link or helper is still there" >&2
+  failed=1
+fi
+mkdir -p "$trackswipe"
+ln -s "$other" "$mouse"
+ln -s "$other" "$swipe"
+ln -s "$other" "$trackswipe/trackswipe.swift"
+touch "$trackswipe/trackswipe"
+ln -s "$other" "$rc"
+check unrelated-input-helpers-kept link "$installer"
+if [ ! -L "$mouse" ] || [ ! -L "$swipe" ] || [ ! -f "$trackswipe/trackswipe" ]; then
+  echo "unrelated-input-helpers-kept: a file that is not this checkout's was removed" >&2
   failed=1
 fi
 

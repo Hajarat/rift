@@ -1,65 +1,4 @@
 require("hs.ipc")
--- Mouse buttons -> Rift (via ~/.config/rift/mouse.sh, since Rift ignores synthetic key presses)
---   Middle click            : Rift overview
---   Mouse 4 click           : Back      | hold + move left/right : previous / next workspace
---   Mouse 5 click           : start / stop Superwhisper dictation (same as Right Cmd + Right Option)
--- One step per hold, after moving STEP pixels.
-
-local HELPER = os.getenv("HOME") .. "/.config/rift/mouse.sh"
-local STEP = 60
-local T = hs.eventtap.event.types
-local P = hs.eventtap.event.properties
-
-local function rift(arg)
-  hs.task.new("/bin/bash", nil, { HELPER, arg }):start()
-end
-
-local held = nil -- { btn, x0, moved }
-
-riftMouseTap = hs.eventtap.new({ T.otherMouseDown, T.otherMouseUp, T.otherMouseDragged }, function(e)
-  local btn = e:getProperty(P.mouseEventButtonNumber)
-  local t = e:getType()
-  if t ~= T.otherMouseDragged then
-    local f = io.open("/tmp/rift-mouse.log", "a")
-    if f then f:write(os.date("%F %T") .. " hs event type=" .. t .. " button=" .. btn .. "\n"); f:close() end
-  end
-
-  if btn == 2 then
-    if t == T.otherMouseDown then rift("overview") end
-    return true -- swallow middle click
-  end
-  if btn == 4 then
-    -- superwhisper://record toggles recording without taking focus from the app you type in
-    if t == T.otherMouseDown then hs.task.new("/usr/bin/open", nil, { "-g", "superwhisper://record" }):start() end
-    return t ~= T.otherMouseDragged -- swallow the click so apps don't also see "Forward"
-  end
-  if btn ~= 3 then return false end
-
-  if t == T.otherMouseDown then
-    held = { btn = btn, x0 = e:location().x, moved = false }
-    return true
-  elseif t == T.otherMouseDragged and held then
-    local dx = e:location().x - held.x0
-    if not held.moved and math.abs(dx) >= STEP then
-      held.moved = true
-      local dir = dx > 0 and "next" or "prev"
-      rift(dir)
-    end
-    return false
-  elseif t == T.otherMouseUp and held then
-    local h = held
-    held = nil
-    if not h.moved then -- plain click: Back / Forward
-      hs.eventtap.keyStroke({ "cmd" }, "[", 0)
-    end
-    return true
-  end
-  return false
-end)
-riftMouseTap:start()
-
-hs.alert.show("Rift mouse buttons loaded")
-
 -- =====================================================================
 -- Window keys that work on every Rift workspace
 --   Tiled workspaces   -> passed to Rift
@@ -176,6 +115,8 @@ hs.hotkey.bind({ "ctrl", "shift" }, "]", function() act("grow") end, nil, functi
 hs.hotkey.bind({ "ctrl", "shift" }, "[", function() act("shrink") end, nil, function() act("shrink") end)
 
 -- Double-click on a title bar -> maximize within gaps (macOS's own action is set to "Do Nothing")
+local T = hs.eventtap.event.types
+local P = hs.eventtap.event.properties
 local TITLE_BAND = 40
 local SKIP_ROLES = { AXButton = true, AXTextField = true, AXRadioButton = true, AXTab = true, AXMenuButton = true,
   AXCheckBox = true, AXPopUpButton = true, AXComboBox = true, AXSearchField = true, AXTextArea = true, AXLink = true }
@@ -200,9 +141,6 @@ riftTitleDblTap = hs.eventtap.new({ T.leftMouseDown }, function(e)
   return false
 end)
 riftTitleDblTap:start()
-
--- Three-finger up/down swipes -> Rift overview
-trackpadSwipe = require("trackpad-swipe")
 
 -- One macOS desktop per screen: closes the extra desktop left behind when a screen is unplugged
 desktopMerge = require("desktop-merge")

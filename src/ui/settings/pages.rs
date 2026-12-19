@@ -1,6 +1,7 @@
 // Modified in the Hajarat/rift fork, December 2026: the About page loses the update check,
 // the upstream links and the sponsor credit; the Licenses page is added.
-// Also three layouts (bsp, master_stack, scrolling) and a workspace floating flag.
+// Also three layouts (bsp, master_stack, scrolling), a workspace floating flag,
+// overview swipe with its macOS note, and mouse buttons.
 use cgs::app::Application;
 use cgs::controls::{
     Button, ChipEdit, LayoutPreview, NumberField, Popup, PreviewAnimation, PreviewWindow,
@@ -728,6 +729,7 @@ fn input(ui: Ui, model: &Rc<Model>) -> Page {
         |s| &s.settings.gestures,
         |s| &mut s.settings.gestures,
     );
+    let section = add_overview_swipe_rows(&ui, &mut f, model, section);
     let tuning = f.schema_section(
         "",
         "advanced",
@@ -781,6 +783,7 @@ fn input(ui: Ui, model: &Rc<Model>) -> Page {
     }
 
     page = page.section(section);
+    page = page.section(mouse_buttons_section(&ui, &mut f, model));
 
     let section = Section::new(&ui, "Pointer movement").row(f.popup(
         "Horizontal pointer warp",
@@ -948,4 +951,118 @@ fn focus_suspend(f: &mut FormBuilder) -> Section {
         .row(SettingsRow::new(&ui, "Modifiers only", modifier_recorder))
         .content(clear)
         .footer(message)
+}
+
+fn add_overview_swipe_rows(
+    ui: &Ui,
+    f: &mut FormBuilder,
+    model: &Rc<Model>,
+    section: Section,
+) -> Section {
+    use crate::sys::macos_defaults;
+
+    let row = f.switch(
+        "Swipe up to open the overview",
+        |s| s.settings.gestures.overview_swipe,
+        |s, v| s.settings.gestures.overview_swipe = v,
+    );
+    f.enabled(&row, |s| s.settings.ui.mission_control.enabled);
+    let off_hint = Rc::new(Caption::new(
+        ui,
+        "Turn on the overview first, in Settings › Overview.",
+    ));
+    f.sync_when(
+        &off_hint,
+        |s| s.settings.ui.mission_control.enabled,
+        |hint, enabled| hint.set_hidden(*enabled),
+    );
+
+    let note_text = Caption::new(
+        ui,
+        "macOS also opens Mission Control on this swipe. Turn that off so only one of them opens.",
+    );
+    let open_trackpad = Button::new(ui, "Open Trackpad…").on_click(|| {
+        Application::open(macos_defaults::TRACKPAD_SETTINGS_URL);
+    });
+    let note = Rc::new(HStack::new(ui).spacing(8.0).push(note_text).push(open_trackpad));
+    let refresh_note: Rc<dyn Fn(&HStack, &ConfigSource)> = Rc::new(|note, source| {
+        let show = source.settings.ui.mission_control.enabled
+            && source.settings.gestures.overview_swipe
+            && macos_defaults::trackpad_vertical_swipe_conflicts(source.settings.gestures.fingers);
+        note.set_hidden(!show);
+    });
+    {
+        let refresh = refresh_note.clone();
+        f.sync(&note, move |note, source| refresh(note, source));
+    }
+    {
+        let weak_model = Rc::downgrade(model);
+        let refresh = refresh_note;
+        f.on_live_refresh(&note, move |note| {
+            if let Some(model) = weak_model.upgrade() {
+                refresh(note, &model.source.borrow());
+            }
+        });
+    }
+
+    section.row(row).content(off_hint).content(note)
+}
+
+fn set_mouse_button_slot(
+    source: &mut ConfigSource,
+    button: &str,
+    slot: fn(&mut MouseButtonBinding) -> &mut Option<crate::actor::wm_controller::WmCommand>,
+    value: Option<crate::actor::wm_controller::WmCommand>,
+) {
+    let entry = source.mouse_buttons.entry(button.to_string()).or_default();
+    *slot(entry) = value;
+    if entry.is_empty() {
+        source.mouse_buttons.remove(button);
+    }
+}
+
+fn mouse_buttons_section(ui: &Ui, f: &mut FormBuilder, model: &Rc<Model>) -> Section {
+    let mut section = Section::new(ui, "Mouse buttons");
+    section = section.content(SubsectionTitle::new(ui, "Middle button")).row(
+        super::commands::mouse_button_slot(
+            f,
+            model,
+            "Click",
+            |s| s.mouse_buttons.get("middle").and_then(|b| b.click.clone()),
+            |s, v| set_mouse_button_slot(s, "middle", |b| &mut b.click, v),
+        ),
+    );
+
+    for (title, key) in [("Button 4", "button4"), ("Button 5", "button5")] {
+        section = section
+            .content(SubsectionTitle::new(ui, title))
+            .row(super::commands::mouse_button_slot(
+                f,
+                model,
+                "Click",
+                move |s| s.mouse_buttons.get(key).and_then(|b| b.click.clone()),
+                move |s, v| set_mouse_button_slot(s, key, |b| &mut b.click, v),
+            ))
+            .row(super::commands::mouse_button_slot(
+                f,
+                model,
+                "Hold, move left",
+                move |s| s.mouse_buttons.get(key).and_then(|b| b.drag_left.clone()),
+                move |s, v| set_mouse_button_slot(s, key, |b| &mut b.drag_left, v),
+            ))
+            .row(super::commands::mouse_button_slot(
+                f,
+                model,
+                "Hold, move right",
+                move |s| s.mouse_buttons.get(key).and_then(|b| b.drag_right.clone()),
+                move |s, v| set_mouse_button_slot(s, key, |b| &mut b.drag_right, v),
+            ));
+    }
+
+    section.footer(Caption::new(
+        ui,
+        "A button with an action stops doing its usual job in every app. \
+         Browsers use the middle button to open and close tabs. \
+         Buttons 6 and up can be set in the config file.",
+    ))
 }

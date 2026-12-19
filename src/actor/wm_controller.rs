@@ -1,4 +1,5 @@
-// Modified in the Hajarat/rift fork, December 2026: forward space state updates to the overlay actor.
+// Modified in the Hajarat/rift fork, December 2026: forward space state updates to the overlay actor;
+// press_keys command and overview swipe forwarding.
 //! The WM Controller handles major events like enabling and disabling the
 //! window manager on certain spaces and launching app threads. It also
 //! controls hotkey registration.
@@ -68,6 +69,7 @@ pub enum WmEvent {
     PowerStateChanged(bool),
     KeyboardLayoutChanged,
     OverviewChanged,
+    OverviewSwipe { open: bool },
     OverviewActivationTarget(reactor::OverviewTarget),
     OverviewFocusOutcome(Instant, bool),
     ConfigUpdated(Arc<crate::common::config::Config>),
@@ -113,6 +115,12 @@ pub enum ConfiguredLayoutCommand {
 pub enum WmCmd {
     #[command(group = 2, label = "Toggle tiling", order = 40)]
     ToggleSpaceActivated,
+    #[command(
+        label = "Press keys",
+        order = 44,
+        sample = "Self::PressKeys(String::new())"
+    )]
+    PressKeys(String),
     #[command(
         label = "Run command",
         order = 45,
@@ -345,6 +353,15 @@ impl WmController {
                     tx.send(mission_control::Event::RefreshCurrentWorkspace);
                 }
             }
+            OverviewSwipe { open } => {
+                if let Some(tx) = &self.mission_control_tx {
+                    let _ = tx.try_send(if open {
+                        mission_control::Event::OpenAll
+                    } else {
+                        mission_control::Event::Dismiss
+                    });
+                }
+            }
             SpaceStateUpdated(space_state, converter) => {
                 self.events_tx.send(Event::SpaceStateChanged(space_state.clone()));
                 if space_state.authoritative
@@ -539,6 +556,9 @@ impl WmController {
                     reactor::ReactorCommand::CloseWindow { window_server_id: None },
                 )));
             }
+            Command(Wm(PressKeys(spec))) => {
+                self.press_keys(&spec);
+            }
             Command(Wm(Exec(cmd))) => {
                 self.exec_cmd(cmd);
             }
@@ -707,6 +727,20 @@ impl WmController {
         if let Err(e) = self.config_tx.try_send(msg) {
             let error_message = e.to_string();
             error!("Failed to request config reload: {error_message}");
+        }
+    }
+
+    fn press_keys(&self, spec: &str) {
+        let Ok(hotkey) = spec.parse::<crate::sys::hotkey::Hotkey>() else {
+            warn!(%spec, "Failed to parse press_keys shortcut");
+            return;
+        };
+        if crate::sys::hotkey::is_modifier_key(hotkey.key_code) {
+            warn!(%spec, "Ignoring modifier-only press_keys shortcut");
+            return;
+        }
+        if !crate::sys::event::post_hotkey(&hotkey) {
+            warn!(%spec, "Failed to post press_keys shortcut");
         }
     }
 

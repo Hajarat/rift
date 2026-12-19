@@ -1,3 +1,5 @@
+// Modified in the Hajarat/rift fork, December 2026: press_keys support and reusable action picker
+// for mouse buttons.
 use cgs::Ui;
 use cgs::collection::{EditableList, Table};
 use cgs::controls::{Button, Popup, SheetActions};
@@ -383,6 +385,7 @@ impl Shortcuts {
             }
             if matches!(&*pending_command.borrow(), WmCommand::Sequence(steps) if steps.is_empty())
                 || matches!(&*pending_command.borrow(), WmCommand::Wm(WmCmd::Exec(ExecCmd::String(text))) if text.trim().is_empty())
+                || matches!(&*pending_command.borrow(), WmCommand::Wm(WmCmd::PressKeys(spec)) if spec.trim().is_empty())
             {
                 let message = "Enter a command before recording its shortcut".to_string();
                 report(&conflict_error, &Err(message.clone()));
@@ -1149,6 +1152,134 @@ impl Shortcuts {
             model.close_sheet();
         }
     }
+}
+
+/// Action picker + parameter control for one mouse button slot (`click`, `drag_left`, `drag_right`).
+pub(super) fn mouse_button_slot(
+    f: &mut FormBuilder,
+    model: &Rc<Model>,
+    label: &str,
+    get: impl Fn(&ConfigSource) -> Option<WmCommand> + 'static,
+    set: impl Fn(&mut ConfigSource, Option<WmCommand>) + Send + Clone + 'static,
+) -> SettingsRow {
+    let ui = f.ui;
+    let message = Rc::new(ValidationMessage::new(&ui));
+    let get = Rc::new(get);
+    let submit = {
+        let model = Rc::downgrade(model);
+        let error = Rc::downgrade(&message);
+        let set = set.clone();
+        Rc::new(move |value: Option<WmCommand>| {
+            let set = set.clone();
+            Model::submit(
+                &model,
+                Box::new(move |source| {
+                    set(source, value);
+                    Ok(())
+                }),
+                error.clone(),
+            );
+        })
+    };
+
+    let groups: Vec<Vec<&'static str>> = std::iter::once(vec!["Nothing"])
+        .chain((0..SECTIONS.len()).map(|section| {
+            actions()
+                .iter()
+                .filter(move |(group, _, _)| *group == section)
+                .map(|(_, name, _)| *name)
+                .collect::<Vec<_>>()
+        }))
+        .collect();
+
+    let params_host = Rc::new(HStack::new(&ui).spacing(6.0));
+    let draft: Rc<RefCell<Option<WmCommand>>> = Rc::new(RefCell::new(None));
+    let rendered_key: Rc<RefCell<Option<Option<WmCommand>>>> = Rc::new(RefCell::new(None));
+
+    let rebuild_params: Rc<dyn Fn(Option<WmCommand>, bool)> = {
+        let (host, model_weak, submit, error, rendered_key) = (
+            Rc::downgrade(&params_host),
+            Rc::downgrade(model),
+            submit.clone(),
+            Rc::downgrade(&message),
+            rendered_key.clone(),
+        );
+        Rc::new(move |cmd: Option<WmCommand>, is_draft: bool| {
+            if !is_draft && rendered_key.borrow().as_ref() == Some(&cmd) {
+                return;
+            }
+            let (Some(host), Some(model)) = (host.upgrade(), model_weak.upgrade()) else {
+                return;
+            };
+            host.clear();
+            *rendered_key.borrow_mut() = (!is_draft).then(|| cmd.clone());
+            let Some(cmd) = cmd else {
+                host.set_hidden(true);
+                return;
+            };
+            let apply = submit.clone();
+            let setter: Setter = Rc::new(move |updated| apply(Some(updated)));
+            if let Some(control) = parameters(ui, &model, &cmd, is_draft, setter, error.clone()) {
+                host.set_hidden(false);
+                host.add(control);
+            } else {
+                host.set_hidden(true);
+            }
+        })
+    };
+
+    let is_incomplete = |cmd: &WmCommand| {
+        matches!(cmd, WmCommand::Sequence(steps) if steps.is_empty())
+            || matches!(cmd, WmCommand::Wm(WmCmd::Exec(ExecCmd::String(text))) if text.trim().is_empty())
+            || matches!(cmd, WmCommand::Wm(WmCmd::PressKeys(spec)) if spec.trim().is_empty())
+    };
+
+    let picker = {
+        let submit = submit.clone();
+        let draft = draft.clone();
+        let rebuild = rebuild_params.clone();
+        let error = Rc::downgrade(&message);
+        Rc::new(Popup::new(&ui).sections(groups).on_change(move |index| {
+            report(&error, &Ok(()));
+            if index == 0 {
+                *draft.borrow_mut() = None;
+                rebuild(None, false);
+                submit(None);
+                return;
+            }
+            let Some((_, _, sample)) = actions().get(index - 1) else {
+                return;
+            };
+            let cmd = sample.clone();
+            if is_incomplete(&cmd) {
+                *draft.borrow_mut() = Some(cmd.clone());
+                rebuild(Some(cmd), true);
+            } else {
+                *draft.borrow_mut() = None;
+                rebuild(Some(cmd.clone()), false);
+                submit(Some(cmd));
+            }
+        }))
+    };
+    picker.accessibility_label(label);
+
+    let (sync_get, sync_draft, sync_rebuild) = (get.clone(), draft.clone(), rebuild_params.clone());
+    f.sync(&picker, move |picker, source| {
+        let stored = sync_get(source);
+        if stored.is_some() {
+            *sync_draft.borrow_mut() = None;
+        }
+        let active = stored.clone().or_else(|| sync_draft.borrow().clone());
+        let selected = match &active {
+            None => 0,
+            Some(cmd) => template(cmd).unwrap_or(actions().len() - 1) + 1,
+        };
+        picker.set_selected(selected);
+        sync_rebuild(active, stored.is_none());
+    });
+
+    let control = HStack::new(&ui).spacing(8.0).push(picker).push(params_host);
+    f.row(label, control, message)
 }
 
 pub(super) fn keyboard(ui: Ui, model: &Rc<Model>) -> Page {
