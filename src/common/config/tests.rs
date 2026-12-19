@@ -2608,3 +2608,21 @@ fn maximize_on_title_bar_double_click_defaults_off_and_round_trips() {
     assert!(reparsed.settings.maximize_on_title_bar_double_click);
     assert!(reparsed.validate().is_empty(), "{:?}", reparsed.validate());
 }
+
+#[test]
+fn non_finite_gaps_are_rejected_including_per_display_overrides() {
+    for bad in [
+        "[settings.layout.gaps.outer]\nleft = nan\n[keys]\n",
+        "[settings.layout.gaps.outer]\ntop = inf\n[keys]\n",
+        "[settings.layout.gaps.inner]\nhorizontal = nan\n[keys]\n",
+        "[settings.layout.gaps.per_display.\"disp-1\".outer]\nleft = nan\n[keys]\n",
+        "[settings.layout.gaps.per_display.\"disp-1\".inner]\nvertical = inf\n[keys]\n",
+    ] {
+        let cfg = Config::parse(bad).unwrap();
+        let issues = cfg.validate();
+        assert!(
+            !issues.is_empty(),
+            "expected validation error for non-finite gap config: {bad}"
+        );
+    }
+}

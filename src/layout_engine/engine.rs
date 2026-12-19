@@ -4437,6 +4437,7 @@ impl LayoutEngine {
                 && (current_frame.is_some_and(|frame| frame_fills_half(frame, target_half))
                     || self.floating.placed_half(wid) == Some((space, side)));
             if !already_fills {
+                window_store.clear_floating_display_geometry(wid);
                 self.floating.set_fullscreen(wid, None);
                 self.floating_positions.store(workspace_id, wid, target_half);
                 self.floating.set_placed_half(wid, space, side);
@@ -4467,6 +4468,7 @@ impl LayoutEngine {
             if self.floating.is_floating(wid)
                 && let Some(&dest_screen) = visible_space_frames.get(&dest_space)
             {
+                window_store.clear_floating_display_geometry(wid);
                 let dest_gaps = self.effective_gaps_for_space(dest_space);
                 let dest_usable = compute_tiling_area(dest_screen, &dest_gaps);
                 let dest_side = side.opposite();
@@ -4486,7 +4488,7 @@ impl LayoutEngine {
 
     fn resize_floating_window(
         &mut self,
-        window_store: &WindowStore,
+        window_store: &mut WindowStore,
         (space, workspace_id): (SpaceId, VirtualWorkspaceId),
         visible_space_frames: &HashMap<SpaceId, CGRect>,
         wid: WindowId,
@@ -4509,6 +4511,7 @@ impl LayoutEngine {
         let Some(next_frame) = resize_floating_frame(current_frame, usable, grow) else {
             return EventResponse::default();
         };
+        window_store.clear_floating_display_geometry(wid);
         self.floating.set_fullscreen(wid, None);
         self.floating.clear_placed_half(wid);
         self.floating_positions.store(workspace_id, wid, next_frame);

@@ -2071,7 +2071,9 @@ impl Settings {
             ));
         }
 
-        if self.gestures.swipe_vertical_tolerance < 0.0 {
+        if !self.gestures.swipe_vertical_tolerance.is_finite()
+            || self.gestures.swipe_vertical_tolerance < 0.0
+        {
             issues.push(format!(
                 "gestures.swipe_vertical_tolerance must be non-negative, got {}",
                 self.gestures.swipe_vertical_tolerance
@@ -2155,7 +2157,7 @@ impl ScrollingLayoutSettings {
             );
         }
 
-        if self.gestures.vertical_tolerance < 0.0 {
+        if !self.gestures.vertical_tolerance.is_finite() || self.gestures.vertical_tolerance < 0.0 {
             issues.push(format!(
                 "layout.scrolling.gestures.vertical_tolerance must be non-negative, got {}",
                 self.gestures.vertical_tolerance
@@ -2198,7 +2200,7 @@ impl StackSettings {
     pub fn validate(&self) -> Vec<String> {
         let mut issues = Vec::new();
 
-        if self.stack_offset < 0.0 {
+        if !self.stack_offset.is_finite() || self.stack_offset < 0.0 {
             issues.push(format!(
                 "stack_offset must be non-negative, got {}",
                 self.stack_offset
@@ -2281,8 +2283,10 @@ impl OuterGaps {
             ("right", self.right),
         ]
         .into_iter()
-        .filter(|(_, value)| *value < 0.0)
-        .map(|(name, value)| format!("outer.{name} gap must be non-negative, got {value}"))
+        .filter(|(_, value)| !value.is_finite() || *value < 0.0)
+        .map(|(name, value)| {
+            format!("outer.{name} gap must be finite and non-negative, got {value}")
+        })
         .collect()
     }
 }
@@ -2291,8 +2295,10 @@ impl InnerGaps {
     pub fn validate(&self) -> Vec<String> {
         [("horizontal", self.horizontal), ("vertical", self.vertical)]
             .into_iter()
-            .filter(|(_, value)| *value < 0.0)
-            .map(|(name, value)| format!("inner.{name} gap must be non-negative, got {value}"))
+            .filter(|(_, value)| !value.is_finite() || *value < 0.0)
+            .map(|(name, value)| {
+                format!("inner.{name} gap must be finite and non-negative, got {value}")
+            })
             .collect()
     }
 }

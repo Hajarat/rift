@@ -686,7 +686,10 @@ pub(super) fn parameters(
                     let Some(key) = recorded_key(&value) else {
                         report(
                             &error_report,
-                            &Err("Rift cannot send this key. Choose a different shortcut.".into()),
+                            &Err(format!(
+                                "{} cannot send this key. Choose a different shortcut.",
+                                crate::common::PRODUCT_NAME
+                            )),
                         );
                         return;
                     };

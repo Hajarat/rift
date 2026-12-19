@@ -318,12 +318,48 @@ const FLOATING_EDGE_THRESHOLD: f64 = 6.0;
 const FLOATING_MIN_WIDTH: f64 = 200.0;
 const FLOATING_MIN_HEIGHT: f64 = 150.0;
 
+fn is_valid_rect(rect: CGRect) -> bool {
+    rect.origin.x.is_finite()
+        && rect.origin.y.is_finite()
+        && rect.size.width.is_finite()
+        && rect.size.height.is_finite()
+        && rect.size.width >= 0.0
+        && rect.size.height >= 0.0
+        && rect.max().x.is_finite()
+        && rect.max().y.is_finite()
+}
+
+fn clamp_interval_with_min(
+    start: f64,
+    end: f64,
+    bound_start: f64,
+    bound_end: f64,
+    min_span: f64,
+) -> (f64, f64) {
+    let effective_min = min_span.min(bound_end - bound_start);
+    let mut s = start.clamp(bound_start, bound_end);
+    let mut e = end.clamp(s, bound_end);
+    if e - s < effective_min {
+        if s <= bound_start {
+            e = (s + effective_min).min(bound_end);
+        } else if e >= bound_end {
+            s = (e - effective_min).max(bound_start);
+        }
+    }
+    (s, e)
+}
+
 /// The left or right half of `usable`, leaving `inner_horizontal_gap` between the two halves.
 pub(crate) fn half_frame(usable: CGRect, inner_horizontal_gap: f64, side: HalfSide) -> CGRect {
-    let width = ((usable.size.width - inner_horizontal_gap) / 2.0).max(0.0);
+    let gap = if inner_horizontal_gap.is_finite() {
+        inner_horizontal_gap.max(0.0)
+    } else {
+        0.0
+    };
+    let width = ((usable.size.width - gap) / 2.0).max(0.0);
     let x = match side {
         HalfSide::Left => usable.origin.x,
-        HalfSide::Right => usable.origin.x + width + inner_horizontal_gap,
+        HalfSide::Right => usable.origin.x + width + gap,
     };
     CGRect::new(
         CGPoint::new(x, usable.origin.y),
@@ -333,7 +369,9 @@ pub(crate) fn half_frame(usable: CGRect, inner_horizontal_gap: f64, side: HalfSi
 
 /// Whether `frame` already fills `target` within the 4 pt tolerance.
 pub(crate) fn frame_fills_half(frame: CGRect, target: CGRect) -> bool {
-    (frame.origin.x - target.origin.x).abs() <= HALF_TOLERANCE
+    is_valid_rect(frame)
+        && is_valid_rect(target)
+        && (frame.origin.x - target.origin.x).abs() <= HALF_TOLERANCE
         && (frame.origin.y - target.origin.y).abs() <= HALF_TOLERANCE
         && (frame.size.width - target.size.width).abs() <= HALF_TOLERANCE
         && (frame.size.height - target.size.height).abs() <= HALF_TOLERANCE
@@ -345,13 +383,31 @@ pub(crate) fn frame_fills_half(frame: CGRect, target: CGRect) -> bool {
 /// nothing and shrinking moves all four edges inward. The result never leaves `usable` and never
 /// shrinks below 200 × 150.
 pub(crate) fn resize_floating_frame(frame: CGRect, usable: CGRect, grow: bool) -> Option<CGRect> {
+    if !is_valid_rect(frame)
+        || !is_valid_rect(usable)
+        || usable.size.width == 0.0
+        || usable.size.height == 0.0
+    {
+        return None;
+    }
     let (u_left, u_right, u_top, u_bottom) =
         (usable.origin.x, usable.max().x, usable.origin.y, usable.max().y);
-    // Clamp overhanging edges into `usable` so the result never extends past it.
-    let left = frame.origin.x.clamp(u_left, u_right);
-    let right = frame.max().x.clamp(left, u_right);
-    let top = frame.origin.y.clamp(u_top, u_bottom);
-    let bottom = frame.max().y.clamp(top, u_bottom);
+    // Clamp overhanging edges into `usable` while preserving the 200 x 150 minimum whenever
+    // `usable` has room for it.
+    let (left, right) = clamp_interval_with_min(
+        frame.origin.x,
+        frame.max().x,
+        u_left,
+        u_right,
+        FLOATING_MIN_WIDTH,
+    );
+    let (top, bottom) = clamp_interval_with_min(
+        frame.origin.y,
+        frame.max().y,
+        u_top,
+        u_bottom,
+        FLOATING_MIN_HEIGHT,
+    );
 
     let mut on_left = left - u_left <= FLOATING_EDGE_THRESHOLD;
     let mut on_right = u_right - right <= FLOATING_EDGE_THRESHOLD;
@@ -803,10 +859,44 @@ mod tests {
             None
         );
 
-        // Overhanging window is clamped inside the usable area on grow.
-        let overhanging = rect(-40., 100., 400., 300.);
-        let grown = resize_floating_frame(overhanging, usable, true).unwrap();
-        assert_eq!(grown.origin.x, 8.);
-        assert_eq!(grown.max().x, 390.);
+        // Overhanging windows on every side stay inside usable and never fall below 200 x 150.
+        for overhanging in [
+            rect(-100., 100., 250., 300.), // left overhang
+            rect(1350., 100., 250., 300.), // right overhang
+            rect(300., -100., 400., 200.), // top overhang
+            rect(300., 820., 400., 200.),  // bottom overhang
+            rect(-400., 100., 250., 300.), // fully off left
+            rect(2000., 100., 250., 300.), // fully off right
+        ] {
+            for grow in [true, false] {
+                let resized = resize_floating_frame(overhanging, usable, grow)
+                    .expect("overhanging frame should clamp into usable");
+                assert!(resized.origin.x >= usable.origin.x);
+                assert!(resized.origin.y >= usable.origin.y);
+                assert!(resized.max().x <= usable.max().x);
+                assert!(resized.max().y <= usable.max().y);
+                assert!(
+                    resized.size.width >= FLOATING_MIN_WIDTH
+                        && resized.size.height >= FLOATING_MIN_HEIGHT,
+                    "overhanging={overhanging:?} grow={grow} -> {resized:?}"
+                );
+            }
+        }
+
+        // Non-finite or degenerate bounds never panic and return None.
+        for bad_usable in [
+            rect(f64::NAN, 0., 1000., 800.),
+            rect(0., f64::INFINITY, 1000., 800.),
+            rect(0., 0., f64::NAN, 800.),
+            rect(0., 0., -100., 800.),
+            rect(0., 0., 0., 800.),
+        ] {
+            assert_eq!(resize_floating_frame(free, bad_usable, true), None);
+            assert_eq!(resize_floating_frame(free, bad_usable, false), None);
+        }
+        assert_eq!(
+            resize_floating_frame(rect(f64::NAN, 100., 400., 300.), usable, true),
+            None
+        );
     }
 }

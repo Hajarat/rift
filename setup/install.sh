@@ -24,67 +24,104 @@ link() { # link <file in setup/> <where the app looks>
   echo "linked $to"
 }
 
-in_this_repo() {
+points_to_former_target() {
+  # points_to_former_target <link> <relative path under setup/>
   # Keep link bytes out of shell command substitution (it drops trailing newlines).
   # Follow links even at the leaf: the old target itself can already be gone.
-  perl -MErrno=ENOENT -e '
-    my ($root, $link) = @ARGV;
-    my @repo = stat($root) or exit 1;
-    if ($link =~ m{^/}) { chdir "/" or exit 1 }
-    my @parts = split m{/}, $link;
-    my $hops = 0;
-    while (@parts) {
-      my $part = shift @parts;
-      next if $part eq "" || $part eq ".";
-      unless (lstat $part) {
-        # Only a plain missing suffix has a known containing directory.
-        exit 1 unless $! == ENOENT;
-        exit 1 if grep { $_ eq ".." } @parts;
-        last;
+  perl -MCwd=abs_path -MErrno=ENOENT -e '
+    sub resolve_path {
+      my ($path) = @_;
+      if ($path =~ m{^/}) { chdir "/" or return () }
+      my @parts = split m{/}, $path, -1;
+      my @tail;
+      my $hops = 0;
+      while (@parts) {
+        my $part = shift @parts;
+        next if $part eq "" || $part eq ".";
+        if (@tail) {
+          return () if $part eq "..";
+          push @tail, $part;
+          next;
+        }
+        unless (lstat $part) {
+          return () unless $! == ENOENT;
+          return () if $part eq "..";
+          push @tail, $part;
+          next;
+        }
+        if (-l _) {
+          return () if ++$hops > 40;
+          my $to = readlink($part) // return ();
+          if ($to =~ m{^/}) { chdir "/" or return () }
+          unshift @parts, split m{/}, $to, -1;
+        } elsif (-d _) {
+          chdir $part or return ();
+        } else {
+          return () if @parts;
+          push @tail, $part;
+        }
       }
-      if (-l _) {
-        exit 1 if ++$hops > 40;
-        my $to = readlink($part) // exit 1;
-        if ($to =~ m{^/}) { chdir "/" or exit 1 }
-        unshift @parts, split m{/}, $to;
-      } elsif (-d _) {
-        chdir $part or exit 1;
-      } else {
-        exit 1 if @parts;
-      }
+      my $base = abs_path(".") // return ();
+      return ($base, @tail);
     }
-    while (1) {
-      my @dir = stat(".") or exit 1;
-      exit 0 if $dir[0] == $repo[0] && $dir[1] == $repo[1];
-      chdir ".." or exit 1;
-      my @parent = stat(".") or exit 1;
-      exit 1 if $dir[0] == $parent[0] && $dir[1] == $parent[1];
+    my ($setup_dir, $rel, $link) = @ARGV;
+    my $orig = abs_path(".") // exit 1;
+    my @got = resolve_path($link);
+    exit 1 unless @got;
+    chdir $orig or exit 1;
+    my @want = resolve_path("$setup_dir/$rel");
+    exit 1 unless @want;
+    exit 1 unless @got == @want;
+    for my $i (0 .. $#got) {
+      exit 1 unless $got[$i] eq $want[$i];
     }
-  ' -- "$here/.." "$1"
+    exit 0;
+  ' -- "$here" "$2" "$1"
 }
 
-for f in config.toml other-screen.sh; do link "rift/$f" "$HOME/.config/rift/$f"; done
-# Rift draws the border itself now. Remove the old link only if it is ours.
-old="$HOME/.config/borders/bordersrc"
-if [ -L "$old" ] && in_this_repo "$old"; then
-  rm -f "$old"
-  echo "removed old link $old"
-fi
-# Rift handles mouse buttons and overview swipes itself now: remove the old scripts and
-# built helpers only when they belong to this checkout.
-for old in "$HOME/.config/rift/mouse.sh" "$HOME/.hammerspoon/dictation-glow.lua" "$HOME/.hammerspoon/trackpad-swipe.lua"; do
-  if [ -L "$old" ] && in_this_repo "$old"; then
+remove_old_link() { # remove_old_link <installed link> <former relative path under setup/>
+  local old="$1" rel="$2"
+  if [ -L "$old" ] && points_to_former_target "$old" "$rel"; then
     rm -f "$old"
     echo "removed old link $old"
   fi
-done
-for helper in miclevel trackswipe; do
-  old="$HOME/.hammerspoon/$helper"
-  if [ -L "$old/$helper.swift" ] && in_this_repo "$old/$helper.swift"; then
-    rm -f "$old/$helper.swift" "$old/$helper" "$old/$helper.new" "$old/.built-from"
+}
+
+remove_old_helper() { # remove_old_helper <miclevel|trackswipe>
+  local helper="$1"
+  local old="$HOME/.hammerspoon/$helper"
+  local stamp="$old/.built-from"
+  local bin="$old/$helper"
+  if [ -L "$old/$helper.swift" ] && points_to_former_target "$old/$helper.swift" "hammerspoon/$helper/$helper.swift"; then
+    rm -f "$old/$helper.swift"
+    # Remove the compiled binary only when .built-from proves this installer built it
+    # and the binary is a regular file not replaced after the stamp was written.
+    if [ -f "$stamp" ] && [ ! -L "$stamp" ] && grep -Eq '^[0-9a-f]{64}$' "$stamp"; then
+      if [ ! -e "$bin" ] && [ ! -L "$bin" ]; then
+        rm -f "$stamp"
+      elif [ -f "$bin" ] && [ ! -L "$bin" ] && [ ! "$bin" -nt "$stamp" ]; then
+        mkdir -p "$backup/hammerspoon/$helper"
+        cp -p "$bin" "$backup/hammerspoon/$helper/$helper"
+        rm -f "$bin" "$stamp"
+        if [ -f "$old/$helper.new" ] && [ ! -L "$old/$helper.new" ]; then
+          rm -f "$old/$helper.new"
+        fi
+      fi
+    fi
     rmdir "$old" 2>/dev/null || true
     echo "removed old helper $old"
   fi
+}
+
+for f in config.toml other-screen.sh; do link "rift/$f" "$HOME/.config/rift/$f"; done
+# Rift draws the border, dictation glow, mouse buttons and overview swipes itself now.
+# Remove each old link and built helper only when it belongs to this exact checkout.
+remove_old_link "$HOME/.config/borders/bordersrc" "borders/bordersrc"
+remove_old_link "$HOME/.config/rift/mouse.sh" "rift/mouse.sh"
+remove_old_link "$HOME/.hammerspoon/dictation-glow.lua" "hammerspoon/dictation-glow.lua"
+remove_old_link "$HOME/.hammerspoon/trackpad-swipe.lua" "hammerspoon/trackpad-swipe.lua"
+for helper in miclevel trackswipe; do
+  remove_old_helper "$helper"
 done
 for f in "$here"/hammerspoon/*.lua; do link "hammerspoon/${f##*/}" "$HOME/.hammerspoon/${f##*/}"; done
 

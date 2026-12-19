@@ -108,13 +108,16 @@ check script-symlink link "$fixture/elsewhere/setup/run"
 ln -s "$setup/missing/../bordersrc" "$rc"
 check ambiguous-parent link
 
+valid_stamp="0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
 # The old dictation glow: its links and built mic helper go only when they are this checkout's.
 glow="$HOME/.hammerspoon/dictation-glow.lua"
 mic="$HOME/.hammerspoon/miclevel"
 mkdir -p "$mic"
 ln -s "$setup/hammerspoon/dictation-glow.lua" "$glow"
 ln -s "$setup/hammerspoon/miclevel/miclevel.swift" "$mic/miclevel.swift"
-touch "$mic/miclevel" "$mic/.built-from"
+touch "$mic/miclevel"
+printf '%s\n' "$valid_stamp" > "$mic/.built-from"
 ln -s "$other" "$rc"
 check old-glow-removed link "$installer"
 if [ -e "$glow" ] || [ -L "$glow" ] || [ -e "$mic" ]; then
@@ -140,7 +143,8 @@ mkdir -p "$trackswipe"
 ln -s "$setup/rift/mouse.sh" "$mouse"
 ln -s "$setup/hammerspoon/trackpad-swipe.lua" "$swipe"
 ln -s "$setup/hammerspoon/trackswipe/trackswipe.swift" "$trackswipe/trackswipe.swift"
-touch "$trackswipe/trackswipe" "$trackswipe/.built-from"
+touch "$trackswipe/trackswipe"
+printf '%s\n' "$valid_stamp" > "$trackswipe/.built-from"
 ln -s "$other" "$rc"
 check old-input-helpers-removed link "$installer"
 if [ -e "$mouse" ] || [ -L "$mouse" ] || [ -e "$swipe" ] || [ -L "$swipe" ] || [ -e "$trackswipe" ]; then
@@ -158,6 +162,80 @@ if [ ! -L "$mouse" ] || [ ! -L "$swipe" ] || [ ! -f "$trackswipe/trackswipe" ]; 
   echo "unrelated-input-helpers-kept: a file that is not this checkout's was removed" >&2
   failed=1
 fi
+rm -rf "$glow" "$mic" "$mouse" "$swipe" "$trackswipe"
+
+# A nested setup inside this checkout (e.g. .worktrees/other/setup) is not this setup.
+nested="$fixture/checkout/.worktrees/other/setup"
+mkdir -p "$nested/rift" "$nested/borders" "$nested/hammerspoon/miclevel" "$nested/hammerspoon/trackswipe"
+touch "$nested/borders/bordersrc" "$nested/rift/mouse.sh" "$nested/hammerspoon/dictation-glow.lua" \
+  "$nested/hammerspoon/trackpad-swipe.lua" "$nested/hammerspoon/miclevel/miclevel.swift" \
+  "$nested/hammerspoon/trackswipe/trackswipe.swift"
+mkdir -p "$mic" "$trackswipe"
+ln -s "$nested/borders/bordersrc" "$rc"
+ln -s "$nested/rift/mouse.sh" "$mouse"
+ln -s "$nested/hammerspoon/dictation-glow.lua" "$glow"
+ln -s "$nested/hammerspoon/trackpad-swipe.lua" "$swipe"
+ln -s "$nested/hammerspoon/miclevel/miclevel.swift" "$mic/miclevel.swift"
+touch "$mic/miclevel"
+printf '%s\n' "$valid_stamp" > "$mic/.built-from"
+ln -s "$nested/hammerspoon/trackswipe/trackswipe.swift" "$trackswipe/trackswipe.swift"
+touch "$trackswipe/trackswipe"
+printf '%s\n' "$valid_stamp" > "$trackswipe/.built-from"
+check nested-worktree-setup-kept link "$installer"
+for kept in "$mouse" "$glow" "$swipe" "$mic/miclevel.swift" "$mic/miclevel" "$mic/.built-from" \
+  "$trackswipe/trackswipe.swift" "$trackswipe/trackswipe" "$trackswipe/.built-from"; do
+  if [ ! -e "$kept" ] && [ ! -L "$kept" ]; then
+    echo "nested-worktree-setup-kept: deleted $kept from nested setup" >&2
+    failed=1
+  fi
+done
+rm -rf "$glow" "$mic" "$mouse" "$swipe" "$trackswipe"
+
+# Replaced helper binaries (symlink, regular file without .built-from, or newer regular file)
+# must survive when the old .swift link is cleaned up, for both miclevel and trackswipe.
+custom_bin="$fixture/elsewhere/custom-helper"
+printf 'custom helper\n' > "$custom_bin"
+chmod +x "$custom_bin"
+for helper in miclevel trackswipe; do
+  hdir="$HOME/.hammerspoon/$helper"
+  # 1. Symlink replacement without .built-from
+  mkdir -p "$hdir"
+  ln -s "$setup/hammerspoon/$helper/$helper.swift" "$hdir/$helper.swift"
+  ln -s "$custom_bin" "$hdir/$helper"
+  ln -s "$other" "$rc"
+  check "replaced-symlink-$helper-kept" link "$installer"
+  if [ -L "$hdir/$helper.swift" ] || [ ! -L "$hdir/$helper" ] || [ ! "$hdir/$helper" -ef "$custom_bin" ]; then
+    echo "replaced-symlink-$helper-kept: custom symlink lost or swift link left behind" >&2
+    failed=1
+  fi
+  rm -rf "$hdir"
+
+  # 2. Regular file replacement without .built-from
+  mkdir -p "$hdir"
+  ln -s "$setup/hammerspoon/$helper/$helper.swift" "$hdir/$helper.swift"
+  cp "$custom_bin" "$hdir/$helper"
+  ln -s "$other" "$rc"
+  check "replaced-regular-no-stamp-$helper-kept" link "$installer"
+  if [ -L "$hdir/$helper.swift" ] || [ ! -f "$hdir/$helper" ]; then
+    echo "replaced-regular-no-stamp-$helper-kept: custom binary lost or swift link left behind" >&2
+    failed=1
+  fi
+  rm -rf "$hdir"
+
+  # 3. Regular file replacement newer than .built-from
+  mkdir -p "$hdir"
+  ln -s "$setup/hammerspoon/$helper/$helper.swift" "$hdir/$helper.swift"
+  printf '%s\n' "$valid_stamp" > "$hdir/.built-from"
+  touch -t 202001010000 "$hdir/.built-from"
+  cp "$custom_bin" "$hdir/$helper"
+  ln -s "$other" "$rc"
+  check "replaced-newer-$helper-kept" link "$installer"
+  if [ -L "$hdir/$helper.swift" ] || [ ! -f "$hdir/$helper" ]; then
+    echo "replaced-newer-$helper-kept: newer custom binary lost or swift link left behind" >&2
+    failed=1
+  fi
+  rm -rf "$hdir"
+done
 
 # The installer must not mistake a different config link for the current one either.
 config="$HOME/.config/rift/config.toml"

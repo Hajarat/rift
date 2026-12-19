@@ -13614,6 +13614,81 @@ fn floating_frames_follow_same_desktop_display_geometry_through_undock_and_redoc
 }
 
 #[test]
+fn same_screen_floating_half_and_resize_replace_retained_redock_geometry() {
+    for edit in [
+        LayoutCommand::ResizeWindowShrink(crate::layout_engine::ResizeOrientation::Horizontal),
+        LayoutCommand::MoveNode(Direction::Left),
+    ] {
+        let (mut apps, mut reactor, a, b) = two_displays(shared_settings());
+        let window = WindowId::new(1, 1);
+        set_test_layout(&mut reactor, None);
+        apps.simulate_until_quiet(&mut reactor);
+        let workspace = reactor.windows.workspace_for_window(window).unwrap();
+        let original = CGRect::new(CGPoint::new(50., 120.), CGSize::new(950., 400.));
+        reactor.layout_manager.layout_engine.prepare_window_placement(
+            &mut reactor.windows,
+            window,
+            original,
+        );
+        apps.windows.get_mut(&window).unwrap().frame = original;
+
+        let laptop = CGRect::new(CGPoint::new(0., 0.), CGSize::new(700., 600.));
+        let transition = |reactor: &mut Reactor, apps: &mut Apps, frame: CGRect| {
+            reactor.handle_event(space_state_event_with(vec![], vec![], |s| {
+                s.display_set_changed = true;
+                s.membership_complete = true;
+            }));
+            let (frames, spaces) = if frame == laptop {
+                (vec![frame], vec![Some(a)])
+            } else {
+                (vec![frame, shared_right()], vec![Some(a), Some(b)])
+            };
+            reactor.handle_event(space_state_event_with(frames, spaces, |s| {
+                s.display_set_changed = true;
+                s.should_force_refresh_layout = true;
+                s.membership_complete = true;
+                s.active_window_spaces.insert(WindowServerId::new(10_001), a);
+            }));
+            apps.simulate_until_quiet(reactor);
+        };
+
+        // Undock to smaller laptop screen: 950 x 400 fits to 700 x 400.
+        transition(&mut reactor, &mut apps, laptop);
+        assert_eq!(
+            reactor
+                .layout_manager
+                .layout_engine
+                .get_floating_position(workspace, window)
+                .unwrap()
+                .size,
+            CGSize::new(700., 400.)
+        );
+
+        // User edits the window on the laptop screen (shrink or half placement).
+        reactor.handle_test_layout_command(edit.clone());
+        apps.simulate_until_quiet(&mut reactor);
+        let edited = reactor
+            .layout_manager
+            .layout_engine
+            .get_floating_position(workspace, window)
+            .unwrap();
+        assert_ne!(edited.size, CGSize::new(700., 400.), "{edit:?}");
+
+        // Redock to the larger desk display: the user's edited size must be kept, not reverted to 950 x 400.
+        transition(&mut reactor, &mut apps, shared_left());
+        let after_redock = reactor
+            .layout_manager
+            .layout_engine
+            .get_floating_position(workspace, window)
+            .unwrap();
+        assert_eq!(
+            after_redock.size, edited.size,
+            "{edit:?}: reverted to pre-edit redock size"
+        );
+    }
+}
+
+#[test]
 fn floating_display_transfer_round_trip_preserves_user_geometry() {
     for (mode, single_window) in [
         (Some(LayoutMode::Bsp), false),

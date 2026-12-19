@@ -69,10 +69,14 @@ fn tile(view: &NSView, title: &str) -> Option<Retained<NSButton>> {
 }
 
 /// Choose `index` in a native popup as a click would.
+fn send_action(control: &NSControl) {
+    // SAFETY: Sending a control's configured action to its target on the main thread in tests.
+    assert!(unsafe { control.sendAction_to(control.action(), control.target().as_deref()) });
+}
+
 fn choose(popup: &NSPopUpButton, index: isize) {
     popup.selectItemAtIndex(index);
-    let control: &NSControl = popup;
-    assert!(unsafe { control.sendAction_to(control.action(), control.target().as_deref()) });
+    send_action(popup);
 }
 
 fn root_window(settings: &Settings) -> Retained<NSView> {
@@ -2073,6 +2077,57 @@ fn interface_controls(
             "Mouse & Trackpad page missing expected text: {expected}"
         );
     }
+
+    // Mouse button Run command draft: partial text submits nothing; committing submits once.
+    let click_popup = named::<NSPopUpButton>(&root, "Click").unwrap();
+    let run_cmd_idx =
+        click_popup.indexOfItemWithTitle(&objc2_foundation::NSString::from_str("Run command"));
+    assert!(run_cmd_idx > 0, "Run command must be in the mouse button picker");
+    choose(&click_popup, run_cmd_idx);
+    assert!(
+        pending.try_recv().is_err(),
+        "choosing incomplete Run command must not submit an edit"
+    );
+    let param_field = named::<objc2_app_kit::NSTextField>(&root, "Parameter").unwrap();
+    change_text(&param_field, "e");
+    assert!(
+        pending.try_recv().is_err(),
+        "partial command typing must not submit an edit"
+    );
+    param_field.setStringValue(&objc2_foundation::NSString::from_str("echo ok"));
+    send_action(&param_field);
+    commit(&mut source, pending);
+    assert_eq!(
+        source.mouse_buttons.get("middle").and_then(|b| b.click.clone()),
+        Some(crate::actor::wm_controller::WmCommand::Wm(
+            crate::actor::wm_controller::WmCmd::Exec(crate::actor::wm_controller::ExecCmd::String(
+                "echo ok".into()
+            ),),
+        ))
+    );
+
+    // Updating a modifier combination refreshes an unchanged button4 press_keys parameter control.
+    source.modifier_combinations.insert("combo".into(), "Meta".into());
+    source
+        .mouse_buttons
+        .insert("button4".into(), crate::common::config::MouseButtonBinding {
+            click: Some(crate::actor::wm_controller::WmCommand::Wm(
+                crate::actor::wm_controller::WmCmd::PressKeys("combo + Space".into()),
+            )),
+            drag_left: None,
+            drag_right: None,
+        });
+    settings.synchronize(source.clone());
+    let mut before_texts = Vec::new();
+    collect_texts(&root, &mut before_texts);
+    source.modifier_combinations.insert("combo".into(), "Ctrl".into());
+    settings.synchronize(source.clone());
+    let mut after_texts = Vec::new();
+    collect_texts(&root, &mut after_texts);
+    assert_ne!(
+        before_texts, after_texts,
+        "changing modifier_combinations must rebuild unchanged press_keys mouse button recorder"
+    );
 
     settings.synchronize(original);
     settings.router.navigate(Category::General);

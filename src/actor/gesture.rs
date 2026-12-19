@@ -159,11 +159,14 @@ impl OverviewScrollBlock {
     /// Sideways swipe took over: stop overview scroll blocking without starting the lift timer.
     fn cancel(&mut self, device_id: u64) { self.blocking_devices.remove(&device_id); }
 
-    /// All fingers lifted (or device disconnected): start the settle/momentum window once no
-    /// blocking device remains down.
+    /// All fingers lifted (or device disconnected): record the lift time so a qualifying
+    /// settle/momentum window survives even if another overlapping device later cancels sideways.
     fn end(&mut self, device_id: u64, now: Instant) {
-        if self.blocking_devices.remove(&device_id) && self.blocking_devices.is_empty() {
-            self.lifted_at = Some(now);
+        if self.blocking_devices.remove(&device_id) {
+            self.lifted_at = Some(match self.lifted_at {
+                Some(prev) => prev.max(now),
+                None => now,
+            });
         }
     }
 
@@ -1731,5 +1734,34 @@ mod tests {
             rx.try_recv().unwrap().1,
             Event::Gesture(Lifecycle::Overview { open: false })
         ));
+    }
+
+    #[test]
+    fn overview_swipe_keeps_scroll_block_when_overlapping_device_cancels() {
+        let now = Instant::now();
+        for overlap in [false, true] {
+            let mut block = OverviewScrollBlock::default();
+            block.begin(1);
+            if overlap {
+                block.begin(2);
+            }
+            block.end(1, now);
+            assert!(block.should_block(now, false));
+            if overlap {
+                block.cancel(2);
+            }
+            assert!(
+                block.should_block(now + Duration::from_millis(10), false),
+                "overlap={overlap}: settle window must survive cancelling another pad"
+            );
+            assert!(
+                block.should_block(now + Duration::from_millis(400), true),
+                "overlap={overlap}: momentum window must survive cancelling another pad"
+            );
+            assert!(
+                !block.should_block(now + Duration::from_millis(1500), true),
+                "overlap={overlap}: momentum window must expire at 1500 ms"
+            );
+        }
     }
 }
