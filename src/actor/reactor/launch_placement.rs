@@ -66,13 +66,9 @@ impl Launches {
         display: String,
         now: Instant,
     ) {
+        self.drop_old(now);
         self.0.retain(|launch| {
-            // One that ran out stays while its start can still be reported, which must not
-            // give it new time.
-            let unreported = launch.signal != Signal::Started
-                && now.saturating_duration_since(launch.since) <= STALLED_START;
-            (unreported || launch.is_current(now))
-                && !(pid.is_some() && launch.pid == pid)
+            !(pid.is_some() && launch.pid == pid)
                 && !(bundle_id.is_some() && launch.bundle_id == bundle_id)
         });
         self.0.push(Launch {
@@ -85,10 +81,21 @@ impl Launches {
         });
     }
 
+    /// One that ran out stays while its start can still be reported, which must not give it new
+    /// time.
+    fn drop_old(&mut self, now: Instant) {
+        self.0.retain(|launch| {
+            let unreported = launch.signal != Signal::Started
+                && now.saturating_duration_since(launch.since) <= STALLED_START;
+            unreported || launch.is_current(now)
+        });
+    }
+
     /// Gives an announcement made before the process existed to that process. It is the earliest
     /// signal of a start, so it takes the place of an activation seen since, unless only the
     /// activation still has time.
     fn identify(&mut self, pid: pid_t, bundle_id: Option<&str>, now: Instant) {
+        self.drop_old(now);
         let Some(at) = self.0.iter().position(|launch| {
             launch.pid.is_none() && bundle_id.is_some() && launch.bundle_id.as_deref() == bundle_id
         }) else {
