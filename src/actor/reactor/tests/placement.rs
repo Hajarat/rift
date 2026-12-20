@@ -1791,11 +1791,350 @@ fn launch_tracking_matches_executable_event_order_model() {
             Step::OpenWindow(p1, 1),
         ],
     ));
+    // Carbon start arriving after the second instance's own 15 s activation expired still
+    // supersedes an earlier instance's activation without renewing the expired deadline.
+    for second_bundle in [BUNDLE, other] {
+        for delay_ms in [1_000, 3_000] {
+            for known in [true, false] {
+                scenarios.push((
+                    "carbon-across-expiry",
+                    vec![(p1, BUNDLE), (p2, second_bundle)],
+                    vec![
+                        Step::Identify(p1, BUNDLE),
+                        Step::Activate(p2, Disp::B),
+                        Step::AgeMs(13_000),
+                        Step::Activate(p1, Disp::A),
+                        Step::AgeMs(delay_ms),
+                        Step::Carbon(p2, known.then_some(second_bundle), Disp::A),
+                        Step::Identify(p2, second_bundle),
+                        Step::OpenWindow(p1, 1),
+                        Step::OpenWindow(p2, 1),
+                    ],
+                ));
+            }
+        }
+    }
+    // Superseded-PID control across expiry: once a third same-bundle start supersedes p2,
+    // p2's later Carbon report must not wipe p1's newer activation.
+    for known in [true, false] {
+        for exit_middle in [true, false] {
+            let mut s = vec![
+                Step::Identify(p1, BUNDLE),
+                Step::Activate(p2, Disp::B),
+                Step::AgeMs(5_000),
+                Step::Carbon(p3, Some(BUNDLE), Disp::B),
+                Step::Identify(p3, BUNDLE),
+            ];
+            if exit_middle {
+                s.push(Step::Exit(p3));
+            }
+            s.extend([
+                Step::AgeMs(8_000),
+                Step::Activate(p1, Disp::A),
+                Step::AgeMs(3_000),
+                Step::Carbon(p2, known.then_some(BUNDLE), Disp::A),
+                Step::Identify(p2, BUNDLE),
+                Step::OpenWindow(p1, 1),
+                Step::OpenWindow(p2, 1),
+            ]);
+            scenarios.push((
+                "superseded-pid-carbon-across-expiry",
+                vec![(p1, BUNDLE), (p2, BUNDLE), (p3, BUNDLE)],
+                s,
+            ));
+        }
+    }
+    // Confirming Carbon after an earlier WillLaunch across 16 s expiry preserves p1's newer claim.
+    scenarios.push((
+        "confirming-carbon-after-will-launch-across-expiry",
+        vec![(p1, BUNDLE), (p2, BUNDLE)],
+        vec![
+            Step::Identify(p1, BUNDLE),
+            Step::WillLaunchPid(p2, Some(BUNDLE), Disp::B),
+            Step::AgeMs(13_000),
+            Step::Activate(p1, Disp::A),
+            Step::AgeMs(3_000),
+            Step::Carbon(p2, Some(BUNDLE), Disp::A),
+            Step::Identify(p2, BUNDLE),
+            Step::OpenWindow(p1, 1),
+            Step::OpenWindow(p2, 1),
+        ],
+    ));
+    // Continuous 10 s activation across the 120 s checkpoint horizon preserves exact parity and
+    // Finder exclusion on delayed identification.
+    for cycles in [29u64, 30, 31, 32] {
+        for start_on_a in [true, false] {
+            for bundle in [BUNDLE, finder] {
+                let mut s = Vec::new();
+                for i in 1..=cycles {
+                    s.push(Step::AgeMs(10_000));
+                    let on_a = (i % 2 == 1) == start_on_a;
+                    s.push(Step::Activate(p2, if on_a { Disp::A } else { Disp::B }));
+                }
+                s.push(Step::Identify(p2, bundle));
+                s.push(Step::OpenWindow(p2, 1));
+                scenarios.push(("continuous-helper-cadence-delayed-id", vec![(p2, bundle)], s));
+            }
+        }
+    }
 
     for (i, (label, bundles, steps)) in scenarios.iter().enumerate() {
         let expected = run_oracle(steps, bundles);
         let actual = run_reactor(steps);
         assert_eq!(actual, expected, "scenario #{i} ({label}) diverged from oracle");
+    }
+}
+
+#[test]
+fn carbon_start_across_expiry_replaces_earlier_claim_without_renewing_expired_deadline() {
+    let next: pid_t = 99;
+    let third: pid_t = 55;
+    let gc_pid: pid_t = 77;
+    // 1. Replacement separated from move eligibility across the 15 s deadline:
+    //    p2 activates on B at 0 s, p1 activates on A at 13 s, p2 gets its first Carbon at 14 s or
+    //    16 s (both immediate and delayed bundle identity). Same-bundle Carbon always replaces p1
+    //    without renewing p2's expired 0 s deadline; different-bundle controls leave p1 on A.
+    for other_bundle in [BUNDLE, "org.example.other"] {
+        for delay_ms in [1_000, 3_000] {
+            for known in [true, false] {
+                let (mut apps, mut reactor, a, b) = displays();
+                attach_pid(APP, Some(BUNDLE), &mut apps, &mut reactor, vec![]);
+                reactor.space_state.command_space = Some(b);
+                reactor.handle_event(Event::ApplicationGloballyActivated(next));
+                reactor.launches.age(Duration::from_secs(13));
+                reactor.space_state.command_space = Some(a);
+                reactor.handle_event(Event::ApplicationGloballyActivated(APP));
+                reactor.launches.age(Duration::from_millis(delay_ms));
+                reactor.handle_event(Event::ApplicationStarted {
+                    pid: next,
+                    bundle_id: known.then(|| other_bundle.into()),
+                });
+                attach_pid(next, Some(other_bundle), &mut apps, &mut reactor, vec![]);
+
+                let w1 = open(&mut reactor, 1, window(1200.));
+                let superseded = other_bundle == BUNDLE;
+                assert_eq!(
+                    shown_on(&reactor, w1),
+                    Some(if superseded { b } else { a }),
+                    "p1 move: other={other_bundle} delay={delay_ms} known={known}"
+                );
+                assert_eq!(
+                    reactor.focus.pending().is_some_and(|intent| intent.window == w1),
+                    !superseded,
+                    "p1 follow: other={other_bundle} delay={delay_ms} known={known}"
+                );
+
+                // Verify p2's own original 0 s deadline was not renewed by the 16 s Carbon start.
+                let w2 = WindowId::new(next, 1);
+                reactor.handle_event(Event::WindowCreated(w2, window(1200.), None, None));
+                assert_eq!(
+                    shown_on(&reactor, w2),
+                    Some(b),
+                    "p2 stays on B: other={other_bundle} delay={delay_ms} known={known}"
+                );
+            }
+        }
+    }
+
+    // 2. Superseded-PID control across expiry: if a third instance of the same bundle starts
+    //    between p2's activation and p1's activation (with or without exiting, and with or without
+    //    an intervening gc), p2's later Carbon report must not wipe p1's claim on A.
+    for known in [true, false] {
+        for exit_third in [true, false] {
+            for intervening_gc in [true, false] {
+                let (mut apps, mut reactor, a, b) = displays();
+                attach_pid(APP, Some(BUNDLE), &mut apps, &mut reactor, vec![]);
+                reactor.space_state.command_space = Some(b);
+                reactor.handle_event(Event::ApplicationGloballyActivated(next));
+                if known {
+                    reactor.launches.identify(next, Some(BUNDLE), Instant::now());
+                }
+                reactor.launches.age(Duration::from_secs(5));
+                reactor.handle_event(Event::ApplicationStarted {
+                    pid: third,
+                    bundle_id: Some(BUNDLE.into()),
+                });
+                attach_pid(third, Some(BUNDLE), &mut apps, &mut reactor, vec![]);
+                if exit_third {
+                    reactor.handle_event(Event::ApplicationThreadTerminated(third));
+                }
+                reactor.launches.age(Duration::from_secs(8));
+                reactor.space_state.command_space = Some(a);
+                reactor.handle_event(Event::ApplicationGloballyActivated(APP));
+                if intervening_gc {
+                    reactor.launches.age(Duration::from_secs(2));
+                    reactor.handle_event(Event::ApplicationStarted {
+                        pid: gc_pid,
+                        bundle_id: Some("org.example.unrelated".into()),
+                    });
+                    reactor.launches.age(Duration::from_secs(1));
+                } else {
+                    reactor.launches.age(Duration::from_secs(3));
+                }
+                reactor.handle_event(Event::ApplicationStarted {
+                    pid: next,
+                    bundle_id: known.then(|| BUNDLE.into()),
+                });
+                attach_pid(next, Some(BUNDLE), &mut apps, &mut reactor, vec![]);
+
+                let w1 = open(&mut reactor, 1, window(1200.));
+                assert_eq!(
+                    shown_on(&reactor, w1),
+                    Some(a),
+                    "superseded p2 must not wipe p1: known={known} exit={exit_third} gc={intervening_gc}"
+                );
+                assert_eq!(
+                    reactor.focus.pending().map(|intent| (intent.window, intent.space)),
+                    Some((w1, Some(a))),
+                    "p1 follows: known={known} exit={exit_third} gc={intervening_gc}"
+                );
+            }
+        }
+    }
+
+    // 3. Confirming-Carbon control across 16 s expiry: when p2 already started via WillLaunch
+    //    before p1 activates on A, p2's late Carbon report must not wipe p1's newer activation.
+    {
+        let (mut apps, mut reactor, a, b) = displays();
+        attach_pid(APP, Some(BUNDLE), &mut apps, &mut reactor, vec![]);
+        reactor.space_state.command_space = Some(b);
+        reactor.handle_event(Event::ApplicationStarting {
+            pid: Some(next),
+            bundle_id: Some(BUNDLE.into()),
+        });
+        reactor.launches.age(Duration::from_secs(13));
+        reactor.space_state.command_space = Some(a);
+        reactor.handle_event(Event::ApplicationGloballyActivated(APP));
+        reactor.launches.age(Duration::from_secs(3));
+        reactor.handle_event(Event::ApplicationStarted {
+            pid: next,
+            bundle_id: Some(BUNDLE.into()),
+        });
+        attach_pid(next, Some(BUNDLE), &mut apps, &mut reactor, vec![]);
+
+        let w1 = open(&mut reactor, 1, window(1200.));
+        assert_eq!(shown_on(&reactor, w1), Some(a));
+        assert_eq!(
+            reactor.focus.pending().map(|intent| (intent.window, intent.space)),
+            Some((w1, Some(a)))
+        );
+    }
+}
+
+#[test]
+fn retained_history_stays_bounded_under_continuous_helper_cadence() {
+    // 1. ENG-07 contract check: continuous helper activation on both sides of FIRST_WINDOW
+    //    (30 s, 10 s, and 5 s cadences), alternating with a windowed app, with and without
+    //    minute-interval app churn, keeps retained events, bundles, summaries, tombstones, and
+    //    Superseded marks flat past the 120 s horizon and collapses after an idle gap.
+    let helper: pid_t = 9999;
+    let windowed: pid_t = 55;
+    for (seconds, warm_cycle, end_cycle) in [(30u64, 30, 90), (10, 30, 90), (5, 48, 120)] {
+        for churn in [false, true] {
+            let (mut apps, mut reactor, _a, b) = displays();
+            reactor.space_state.command_space = Some(b);
+            attach_pid(
+                windowed,
+                Some("org.example.windowed"),
+                &mut apps,
+                &mut reactor,
+                vec![window(1200.)],
+            );
+            let mut warm = None;
+            let mut warm_marks = None;
+            for i in 1..=end_cycle {
+                reactor.launches.age(Duration::from_secs(seconds));
+                reactor.handle_event(Event::ApplicationGloballyActivated(windowed));
+                reactor.handle_event(Event::ApplicationGloballyActivated(helper));
+                if churn && (i * seconds).is_multiple_of(60) {
+                    let p: pid_t = 3000 + i as pid_t;
+                    reactor.handle_event(Event::ApplicationStarted {
+                        pid: p,
+                        bundle_id: Some(BUNDLE.into()),
+                    });
+                    reactor.launches.identify(p, Some(BUNDLE), Instant::now());
+                    reactor.handle_event(Event::ApplicationThreadTerminated(p));
+                }
+                if i == warm_cycle {
+                    warm = Some(reactor.launches.history_counts());
+                    warm_marks = Some(reactor.launches.superseded_mark_count());
+                }
+            }
+            let end = reactor.launches.history_counts();
+            let end_marks = reactor.launches.superseded_mark_count();
+            assert_eq!(
+                Some(end),
+                warm,
+                "history grew under continuous cadence: seconds={seconds} churn={churn} warm={warm:?} end={end:?}"
+            );
+            assert_eq!(
+                Some(end_marks),
+                warm_marks,
+                "Superseded marks grew: seconds={seconds} churn={churn} warm={warm_marks:?} end={end_marks:?}"
+            );
+            assert_eq!(
+                end_marks, 0,
+                "expired Superseded marks should fold past 120 s: seconds={seconds} churn={churn}"
+            );
+
+            // After a 130 s idle gap and a new report, only the new report and helper summary remain.
+            reactor.launches.age(Duration::from_secs(130));
+            reactor.handle_event(Event::ApplicationStarted { pid: 8888, bundle_id: None });
+            assert_eq!(
+                reactor.launches.history_counts(),
+                (1, 0, 1, 0),
+                "backlog must collapse after idle gap: seconds={seconds} churn={churn}"
+            );
+        }
+    }
+
+    // 2. Unbound bundle-only announcement at t = 0 cannot pin continuous 10 s helper history
+    //    past the bounded horizon.
+    {
+        let (_apps, mut reactor, a, b) = displays();
+        reactor.space_state.command_space = Some(a);
+        announce(&mut reactor);
+        reactor.space_state.command_space = Some(b);
+        let mut warm = None;
+        for i in 1..=90 {
+            reactor.launches.age(Duration::from_secs(10));
+            reactor.handle_event(Event::ApplicationGloballyActivated(helper));
+            if i == 30 {
+                warm = Some(reactor.launches.history_counts());
+            }
+        }
+        assert_eq!(Some(reactor.launches.history_counts()), warm);
+    }
+
+    // 3. Delayed identification after continuous 10 s activation across the 120 s checkpoint
+    //    horizon preserves move, focus-follow, suppression parity (both polarities), and Finder
+    //    exclusion.
+    for cycles in [29u64, 30, 31, 32] {
+        for start_on_a in [true, false] {
+            for bundle in [BUNDLE, "com.apple.finder"] {
+                let (mut apps, mut reactor, a, b) = displays();
+                for i in 1..=cycles {
+                    reactor.launches.age(Duration::from_secs(10));
+                    let on_a = (i % 2 == 1) == start_on_a;
+                    reactor.space_state.command_space = Some(if on_a { a } else { b });
+                    reactor.handle_event(Event::ApplicationGloballyActivated(helper));
+                }
+                attach_pid(helper, Some(bundle), &mut apps, &mut reactor, vec![]);
+                let w = WindowId::new(helper, 1);
+                reactor.handle_event(Event::WindowCreated(w, window(1200.), None, None));
+                let moves_to_a = bundle != "com.apple.finder" && start_on_a;
+                assert_eq!(
+                    shown_on(&reactor, w),
+                    Some(if moves_to_a { a } else { b }),
+                    "delayed-id move: cycles={cycles} start_on_a={start_on_a} bundle={bundle}"
+                );
+                assert_eq!(
+                    reactor.focus.pending().is_some_and(|intent| intent.window == w),
+                    moves_to_a,
+                    "delayed-id follow: cycles={cycles} start_on_a={start_on_a} bundle={bundle}"
+                );
+            }
+        }
     }
 }
 

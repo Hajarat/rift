@@ -129,6 +129,7 @@ struct EvalProc {
     last_report_seq: Option<u64>,
     started: bool,
     seen_only: bool,
+    claim_seq: Option<u64>,
     window: Option<Window>,
 }
 
@@ -190,15 +191,23 @@ impl Launches {
         bundles: &HashMap<pid_t, String>,
         exclude_pid: Option<pid_t>,
         bundle: &str,
+        at_seq: u64,
     ) {
         for (&pid, proc_state) in procs.iter_mut() {
             if Some(pid) != exclude_pid && bundles.get(&pid).map(String::as_str) == Some(bundle) {
-                proc_state.window = None;
+                if proc_state.window.as_ref().is_some_and(|w| w.seq < at_seq) {
+                    proc_state.window = None;
+                }
+                if proc_state.claim_seq.is_some_and(|c| c < at_seq) {
+                    proc_state.claim_seq = None;
+                }
             }
         }
     }
 
-    fn evaluate(&self) -> Evaluated {
+    fn evaluate(&self) -> Evaluated { self.evaluate_until(self.events.len()) }
+
+    fn evaluate_until(&self, limit: usize) -> Evaluated {
         // Pass 1: correlate bundle-only `Announced` events to their owning PIDs.
         let mut pending_unbound: HashMap<&str, (u64, Instant)> = HashMap::new();
         let mut bound_announcements: HashMap<u64, pid_t> = HashMap::new();
@@ -275,6 +284,9 @@ impl Launches {
                             has_started.insert(*pid);
                         }
                     }
+                    if is_report {
+                        has_started.insert(*pid);
+                    }
                 }
                 EventKind::Activated { pid, .. } => {
                     seen_seq.entry(*pid).or_insert(seq);
@@ -302,19 +314,19 @@ impl Launches {
             .map(|(&pid, p)| (pid, p.clone()))
             .collect();
         let mut supersedes: HashMap<u64, (String, bool)> = HashMap::new();
-        for event in &self.events {
+        for event in &self.events[..limit] {
             let (seq, at) = (event.seq, event.at);
             match &event.kind {
                 EventKind::Superseded { bundle_id, clears_unbound } => {
                     supersedes.insert(seq, (bundle_id.clone(), *clears_unbound));
-                    Self::supersede(&mut procs, &self.bundles, None, bundle_id);
+                    Self::supersede(&mut procs, &self.bundles, None, bundle_id, seq);
                 }
                 EventKind::Announced { pid, bundle_id, display } => {
                     let owner = pid.or_else(|| bound_announcements.get(&seq).copied());
                     let bundle = self.resolved_bundle(owner, bundle_id.as_deref());
                     if let Some(b) = bundle {
                         supersedes.insert(seq, (b.to_owned(), true));
-                        Self::supersede(&mut procs, &self.bundles, owner, b);
+                        Self::supersede(&mut procs, &self.bundles, owner, b, seq);
                     }
                     if let Some(p) = owner {
                         let entry = procs.entry(p).or_insert(EvalProc {
@@ -322,9 +334,11 @@ impl Launches {
                             last_report_seq: None,
                             started: true,
                             seen_only: false,
+                            claim_seq: None,
                             window: None,
                         });
                         entry.started = true;
+                        entry.claim_seq = None;
                         entry.last_report_seq = None;
                         entry.window = Some(Window::new(display.clone(), at, seq, false));
                     }
@@ -333,19 +347,19 @@ impl Launches {
                     let bundle = self.resolved_bundle(Some(*pid), bundle_id.as_deref());
                     if let Some(proc_state) = procs.get_mut(pid) {
                         let was_started = proc_state.started;
-                        let still_has_window =
-                            proc_state.window.as_ref().is_some_and(|w| w.is_current(at));
+                        let had_claim = proc_state.claim_seq.is_some();
                         proc_state.started = true;
+                        proc_state.claim_seq = None;
                         proc_state.last_report_seq = Some(seq);
                         if !was_started
-                            && still_has_window
+                            && had_claim
                             && let Some(b) = bundle
                         {
                             supersedes.insert(
                                 seq,
                                 (b.to_owned(), cleared_unbound_reports.contains(&seq)),
                             );
-                            Self::supersede(&mut procs, &self.bundles, Some(*pid), b);
+                            Self::supersede(&mut procs, &self.bundles, Some(*pid), b, seq);
                         }
                     } else if let Some(d) = display {
                         if let Some(b) = bundle {
@@ -353,13 +367,14 @@ impl Launches {
                                 seq,
                                 (b.to_owned(), cleared_unbound_reports.contains(&seq)),
                             );
-                            Self::supersede(&mut procs, &self.bundles, Some(*pid), b);
+                            Self::supersede(&mut procs, &self.bundles, Some(*pid), b, seq);
                         }
                         procs.insert(*pid, EvalProc {
                             first_seq: seq,
                             last_report_seq: Some(seq),
                             started: true,
                             seen_only: false,
+                            claim_seq: None,
                             window: Some(Window::new(d.clone(), at, seq, false)),
                         });
                     } else {
@@ -368,6 +383,7 @@ impl Launches {
                             last_report_seq: Some(seq),
                             started: true,
                             seen_only: false,
+                            claim_seq: None,
                             window: None,
                         });
                     }
@@ -381,10 +397,14 @@ impl Launches {
                         last_report_seq: None,
                         started: false,
                         seen_only: false,
+                        claim_seq: None,
                         window: None,
                     });
                     if entry.window.as_ref().is_none_or(|w| !w.is_current(at)) {
                         entry.window = Some(Window::new(display.clone(), at, seq, true));
+                    }
+                    if !entry.started {
+                        entry.claim_seq = Some(seq);
                     }
                 }
                 EventKind::Registered { .. } => {}
@@ -454,7 +474,65 @@ impl Launches {
             .iter()
             .take_while(|e| matches!(e.kind, EventKind::Superseded { .. }))
             .count();
-        self.events.drain(..leading);
+        for event in self.events.drain(..leading) {
+            if let EventKind::Superseded { bundle_id, .. } = event.kind {
+                Self::supersede(&mut self.prior_procs, &self.bundles, None, &bundle_id, event.seq);
+            }
+        }
+    }
+
+    /// Folds the prefix of `events` strictly older than `UNBOUND_ANNOUNCEMENT` into `prior_procs`,
+    /// preserving each process's active window at the checkpoint boundary so continuous activation
+    /// cadences stay bounded without losing suppression parity.
+    fn checkpoint_expired_prefix(&mut self, now: Instant) {
+        let mut split = 0;
+        while split < self.events.len() {
+            let event = &self.events[split];
+            if now.saturating_duration_since(event.at) <= UNBOUND_ANNOUNCEMENT {
+                break;
+            }
+            if matches!(event.kind, EventKind::Announced {
+                pid: None,
+                bundle_id: Some(_),
+                ..
+            }) && self.events[split + 1..].iter().any(|later| {
+                later.pid().is_some()
+                    && later.at.saturating_duration_since(event.at) <= UNBOUND_ANNOUNCEMENT
+                    && now.saturating_duration_since(later.at) <= UNBOUND_ANNOUNCEMENT
+            }) {
+                break;
+            }
+            split += 1;
+        }
+        if split == 0 {
+            return;
+        }
+        let prefix = self.evaluate_until(split);
+        let next_at = self.events.get(split).map(|e| e.at);
+        for (pid, mut proc_state) in prefix.procs {
+            if proc_state
+                .window
+                .as_ref()
+                .is_some_and(|w| !next_at.is_some_and(|t| w.is_current(t)))
+            {
+                proc_state.window = None;
+            }
+            self.prior_procs.insert(pid, proc_state);
+        }
+        for event in &self.events[..split] {
+            if let Some(pid) = event.pid() {
+                self.prior_procs.entry(pid).or_insert(EvalProc {
+                    first_seq: event.seq,
+                    last_report_seq: None,
+                    started: false,
+                    seen_only: true,
+                    claim_seq: None,
+                    window: None,
+                });
+            }
+        }
+        self.events.drain(..split);
+        self.drop_leading_superseded();
     }
 
     /// Prunes settled, expired events into count-bounded `prior_procs` summaries while preserving
@@ -492,6 +570,7 @@ impl Launches {
                         last_report_seq: None,
                         started: false,
                         seen_only: true,
+                        claim_seq: None,
                         window: None,
                     });
                 }
@@ -549,6 +628,7 @@ impl Launches {
                         last_report_seq: None,
                         started: false,
                         seen_only: true,
+                        claim_seq: None,
                         window: None,
                     });
                 }
@@ -609,8 +689,12 @@ impl Launches {
 
         // Drop expired non-first `Activated` events that cannot affect any later event of their
         // process, so a permanently-activating bundleless helper cannot grow `events` linearly.
-        let mut seen_proc_event: std::collections::HashSet<pid_t> =
-            std::collections::HashSet::new();
+        let mut seen_proc_event: std::collections::HashSet<pid_t> = self
+            .prior_procs
+            .iter()
+            .filter(|(_, p)| !p.seen_only)
+            .map(|(&pid, _)| pid)
+            .collect();
         let mut keep = vec![true; self.events.len()];
         for idx in 0..self.events.len() {
             let event = &self.events[idx];
@@ -717,6 +801,18 @@ impl Launches {
             retained
         });
         self.drop_leading_superseded();
+        self.checkpoint_expired_prefix(now);
+
+        let next_at = self.events.first().map(|e| e.at);
+        for proc_state in self.prior_procs.values_mut() {
+            if proc_state
+                .window
+                .as_ref()
+                .is_some_and(|w| !next_at.is_some_and(|t| w.is_current(t)))
+            {
+                proc_state.window = None;
+            }
+        }
 
         self.prior_procs
             .retain(|&p, _| p > 0 || self.events.iter().any(|e| e.pid() == Some(p)));
@@ -763,7 +859,8 @@ impl Launches {
     /// announcement. Missing bundles leave the process unidentified until a bundle is supplied.
     pub(super) fn identify(&mut self, pid: pid_t, bundle_id: Option<&str>, now: Instant) {
         if let Some(bundle) = bundle_id
-            && self.events.iter().any(|e| e.pid() == Some(pid))
+            && (self.prior_procs.contains_key(&pid)
+                || self.events.iter().any(|e| e.pid() == Some(pid)))
         {
             self.record_bundle(pid, bundle);
         }
@@ -909,6 +1006,14 @@ impl Launches {
     }
 
     #[cfg(test)]
+    pub(super) fn superseded_mark_count(&self) -> usize {
+        self.events
+            .iter()
+            .filter(|e| matches!(e.kind, EventKind::Superseded { .. }))
+            .count()
+    }
+
+    #[cfg(test)]
     pub(super) fn is_empty(&self) -> bool {
         self.events.is_empty() && self.prior_procs.is_empty() && self.bundles.is_empty()
     }
@@ -918,6 +1023,14 @@ impl Launches {
     pub(super) fn age(&mut self, by: Duration) {
         for event in &mut self.events {
             event.at -= by;
+        }
+        for proc_state in self.prior_procs.values_mut() {
+            if let Some(window) = &mut proc_state.window {
+                window.since -= by;
+                if let Some(first) = &mut window.first_window {
+                    *first -= by;
+                }
+            }
         }
     }
 }
