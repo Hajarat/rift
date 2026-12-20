@@ -1116,6 +1116,178 @@ fn activation_after_overlapping_start_matches_same_and_different_bundle_rules() 
 }
 
 #[test]
+fn superseding_process_exit_or_retirement_before_first_identity_still_replaces_claim() {
+    let next: pid_t = 99;
+    let third: pid_t = 100;
+    let other_pid: pid_t = 55;
+    for with_announce in [false, true] {
+        for known in [true, false] {
+            for mode in ["exit", "keep", "retire"] {
+                let (mut apps, mut reactor, a, b) = displays();
+                reactor.space_state.command_space = Some(b);
+                if with_announce {
+                    announce(&mut reactor);
+                }
+                reactor.space_state.command_space = Some(a);
+                reactor.handle_event(Event::ApplicationStarted {
+                    pid: APP,
+                    bundle_id: known.then(|| BUNDLE.into()),
+                });
+                reactor.space_state.command_space = Some(b);
+                reactor.handle_event(Event::ApplicationStarted {
+                    pid: next,
+                    bundle_id: Some(BUNDLE.into()),
+                });
+                attach_pid(next, Some(BUNDLE), &mut apps, &mut reactor, vec![]);
+                if mode == "exit" {
+                    reactor.handle_event(Event::ApplicationThreadTerminated(next));
+                } else if mode == "retire" {
+                    let w_next = WindowId::new(next, 1);
+                    reactor.handle_event(Event::WindowCreated(w_next, window(1200.), None, None));
+                    reactor.launches.age(Duration::from_secs(2));
+                    // Force cleanup while the older process is still unidentified.
+                    reactor.handle_event(Event::ApplicationStarted {
+                        pid: other_pid,
+                        bundle_id: Some("org.example.unrelated".into()),
+                    });
+                }
+                attach_pid(APP, Some(BUNDLE), &mut apps, &mut reactor, vec![]);
+                let w1 = open(&mut reactor, 1, window(1200.));
+                assert_eq!(
+                    shown_on(&reactor, w1),
+                    Some(b),
+                    "announce={with_announce} known={known} mode={mode}"
+                );
+            }
+        }
+    }
+
+    // Paired control: if the older unidentified process turns out to be a different bundle after
+    // the superseding process exits, the older process keeps its own display A and a third
+    // same-bundle process cannot re-claim the exited process's announcement on B.
+    {
+        let (mut apps, mut reactor, a, b) = displays();
+        reactor.space_state.command_space = Some(b);
+        announce(&mut reactor);
+        reactor.space_state.command_space = Some(a);
+        reactor.handle_event(Event::ApplicationStarted { pid: APP, bundle_id: None });
+        reactor.space_state.command_space = Some(b);
+        reactor.handle_event(Event::ApplicationStarted {
+            pid: next,
+            bundle_id: Some(BUNDLE.into()),
+        });
+        attach_pid(next, Some(BUNDLE), &mut apps, &mut reactor, vec![]);
+        reactor.handle_event(Event::ApplicationThreadTerminated(next));
+        attach_pid(APP, Some("org.example.other"), &mut apps, &mut reactor, vec![]);
+        let w1 = open(&mut reactor, 1, window(1200.));
+        assert_eq!(shown_on(&reactor, w1), Some(a));
+
+        reactor.space_state.command_space = Some(a);
+        reactor.handle_event(Event::ApplicationStarted {
+            pid: third,
+            bundle_id: Some(BUNDLE.into()),
+        });
+        attach_pid(third, Some(BUNDLE), &mut apps, &mut reactor, vec![]);
+        let w3 = WindowId::new(third, 1);
+        reactor.handle_event(Event::WindowCreated(w3, window(1200.), None, None));
+        assert_eq!(shown_on(&reactor, w3), Some(a));
+    }
+
+    // Paired control: an activation of the older process AFTER the superseding process exits still
+    // takes effect once the older process identifies as the same bundle.
+    {
+        let (mut apps, mut reactor, a, b) = displays();
+        reactor.space_state.command_space = Some(b);
+        announce(&mut reactor);
+        reactor.handle_event(Event::ApplicationStarted { pid: APP, bundle_id: None });
+        reactor.handle_event(Event::ApplicationStarted {
+            pid: next,
+            bundle_id: Some(BUNDLE.into()),
+        });
+        attach_pid(next, Some(BUNDLE), &mut apps, &mut reactor, vec![]);
+        reactor.handle_event(Event::ApplicationThreadTerminated(next));
+        reactor.launches.age(Duration::from_millis(300));
+        reactor.space_state.command_space = Some(a);
+        reactor.handle_event(Event::ApplicationGloballyActivated(APP));
+        attach_pid(APP, Some(BUNDLE), &mut apps, &mut reactor, vec![]);
+        let w1 = open(&mut reactor, 1, window(1200.));
+        assert_eq!(shown_on(&reactor, w1), Some(a));
+    }
+}
+
+#[test]
+fn delayed_identification_across_original_expiry_preserves_superseded_activation() {
+    let next: pid_t = 99;
+    let other_pid: pid_t = 55;
+    let gc_pid: pid_t = 77;
+    for known in [false, true] {
+        for same in [false, true] {
+            for wait_ms in [100, 2_000, 16_000] {
+                for front in [true, false] {
+                    for intervening_gc in [false, true] {
+                        let (mut apps, mut reactor, a, b) = displays();
+                        reactor.space_state.command_space = Some(b);
+                        start(&mut reactor);
+                        attach_pid(APP, Some(BUNDLE), &mut apps, &mut reactor, vec![]);
+                        reactor.launches.age(Duration::from_secs(14));
+                        let next_bundle = if same { BUNDLE } else { "org.example.other" };
+                        reactor.handle_event(Event::ApplicationStarted {
+                            pid: next,
+                            bundle_id: known.then(|| next_bundle.into()),
+                        });
+                        reactor.launches.age(Duration::from_millis(300));
+                        reactor.space_state.command_space = Some(a);
+                        reactor.handle_event(Event::ApplicationGloballyActivated(APP));
+                        if intervening_gc {
+                            reactor.launches.age(Duration::from_millis(wait_ms / 2));
+                            // An unrelated start runs cleanup across the original 15 s boundary
+                            // before the second instance identifies.
+                            reactor.handle_event(Event::ApplicationStarted {
+                                pid: gc_pid,
+                                bundle_id: Some("org.example.unrelated".into()),
+                            });
+                            reactor.launches.age(Duration::from_millis(wait_ms - wait_ms / 2));
+                        } else {
+                            reactor.launches.age(Duration::from_millis(wait_ms));
+                        }
+                        attach_pid(next, Some(next_bundle), &mut apps, &mut reactor, vec![]);
+                        if !front {
+                            reactor.space_state.command_space = Some(b);
+                            reactor.handle_event(Event::ApplicationGloballyActivated(other_pid));
+                        }
+                        let w1 = open(&mut reactor, 1, window(1200.));
+                        let should_move = same && wait_ms < 15_000;
+                        let expected_space = if should_move { a } else { b };
+                        assert_eq!(
+                            shown_on(&reactor, w1),
+                            Some(expected_space),
+                            "known={known} same={same} wait_ms={wait_ms} front={front} gc={intervening_gc}"
+                        );
+                        if should_move && front {
+                            assert_eq!(
+                                reactor.raw_command_space(),
+                                Some(a),
+                                "follow space: known={known} same={same} wait_ms={wait_ms} gc={intervening_gc}"
+                            );
+                            assert_eq!(
+                                reactor.focus.pending().map(|intent| (intent.window, intent.space)),
+                                Some((w1, Some(a))),
+                                "follow window: known={known} same={same} wait_ms={wait_ms} gc={intervening_gc}"
+                            );
+                        } else {
+                            assert!(
+                                reactor.focus.pending().is_none(),
+                                "no follow: known={known} same={same} wait_ms={wait_ms} front={front} gc={intervening_gc}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn launch_tracking_matches_executable_event_order_model() {
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     enum Disp {
@@ -1525,6 +1697,65 @@ fn launch_tracking_matches_executable_event_order_model() {
             Step::OpenWindow(p2, 1),
         ],
     ));
+    // Delay BEFORE identification crossing original 15 s deadline, with and without intervening
+    // unrelated events that run cleanup while the second process is still unidentified.
+    let unrelated = "org.example.unrelated";
+    for second_bundle in [BUNDLE, other] {
+        for wait_ms in [100, 2_000, 16_000] {
+            for intervening_gc in [false, true] {
+                let mut s = vec![
+                    Step::Carbon(p1, Some(BUNDLE), Disp::B),
+                    Step::Identify(p1, BUNDLE),
+                    Step::AgeMs(14_000),
+                    Step::Carbon(p2, None, Disp::B),
+                    Step::AgeMs(300),
+                    Step::Activate(p1, Disp::A),
+                ];
+                if intervening_gc {
+                    s.push(Step::AgeMs(wait_ms / 2));
+                    s.push(Step::Carbon(p3, Some(unrelated), Disp::B));
+                    s.push(Step::AgeMs(wait_ms - wait_ms / 2));
+                } else {
+                    s.push(Step::AgeMs(wait_ms));
+                }
+                s.push(Step::Identify(p2, second_bundle));
+                s.push(Step::OpenWindow(p1, 1));
+                scenarios.push((
+                    "delay-before-identification-across-expiry",
+                    vec![(p1, BUNDLE), (p2, second_bundle), (p3, unrelated)],
+                    s,
+                ));
+            }
+        }
+    }
+    // Superseding process exits or retires before an earlier unidentified process identifies.
+    for with_announce in [false, true] {
+        for first_bundle in [BUNDLE, other] {
+            for mode in ["exit", "keep", "retire"] {
+                let mut s = Vec::new();
+                if with_announce {
+                    s.push(Step::WillLaunchBundle(BUNDLE, Disp::B));
+                }
+                s.push(Step::Carbon(p1, None, Disp::A));
+                s.push(Step::Carbon(p2, Some(BUNDLE), Disp::B));
+                s.push(Step::Identify(p2, BUNDLE));
+                if mode == "exit" {
+                    s.push(Step::Exit(p2));
+                } else if mode == "retire" {
+                    s.push(Step::OpenWindow(p2, 1));
+                    s.push(Step::AgeMs(2_000));
+                    s.push(Step::Carbon(p3, Some(unrelated), Disp::B));
+                }
+                s.push(Step::Identify(p1, first_bundle));
+                s.push(Step::OpenWindow(p1, 1));
+                scenarios.push((
+                    "superseding-exit-or-retire-before-first-identity",
+                    vec![(p1, first_bundle), (p2, BUNDLE), (p3, unrelated)],
+                    s,
+                ));
+            }
+        }
+    }
 
     for (i, (label, bundles, steps)) in scenarios.iter().enumerate() {
         let expected = run_oracle(steps, bundles);

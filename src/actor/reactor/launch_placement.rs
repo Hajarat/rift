@@ -89,7 +89,10 @@ enum EventKind {
         pid: pid_t,
     },
     /// Preserves the superseding point of a retired/exited launch while an earlier event remains.
-    Superseded(String),
+    Superseded {
+        bundle_id: String,
+        before_seq: u64,
+    },
 }
 
 impl LaunchEvent {
@@ -100,7 +103,22 @@ impl LaunchEvent {
             | EventKind::Activated { pid, .. }
             | EventKind::Registered { pid }
             | EventKind::WindowOpened { pid } => Some(pid),
-            EventKind::Superseded(_) => None,
+            EventKind::Superseded { .. } => None,
+        }
+    }
+
+    fn remap_pid(&mut self, from: pid_t, to: pid_t) {
+        match &mut self.kind {
+            EventKind::Announced { pid: Some(p), .. }
+            | EventKind::Reported { pid: p, .. }
+            | EventKind::Activated { pid: p, .. }
+            | EventKind::Registered { pid: p }
+            | EventKind::WindowOpened { pid: p }
+                if *p == from =>
+            {
+                *p = to;
+            }
+            _ => {}
         }
     }
 }
@@ -110,14 +128,17 @@ struct EvalProc {
     first_seq: u64,
     last_report_seq: Option<u64>,
     started: bool,
+    seen_only: bool,
     window: Option<Window>,
 }
 
 struct Evaluated {
     /// Bundle-only `Announced` event `seq` -> the `pid` that claimed it in Pass 1.
     bound_announcements: HashMap<u64, pid_t>,
-    /// Event `seq` -> `bundle_id` for every event that superseded older windows in Pass 2.
-    supersedes: HashMap<u64, String>,
+    /// Unbound bundle-only announcements still waiting (`bundle_id` -> `(seq, at)`).
+    pending_unbound: HashMap<String, (u64, Instant)>,
+    /// Event `seq` -> `(bundle_id, before_seq)` for every event that superseded older windows in Pass 2.
+    supersedes: HashMap<u64, (String, u64)>,
     procs: HashMap<pid_t, EvalProc>,
 }
 
@@ -132,6 +153,7 @@ struct Evaluated {
 #[derive(Debug, Default)]
 pub(super) struct Launches {
     next_seq: u64,
+    next_tombstone: pid_t,
     bundles: HashMap<pid_t, String>,
     prior_procs: HashMap<pid_t, EvalProc>,
     events: Vec<LaunchEvent>,
@@ -141,6 +163,14 @@ impl Launches {
     fn next_seq(&mut self) -> u64 {
         self.next_seq += 1;
         self.next_seq
+    }
+
+    fn next_tombstone(&mut self) -> pid_t {
+        self.next_tombstone = self.next_tombstone.wrapping_sub(1);
+        if self.next_tombstone >= 0 {
+            self.next_tombstone = -1;
+        }
+        self.next_tombstone
     }
 
     fn record_bundle(&mut self, pid: pid_t, bundle_id: &str) {
@@ -160,9 +190,13 @@ impl Launches {
         bundles: &HashMap<pid_t, String>,
         exclude_pid: Option<pid_t>,
         bundle: &str,
+        before_seq: u64,
     ) {
         for (&pid, proc_state) in procs.iter_mut() {
-            if Some(pid) != exclude_pid && bundles.get(&pid).map(String::as_str) == Some(bundle) {
+            if Some(pid) != exclude_pid
+                && bundles.get(&pid).map(String::as_str) == Some(bundle)
+                && proc_state.window.as_ref().is_some_and(|w| w.seq < before_seq)
+            {
                 proc_state.window = None;
             }
         }
@@ -230,42 +264,63 @@ impl Launches {
                                 bound_announcements.insert(a_seq, *pid);
                                 has_started.insert(*pid);
                             }
+                        } else if is_report && b == FINDER && !has_started.contains(pid) {
+                            // Finder's prior activation was ignored, so this Carbon report is a
+                            // fresh Finder start that supersedes the older unbound announcement.
+                            pending_unbound.remove(b);
+                            has_started.insert(*pid);
                         }
                     }
                 }
                 EventKind::Activated { pid, .. } => {
                     seen_seq.entry(*pid).or_insert(seq);
-                    first_at_in_events.entry(*pid).or_insert(at);
+                    if self.bundles.get(pid).map(String::as_str) != Some(FINDER) {
+                        first_at_in_events.entry(*pid).or_insert(at);
+                    }
                 }
                 EventKind::WindowOpened { .. } => {}
-                EventKind::Superseded(bundle_id) => {
-                    pending_unbound.remove(bundle_id.as_str());
+                EventKind::Superseded { bundle_id, before_seq } => {
+                    if pending_unbound
+                        .get(bundle_id.as_str())
+                        .is_some_and(|&(a_seq, _)| a_seq < *before_seq)
+                    {
+                        pending_unbound.remove(bundle_id.as_str());
+                    }
                 }
             }
         }
 
         // Pass 2: replay events in arrival order with final known bundles and bound announcements.
-        let mut procs = self.prior_procs.clone();
-        let mut supersedes: HashMap<u64, String> = HashMap::new();
+        let mut procs: HashMap<pid_t, EvalProc> = self
+            .prior_procs
+            .iter()
+            .filter(|(pid, p)| {
+                !p.seen_only
+                    && (p.started || self.bundles.get(pid).map(String::as_str) != Some(FINDER))
+            })
+            .map(|(&pid, p)| (pid, p.clone()))
+            .collect();
+        let mut supersedes: HashMap<u64, (String, u64)> = HashMap::new();
         for event in &self.events {
             let (seq, at) = (event.seq, event.at);
             match &event.kind {
-                EventKind::Superseded(bundle_id) => {
-                    supersedes.insert(seq, bundle_id.clone());
-                    Self::supersede(&mut procs, &self.bundles, None, bundle_id);
+                EventKind::Superseded { bundle_id, before_seq } => {
+                    supersedes.insert(seq, (bundle_id.clone(), *before_seq));
+                    Self::supersede(&mut procs, &self.bundles, None, bundle_id, *before_seq);
                 }
                 EventKind::Announced { pid, bundle_id, display } => {
                     let owner = pid.or_else(|| bound_announcements.get(&seq).copied());
                     let bundle = self.resolved_bundle(owner, bundle_id.as_deref());
                     if let Some(b) = bundle {
-                        supersedes.insert(seq, b.to_owned());
-                        Self::supersede(&mut procs, &self.bundles, owner, b);
+                        supersedes.insert(seq, (b.to_owned(), seq));
+                        Self::supersede(&mut procs, &self.bundles, owner, b, seq);
                     }
                     if let Some(p) = owner {
                         let entry = procs.entry(p).or_insert(EvalProc {
                             first_seq: seq,
                             last_report_seq: None,
                             started: true,
+                            seen_only: false,
                             window: None,
                         });
                         entry.started = true;
@@ -277,26 +332,37 @@ impl Launches {
                     let bundle = self.resolved_bundle(Some(*pid), bundle_id.as_deref());
                     if let Some(proc_state) = procs.get_mut(pid) {
                         let was_started = proc_state.started;
-                        let still_has_window = proc_state.window.is_some();
+                        let first_seq = proc_state.first_seq;
+                        let still_has_window =
+                            proc_state.window.as_ref().is_some_and(|w| w.is_current(at));
                         proc_state.started = true;
                         proc_state.last_report_seq = Some(seq);
                         if !was_started
                             && still_has_window
                             && let Some(b) = bundle
                         {
-                            supersedes.insert(seq, b.to_owned());
-                            Self::supersede(&mut procs, &self.bundles, Some(*pid), b);
+                            supersedes.insert(seq, (b.to_owned(), first_seq));
+                            Self::supersede(&mut procs, &self.bundles, Some(*pid), b, first_seq);
                         }
                     } else if let Some(d) = display {
                         if let Some(b) = bundle {
-                            supersedes.insert(seq, b.to_owned());
-                            Self::supersede(&mut procs, &self.bundles, Some(*pid), b);
+                            supersedes.insert(seq, (b.to_owned(), seq));
+                            Self::supersede(&mut procs, &self.bundles, Some(*pid), b, seq);
                         }
                         procs.insert(*pid, EvalProc {
                             first_seq: seq,
                             last_report_seq: Some(seq),
                             started: true,
+                            seen_only: false,
                             window: Some(Window::new(d.clone(), at, seq, false)),
+                        });
+                    } else {
+                        procs.insert(*pid, EvalProc {
+                            first_seq: seq,
+                            last_report_seq: Some(seq),
+                            started: true,
+                            seen_only: false,
+                            window: None,
                         });
                     }
                 }
@@ -308,6 +374,7 @@ impl Launches {
                         first_seq: seq,
                         last_report_seq: None,
                         started: false,
+                        seen_only: false,
                         window: None,
                     });
                     if entry.window.as_ref().is_none_or(|w| !w.is_current(at)) {
@@ -327,6 +394,7 @@ impl Launches {
 
         Evaluated {
             bound_announcements,
+            pending_unbound: pending_unbound.into_iter().map(|(b, v)| (b.to_owned(), v)).collect(),
             supersedes,
             procs,
         }
@@ -357,11 +425,14 @@ impl Launches {
                 _ => event.pid(),
             };
             if owner.is_some_and(&retired) {
-                if let Some(bundle_id) = eval.supersedes.get(&event.seq) {
+                if let Some((bundle_id, before_seq)) = eval.supersedes.get(&event.seq) {
                     self.events.push(LaunchEvent {
                         seq: event.seq,
                         at: event.at,
-                        kind: EventKind::Superseded(bundle_id.clone()),
+                        kind: EventKind::Superseded {
+                            bundle_id: bundle_id.clone(),
+                            before_seq: *before_seq,
+                        },
                     });
                 }
             } else {
@@ -375,51 +446,122 @@ impl Launches {
         let leading = self
             .events
             .iter()
-            .take_while(|e| matches!(e.kind, EventKind::Superseded(_)))
+            .take_while(|e| matches!(e.kind, EventKind::Superseded { .. }))
             .count();
         self.events.drain(..leading);
     }
 
-    /// Prunes quiescent events into count-bounded `prior_procs` summaries while preserving every
-    /// fact that could still affect a future identification, activation, or announcement match.
+    /// Prunes settled, expired events into count-bounded `prior_procs` summaries while preserving
+    /// every event whose interpretation still depends on a live unidentified process.
     fn gc(&mut self, now: Instant) {
         if self.events.is_empty() {
             return;
         }
         let eval = self.evaluate();
 
-        let mut pid_last_at: HashMap<pid_t, Instant> = HashMap::new();
+        let mut pid_bounds: HashMap<pid_t, (u64, u64, Instant)> = HashMap::new();
         for event in &self.events {
             if let Some(p) = event.pid() {
-                pid_last_at.insert(p, event.at);
+                pid_bounds
+                    .entry(p)
+                    .and_modify(|(_, last_seq, last_at)| {
+                        *last_seq = event.seq;
+                        *last_at = event.at;
+                    })
+                    .or_insert((event.seq, event.seq, event.at));
             }
         }
 
         let mut retire_pids: std::collections::HashSet<pid_t> = std::collections::HashSet::new();
-        for (&pid, &last_at) in &pid_last_at {
+        // First settle live unidentified processes that have aged past the correlation window.
+        for (&pid, &(first_seq, _, last_at)) in &pid_bounds {
+            if pid <= 0 || self.bundles.contains_key(&pid) {
+                continue;
+            }
             let Some(proc_state) = eval.procs.get(&pid) else {
                 if now.saturating_duration_since(last_at) > UNBOUND_ANNOUNCEMENT {
                     retire_pids.insert(pid);
+                    self.prior_procs.entry(pid).or_insert(EvalProc {
+                        first_seq,
+                        last_report_seq: None,
+                        started: false,
+                        seen_only: true,
+                        window: None,
+                    });
+                }
+                continue;
+            };
+            if proc_state.window.as_ref().is_some_and(|w| w.is_current(now))
+                || now.saturating_duration_since(last_at) <= UNBOUND_ANNOUNCEMENT
+            {
+                continue;
+            }
+            let could_supersede_active = eval.procs.iter().any(|(&other, other_state)| {
+                other != pid
+                    && other_state
+                        .window
+                        .as_ref()
+                        .is_some_and(|w| w.is_current(now) && w.seq < proc_state.first_seq)
+            });
+            if could_supersede_active {
+                continue;
+            }
+            retire_pids.insert(pid);
+            let mut summary = proc_state.clone();
+            summary.window = None;
+            self.prior_procs.insert(pid, summary);
+        }
+
+        let earliest_unidentified_seq = pid_bounds
+            .iter()
+            .filter(|&(&p, _)| p > 0 && !self.bundles.contains_key(&p) && !retire_pids.contains(&p))
+            .map(|(_, &(first_seq, _, _))| first_seq)
+            .min();
+
+        // Now settle identified processes and exited tombstones whose fate is independent of any
+        // remaining live unidentified process.
+        for (&pid, &(first_seq, last_seq, last_at)) in &pid_bounds {
+            if pid > 0 && !self.bundles.contains_key(&pid) {
+                continue;
+            }
+            if pid < 0 {
+                if earliest_unidentified_seq.is_none() {
+                    retire_pids.insert(pid);
+                    self.prior_procs.remove(&pid);
+                }
+                continue;
+            }
+            let Some(proc_state) = eval.procs.get(&pid) else {
+                if earliest_unidentified_seq.is_none()
+                    && now.saturating_duration_since(last_at) > UNBOUND_ANNOUNCEMENT
+                {
+                    retire_pids.insert(pid);
+                    self.prior_procs.entry(pid).or_insert(EvalProc {
+                        first_seq,
+                        last_report_seq: None,
+                        started: false,
+                        seen_only: true,
+                        window: None,
+                    });
                 }
                 continue;
             };
             if proc_state.window.as_ref().is_some_and(|w| w.is_current(now)) {
                 continue;
             }
-            if !self.bundles.contains_key(&pid) {
-                if now.saturating_duration_since(last_at) <= UNBOUND_ANNOUNCEMENT {
-                    continue;
-                }
-                let could_supersede_active = eval.procs.iter().any(|(&other, other_state)| {
-                    other != pid
-                        && other_state
-                            .window
-                            .as_ref()
-                            .is_some_and(|w| w.is_current(now) && w.seq < proc_state.first_seq)
-                });
-                if could_supersede_active {
-                    continue;
-                }
+            if !proc_state.started
+                && let Some(b) = self.bundles.get(&pid)
+                && eval.pending_unbound.get(b).is_some_and(|&(a_seq, a_at)| {
+                    a_seq < proc_state.first_seq
+                        && now.saturating_duration_since(a_at) <= UNBOUND_ANNOUNCEMENT
+                })
+            {
+                continue;
+            }
+            if let Some(unid_seq) = earliest_unidentified_seq
+                && (now.saturating_duration_since(last_at) <= FIRST_WINDOW || last_seq > unid_seq)
+            {
+                continue;
             }
             retire_pids.insert(pid);
             let mut summary = proc_state.clone();
@@ -449,10 +591,14 @@ impl Launches {
                     &mut self.events[idx].kind
             {
                 let bundle_id = std::mem::take(bundle_id);
-                self.events[idx].kind = EventKind::Superseded(bundle_id);
+                let seq = self.events[idx].seq;
+                self.events[idx].kind = EventKind::Superseded { bundle_id, before_seq: seq };
             }
         }
         self.drop_leading_superseded();
+
+        self.prior_procs
+            .retain(|&p, _| p > 0 || self.events.iter().any(|e| e.pid() == Some(p)));
 
         while self.prior_procs.len() > MAX_PRIOR_PROCS {
             let oldest = self
@@ -495,18 +641,22 @@ impl Launches {
     /// Only a new attachment or a process report with a known bundle can claim an unbound
     /// announcement. Missing bundles leave the process unidentified until a bundle is supplied.
     pub(super) fn identify(&mut self, pid: pid_t, bundle_id: Option<&str>, now: Instant) {
+        if let Some(bundle) = bundle_id
+            && self.events.iter().any(|e| e.pid() == Some(pid))
+        {
+            self.record_bundle(pid, bundle);
+        }
         self.gc(now);
         let Some(bundle) = bundle_id else {
             return;
         };
         let has_event_or_prior =
             self.prior_procs.contains_key(&pid) || self.events.iter().any(|e| e.pid() == Some(pid));
-        let has_pending_announcement = self.events.iter().any(|e| {
-            matches!(
-                &e.kind,
-                EventKind::Announced { pid: None, bundle_id: Some(b), .. } if b == bundle
-            )
-        });
+        let has_pending_announcement = self
+            .evaluate()
+            .pending_unbound
+            .get(bundle)
+            .is_some_and(|&(_, at)| now.saturating_duration_since(at) <= UNBOUND_ANNOUNCEMENT);
         if has_event_or_prior || has_pending_announcement {
             self.record_bundle(pid, bundle);
             let seq = self.next_seq();
@@ -546,11 +696,9 @@ impl Launches {
         self.gc(now);
         let known_pid =
             self.prior_procs.contains_key(&pid) || self.events.iter().any(|e| e.pid() == Some(pid));
-        let has_unbound = self.events.iter().any(|e| match &e.kind {
-            EventKind::Announced {
-                pid: None, bundle_id: Some(b), ..
-            } => bundle_id.as_deref().is_none_or(|target| target == b),
-            _ => false,
+        let has_unbound = self.evaluate().pending_unbound.iter().any(|(b, &(_, at))| {
+            now.saturating_duration_since(at) <= UNBOUND_ANNOUNCEMENT
+                && bundle_id.as_deref().is_none_or(|target| target == b)
         });
         if display.is_none() && !known_pid && !has_unbound {
             return;
@@ -605,6 +753,25 @@ impl Launches {
     }
 
     pub(super) fn forget(&mut self, pid: pid_t) {
+        let has_events = self.events.iter().any(|e| e.pid() == Some(pid));
+        let has_other_unidentified = self
+            .events
+            .iter()
+            .any(|e| e.pid().is_some_and(|p| p > 0 && p != pid && !self.bundles.contains_key(&p)));
+        if has_events
+            && has_other_unidentified
+            && let Some(bundle) = self.bundles.remove(&pid)
+        {
+            let dead = self.next_tombstone();
+            for event in &mut self.events {
+                event.remap_pid(pid, dead);
+            }
+            if let Some(prior) = self.prior_procs.remove(&pid) {
+                self.prior_procs.insert(dead, prior);
+            }
+            self.bundles.insert(dead, bundle);
+            return;
+        }
         let eval = self.evaluate();
         self.strip_retired(&eval, |owner| owner == pid);
         self.prior_procs.remove(&pid);
