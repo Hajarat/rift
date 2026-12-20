@@ -2671,3 +2671,48 @@ fn non_finite_gaps_are_rejected_including_per_display_overrides() {
         );
     }
 }
+
+#[test]
+fn app_rules_edited_or_added_keep_their_comments_in_both_spellings() {
+    let edit = |text: &str| {
+        let mut document = ConfigDocument::parse(text).unwrap();
+        document
+            .update(|source| {
+                let rules = &mut source.virtual_workspaces.app_rules;
+                rules[0].floating = Some(true);
+                rules.push(AppWorkspaceRule {
+                    app_id: Some("org.example.Notes".into()),
+                    floating: Some(false),
+                    ..Default::default()
+                });
+            })
+            .unwrap();
+        let saved = document.to_string();
+        let rules = ConfigDocument::parse(&saved).unwrap().source().unwrap();
+        let rules = rules.virtual_workspaces.app_rules;
+        assert_eq!(rules.len(), 2, "{saved}");
+        assert_eq!(
+            (rules[0].floating, rules[0].workspace.is_some()),
+            (Some(true), true)
+        );
+        assert_eq!(rules[1].floating, Some(false));
+        saved
+    };
+    let inline = edit(
+        "[settings]\n[keys]\n[virtual_workspaces]\napp_rules = [\n  # keep the editor here\n  \
+         { app_id = \"org.example.Editor\", workspace = 1 },\n  # end of rules\n]\n",
+    );
+    for kept in ["# keep the editor here", "# end of rules"] {
+        assert!(inline.contains(kept), "{inline}");
+    }
+    let tables = edit(
+        "[settings]\n[keys]\n[virtual_workspaces]\n[[virtual_workspaces.app_rules]]\n\
+         app_id = 'org.example.Editor' # the editor\nworkspace = 1\n",
+    );
+    assert!(tables.contains("# the editor"), "{tables}");
+    assert_eq!(
+        tables.matches("[[virtual_workspaces.app_rules]]").count(),
+        2,
+        "{tables}"
+    );
+}

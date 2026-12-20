@@ -282,6 +282,30 @@ fn patch(
                 continue;
             }
         }
+        // App rules written as an array of tables stay so when rules are only edited in place or
+        // added, each table keeping its comments.
+        if key == "app_rules"
+            && let Some(tables) = table.get_mut(actual).and_then(Item::as_array_of_tables_mut)
+            && let (Some(olds), Some(news)) =
+                (before.get(key).and_then(toml::Value::as_array), new.as_array())
+            && let Some(pairs) = edited_or_added(olds, news)
+            && tables.len() == olds.len()
+        {
+            for (index, (old, new)) in pairs.into_iter().enumerate() {
+                match (old, tables.get_mut(index)) {
+                    (Some(old), Some(text)) => edit_table(text, old, new)?,
+                    _ => {
+                        let rule = toml::Value::Table(new.clone());
+                        let value = rule.serialize(toml_edit::ser::ValueSerializer::new())?;
+                        let toml_edit::Value::InlineTable(rule) = value else {
+                            anyhow::bail!("An app rule is not a table");
+                        };
+                        tables.push(rule.into_table());
+                    }
+                }
+            }
+            continue;
+        }
         let mut value = new.serialize(toml_edit::ser::ValueSerializer::new())?;
         if new.is_table()
             && table.get(actual).and_then(Item::as_value).is_some_and(|old| old.is_array())
@@ -319,6 +343,11 @@ fn patch(
                 _ => Vec::new(),
             };
             let mut used = vec![false; old_values.map_or(0, Vec::len)];
+            // An app rule edited in its place keeps its text, comments included, unless it
+            // still stands unchanged elsewhere.
+            let edits = (key == "app_rules")
+                .then(|| old_values.and_then(|olds| edited_or_added(olds, new_values)))
+                .flatten();
             for (index, element) in array.iter_mut().enumerate() {
                 let source = if key == "workspace_rules" {
                     matched.get(index).copied().flatten()
@@ -377,6 +406,11 @@ fn patch(
                         written,
                     )?;
                     *element = toml_edit::Value::InlineTable(updated);
+                } else if let Some((Some(old), new)) = edits.as_ref().and_then(|e| e.get(index))
+                    && let Some(text) = old_array.and_then(|array| array.get(index))
+                {
+                    let (old, new) = (toml::Value::Table((*old).clone()), (*new).clone());
+                    *element = edit_value(text, &old, &toml::Value::Table(new))?;
                 } else if matches!(
                     key.as_str(),
                     "workspace_names" | "app_rules" | "workspace_rules"
@@ -387,9 +421,9 @@ fn patch(
             if matches!(key.as_str(), "workspace_names" | "app_rules" | "workspace_rules")
                 && !array.is_empty()
             {
-                if let Some(old) =
-                    old_array.filter(|old| key == "workspace_rules" && !old.is_empty())
-                {
+                if let Some(old) = old_array.filter(|old| {
+                    matches!(key.as_str(), "workspace_rules" | "app_rules") && !old.is_empty()
+                }) {
                     array.set_trailing(old.trailing().clone());
                     array.set_trailing_comma(old.trailing_comma());
                 } else {
@@ -455,6 +489,29 @@ fn edit_value(
         }
     }
     Ok(edited)
+}
+
+type Rule = toml::map::Map<String, toml::Value>;
+
+/// `news` as `olds` edited in place, and with rules added after them: each new rule with the old
+/// one in its place, if any. None where a rule moved or went.
+fn edited_or_added<'a>(
+    olds: &'a [toml::Value],
+    news: &'a [toml::Value],
+) -> Option<Vec<(Option<&'a Rule>, &'a Rule)>> {
+    if news.len() < olds.len() {
+        return None;
+    }
+    let pairs = news.iter().enumerate().map(|(index, new)| {
+        let new = new.as_table()?;
+        let Some(old) = olds.get(index) else {
+            return Some((None, new));
+        };
+        // A rule that changed but still stands elsewhere has moved.
+        let moved = old.as_table() != Some(new) && news.contains(old);
+        (!moved).then_some((Some(old.as_table()?), new))
+    });
+    pairs.collect()
 }
 
 /// `table`, which read as `before`, edited to read as `after`, part by part (`edit_value`).
