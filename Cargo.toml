@@ -148,7 +148,8 @@ objc2-core-foundation = { version = "0.3.2", default-features = false, features 
 	"CFNumber",
 	"CFPreferences",
 	"CFRunLoop",
-	"CFString"
+	"CFString",
+	"CFURL"
 ]}
 objc2-core-text = { version = "0.3.2", default-features = false, features = [
 	"CTLine",

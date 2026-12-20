@@ -7202,6 +7202,7 @@ fn it_retains_windows_without_server_ids_after_login_visibility_failure() {
         ax_role: None,
         ax_subrole: None,
         ignores_mouse_events: false,
+        automatic_float: None,
     };
 
     reactor.handle_events(apps.make_app_with_opts(
@@ -7829,7 +7830,7 @@ fn fullscreen_startup_fixture(
         workspace_cfg.app_rules = vec![crate::common::config::AppWorkspaceRule {
             app_id: Some("com.testapp1".to_string()),
             workspace: Some(crate::common::config::WorkspaceSelector::Index(1)),
-            floating: false,
+            floating: Some(false),
             position: None,
             size: None,
             focus: false,
@@ -14573,6 +14574,7 @@ fn display_refresh_reapplies_frames_when_macos_resized_windows_without_notificat
     }
 }
 
+mod automatic_float;
 mod claims;
 mod placement;
 

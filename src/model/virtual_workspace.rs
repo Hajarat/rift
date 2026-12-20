@@ -1798,12 +1798,14 @@ impl WorkspaceStore {
         })
     }
 
+    /// `floating` is the outcome of the rule's word and the window's own evidence.
     pub(crate) fn apply_app_rule_decision<'a>(
         &mut self,
         window_store: &mut WindowStore,
         window_id: WindowId,
         context: impl Into<WorkspaceContext<'a>>,
         rule_decision: Option<AppRuleDecision>,
+        floating: bool,
         preserve_existing: bool,
     ) -> Result<AppRuleResult, WorkspaceError> {
         let context = context.into();
@@ -1839,11 +1841,10 @@ impl WorkspaceStore {
             }));
         }
 
-        let (workspace, floating, position, size, focus) =
-            rule_decision.map_or((None, false, None, None, false), |decision| {
+        let (workspace, position, size, focus) =
+            rule_decision.map_or((None, None, None, false), |decision| {
                 (
                     decision.workspace,
-                    decision.floating,
                     decision.position,
                     decision.size,
                     decision.focus,
@@ -1891,6 +1892,8 @@ impl WorkspaceStore {
             size,
             focus,
             was_rule_floating,
+            by_hand: None,
+            natural_size: None,
             restored: false,
         }))
     }
@@ -1918,7 +1921,8 @@ impl WorkspaceStore {
                 initial_size: None,
             },
         );
-        self.apply_app_rule_decision(window_store, window_id, space, decision, false)
+        let floating = decision.as_ref().is_some_and(|rule| rule.floating == Some(true));
+        self.apply_app_rule_decision(window_store, window_id, space, decision, floating, false)
     }
 
     fn get_default_workspace<'a>(
@@ -2034,6 +2038,7 @@ mod tests {
             context,
             None,
             false,
+            false,
         ))
         .workspace_id;
         assert_eq!(store.workspace_space(assigned), Some(b));
@@ -2116,8 +2121,15 @@ mod tests {
         let window = WindowId::new(90, 1);
         store.assign_window_to_workspace(&mut windows, b, window, assigned);
         assert_eq!(
-            expect_managed(store.apply_app_rule_decision(&mut windows, window, a, None, true))
-                .workspace_id,
+            expect_managed(store.apply_app_rule_decision(
+                &mut windows,
+                window,
+                a,
+                None,
+                false,
+                true
+            ))
+            .workspace_id,
             assigned
         );
         assert_eq!(store.catalog().collect::<Vec<_>>(), catalog);
@@ -2725,7 +2737,7 @@ mod tests {
         settings.app_rules = vec![AppWorkspaceRule {
             app_id: Some("com.example.unmanaged".into()),
             workspace: None,
-            floating: false,
+            floating: Some(false),
             position: None,
             size: None,
             focus: false,
@@ -2910,7 +2922,7 @@ mod tests {
             // Floating by app_id
             AppWorkspaceRule {
                 app_id: Some("com.example.test".into()),
-                floating: true,
+                floating: Some(true),
                 manage: Some(true),
                 ..Default::default()
             },
@@ -2940,7 +2952,7 @@ mod tests {
             // AX role + subrole floating
             AppWorkspaceRule {
                 app_id: Some("com.example.special".into()),
-                floating: true,
+                floating: Some(true),
                 manage: Some(true),
                 ax_role: Some("AXWindow".into()),
                 ax_subrole: Some("AXDialog".into()),
@@ -2963,7 +2975,7 @@ mod tests {
             AppWorkspaceRule {
                 app_id: Some("app.zen-browser.zen".into()),
                 workspace: Some(WorkspaceSelector::Index(3)),
-                floating: true,
+                floating: Some(true),
                 manage: Some(true),
                 title_substring: Some("bitwarden".into()),
                 ..Default::default()

@@ -1,3 +1,4 @@
+// Modified in the Hajarat/rift fork, December 2026: a test window without evidence that it floats by itself.
 use objc2_app_kit::NSNormalWindowLevel;
 
 use crate::sys::app::{WindowInfo, is_ax_transient, is_ibkr_desktop_dialog};
@@ -57,6 +58,7 @@ mod tests {
             ax_role: Some("AXWindow".into()),
             ax_subrole: Some(subrole.into()),
             ignores_mouse_events: false,
+            automatic_float: None,
         }
     }
 

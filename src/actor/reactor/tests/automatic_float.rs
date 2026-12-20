@@ -1,0 +1,291 @@
+//! Which windows float without being told to, and who may decide otherwise.
+use test_log::test;
+
+use super::*;
+use crate::common::config::{AppWorkspaceRule, VirtualWorkspaceSettings};
+use crate::sys::app::AutomaticFloat;
+use crate::sys::finder_installer::{Check, FINDER};
+
+const SCREEN: CGRect = CGRect::new(CGPoint::ZERO, CGSize::new(1000., 1000.));
+const SIZE: CGSize = CGSize::new(320., 240.);
+
+fn space() -> SpaceId { SpaceId::new(1) }
+
+fn editor() -> WindowId { WindowId::new(1, 1) }
+
+fn rules(app_rules: Vec<AppWorkspaceRule>) -> VirtualWorkspaceSettings {
+    VirtualWorkspaceSettings {
+        app_rules,
+        ..Default::default()
+    }
+}
+
+fn rule(floating: Option<bool>) -> AppWorkspaceRule {
+    AppWorkspaceRule {
+        app_id: Some("com.testapp2".into()),
+        floating,
+        ..Default::default()
+    }
+}
+
+fn utility(evidence: Option<AutomaticFloat>) -> WindowInfo {
+    let frame = CGRect::new(CGPoint::new(300., 200.), SIZE);
+    let mut info = make_window_info(frame, None, "Utility", None);
+    info.automatic_float = evidence;
+    info
+}
+
+/// App 1 tiles one window; app 2 opens `info` beside it.
+fn opened(settings: &VirtualWorkspaceSettings, info: WindowInfo) -> (Apps, Reactor, WindowId) {
+    opened_on(test_reactor_with_workspace_settings(settings), settings, info)
+}
+
+fn opened_on(
+    mut reactor: Reactor,
+    settings: &VirtualWorkspaceSettings,
+    info: WindowInfo,
+) -> (Apps, Reactor, WindowId) {
+    let mut apps = Apps::new();
+    reactor.config.virtual_workspaces = settings.clone();
+    reactor.handle_event(space_state_event(vec![SCREEN], vec![Some(space())]));
+    make_active_app(&mut apps, &mut reactor, 1, make_windows(1), Some(editor()));
+    let window = WindowId::new(2, 1);
+    make_active_app(&mut apps, &mut reactor, 2, vec![info], Some(window));
+    (apps, reactor, window)
+}
+
+fn tiles(reactor: &mut Reactor, window: WindowId) -> bool {
+    let tiled = has_window_in_layout(reactor, space(), SCREEN, window);
+    assert_eq!(
+        tiled,
+        !reactor.layout_manager.layout_engine.is_window_floating(window),
+        "a window either floats or has a tile"
+    );
+    tiled
+}
+
+fn reload(reactor: &mut Reactor, app_rules: Vec<AppWorkspaceRule>) {
+    let mut config = reactor.config.clone();
+    config.virtual_workspaces.app_rules = app_rules;
+    reactor.handle_event(Event::ConfigUpdated(Box::new(config)));
+}
+
+#[test]
+fn a_window_with_evidence_floats_at_its_own_size_and_any_other_tiles() {
+    for evidence in [
+        AutomaticFloat::FixedSize,
+        AutomaticFloat::Settings,
+        AutomaticFloat::Progress,
+    ] {
+        let (apps, mut reactor, window) = opened(&rules(vec![]), utility(Some(evidence)));
+        assert!(!tiles(&mut reactor, window), "{evidence:?}");
+        assert_eq!(apps.windows[&window].frame.size, SIZE, "{evidence:?}");
+        assert!(tiles(&mut reactor, editor()));
+    }
+    let (_, mut reactor, window) = opened(&rules(vec![]), utility(None));
+    assert!(tiles(&mut reactor, window));
+}
+
+#[test]
+fn a_rule_that_mentions_floating_outranks_the_evidence() {
+    let fixed = || utility(Some(AutomaticFloat::FixedSize));
+    for (floating, info, expected) in [
+        (Some(false), fixed(), true),
+        (Some(true), utility(None), false),
+        // A rule about something else leaves the decision alone.
+        (None, fixed(), false),
+        (None, utility(None), true),
+    ] {
+        let mut rule = rule(floating);
+        rule.workspace = Some(WorkspaceSelector::Index(0));
+        let (_, mut reactor, window) = opened(&rules(vec![rule]), info);
+        assert_eq!(tiles(&mut reactor, window), expected, "{floating:?}");
+    }
+    let ignored = AppWorkspaceRule {
+        manage: Some(false),
+        ..rule(None)
+    };
+    let (_, mut reactor, window) = opened(&rules(vec![ignored]), fixed());
+    assert!(!reactor.layout_manager.layout_engine.is_window_floating(window));
+    assert!(!has_window_in_layout(&mut reactor, space(), SCREEN, window));
+    reload(&mut reactor, vec![]);
+    assert!(!tiles(&mut reactor, window));
+}
+
+#[test]
+fn a_reloaded_rule_moves_a_window_between_floating_and_tiling() {
+    let (_, mut reactor, window) = opened(&rules(vec![]), utility(Some(AutomaticFloat::FixedSize)));
+    for (app_rules, expected) in [
+        (vec![rule(Some(false))], true),
+        (vec![rule(Some(true))], false),
+        (vec![rule(Some(false))], true),
+        (vec![], false),
+    ] {
+        reload(&mut reactor, app_rules);
+        assert_eq!(tiles(&mut reactor, window), expected);
+    }
+}
+
+#[test]
+fn a_choice_made_by_hand_outlasts_rules_and_evidence() {
+    for (evidence, tiled_first) in [(Some(AutomaticFloat::FixedSize), false), (None, true)] {
+        let (mut apps, mut reactor, window) = opened(&rules(vec![]), utility(evidence));
+        assert_eq!(tiles(&mut reactor, window), tiled_first);
+        reactor.handle_test_layout_command(LayoutCommand::ToggleWindowFloating);
+        apps.simulate_until_quiet(&mut reactor);
+        assert_eq!(tiles(&mut reactor, window), !tiled_first);
+        for floating in [Some(true), Some(false), None] {
+            reload(&mut reactor, vec![rule(floating)]);
+            assert_eq!(tiles(&mut reactor, window), !tiled_first, "{floating:?}");
+        }
+        // The choice is this window's alone.
+        let second = WindowId::new(2, 2);
+        let mut info = utility(evidence);
+        info.sys_id = Some(WindowServerId::new(20_002));
+        reactor.handle_event(Event::WindowCreated(second, info, None, None));
+        assert_eq!(tiles(&mut reactor, second), tiled_first);
+    }
+}
+
+#[test]
+fn a_floating_workspace_does_not_change_the_choice_made_by_hand() {
+    let (mut apps, mut reactor, window) =
+        opened(&rules(vec![]), utility(Some(AutomaticFloat::FixedSize)));
+    reactor.handle_test_layout_command(LayoutCommand::ToggleWindowFloating);
+    apps.simulate_until_quiet(&mut reactor);
+    assert!(tiles(&mut reactor, window));
+    let floats = |reactor: &Reactor| {
+        [window, editor()].map(|w| reactor.layout_manager.layout_engine.is_window_floating(w))
+    };
+    reactor.handle_test_layout_command(LayoutCommand::ToggleWorkspaceFloating);
+    reload(&mut reactor, vec![rule(Some(true))]);
+    assert_eq!(floats(&reactor), [true, true]);
+    reactor.handle_test_layout_command(LayoutCommand::ToggleWorkspaceFloating);
+    assert_eq!(floats(&reactor), [false, false]);
+}
+
+#[test]
+fn late_evidence_floats_a_tile_at_the_size_it_opened_with() {
+    let (mut apps, mut reactor, window) = opened(&rules(vec![]), utility(None));
+    assert_ne!(apps.windows[&window].frame.size, SIZE);
+    let mut info = utility(Some(AutomaticFloat::Settings));
+    info.sys_id = reactor.windows.window(window).unwrap().info.sys_id;
+    info.frame = apps.windows[&window].frame;
+    reactor.commit_test(|reactor, changes| {
+        reactor.observe_ax_window(changes, window, info);
+    });
+    apps.simulate_until_quiet(&mut reactor);
+    assert!(!tiles(&mut reactor, window));
+    assert_eq!(apps.windows[&window].frame.size, SIZE);
+}
+
+#[test]
+fn a_window_that_could_be_resized_must_say_twice_that_it_cannot() {
+    let (mut apps, mut reactor, window) = opened(&rules(vec![]), utility(None));
+    for expected in [true, false] {
+        let mut info = utility(Some(AutomaticFloat::FixedSize));
+        info.is_resizable = false;
+        info.sys_id = reactor.windows.window(window).unwrap().info.sys_id;
+        info.frame = apps.windows[&window].frame;
+        reactor.commit_test(|reactor, changes| {
+            reactor.observe_ax_window(changes, window, info);
+        });
+        apps.simulate_until_quiet(&mut reactor);
+        assert_eq!(tiles(&mut reactor, window), expected);
+    }
+}
+
+fn finder(evidence: Option<AutomaticFloat>) -> WindowInfo {
+    WindowInfo {
+        bundle_id: Some(FINDER.into()),
+        ..utility(evidence)
+    }
+}
+
+fn opened_in_finder(
+    evidence: Option<AutomaticFloat>,
+) -> (Apps, Reactor, WindowId, std::sync::mpsc::Receiver<Check>) {
+    let settings = rules(vec![]);
+    let mut reactor = test_reactor_with_workspace_settings(&settings);
+    let (tx, rx) = std::sync::mpsc::channel();
+    reactor.channels.installer_tx = Some(tx);
+    let (apps, reactor, window) = opened_on(reactor, &settings, finder(evidence));
+    (apps, reactor, window, rx)
+}
+
+#[test]
+fn a_finder_window_floats_only_while_it_shows_an_installer() {
+    let (mut apps, mut reactor, window, checks) =
+        opened_in_finder(Some(AutomaticFloat::CheckingInstaller));
+    let check = checks.try_iter().last().unwrap();
+    assert_eq!(check.window, window);
+    assert!(!tiles(&mut reactor, window));
+    assert_eq!(apps.windows[&window].frame.size, SIZE);
+
+    // The window goes to other folders and back; each time it is looked at anew.
+    let names = ["Nested", "Tool", "Documents"];
+    for (installer, name) in [true, false, true].into_iter().zip(names) {
+        reactor.handle_event(Event::InstallerChecked(check, installer));
+        apps.simulate_until_quiet(&mut reactor);
+        assert_eq!(tiles(&mut reactor, window), !installer);
+        if installer {
+            assert_eq!(apps.windows[&window].frame.size, SIZE);
+        }
+        assert_eq!(checks.try_iter().count(), 0);
+        reactor.handle_event(Event::WindowTitleChanged(window, name.into()));
+        assert_eq!(checks.try_iter().collect::<Vec<_>>(), [check]);
+        assert_eq!(tiles(&mut reactor, window), !installer, "until the answer");
+    }
+}
+
+#[test]
+fn an_ordinary_finder_window_tiles_and_stays_so_while_it_is_looked_at() {
+    let (mut apps, mut reactor, window, checks) = opened_in_finder(None);
+    assert!(tiles(&mut reactor, window));
+    _ = checks.try_iter().count();
+    // An image was mounted since, so a new look at the window says that it might be one.
+    let mut info = finder(Some(AutomaticFloat::CheckingInstaller));
+    info.sys_id = reactor.windows.window(window).unwrap().info.sys_id;
+    let server = info.sys_id.unwrap();
+    reactor.commit_test(|reactor, changes| {
+        reactor.observe_ax_window(changes, window, info);
+    });
+    apps.simulate_until_quiet(&mut reactor);
+    assert!(tiles(&mut reactor, window));
+
+    // Answers about a window that is gone, or whose id names another one now.
+    let gone = Check {
+        window: WindowId::new(2, 9),
+        server: WindowServerId::new(9),
+    };
+    let reused = Check {
+        window,
+        server: WindowServerId::new(9),
+    };
+    for stale in [gone, reused] {
+        reactor.handle_event(Event::InstallerChecked(stale, true));
+        assert!(tiles(&mut reactor, window));
+    }
+    reactor.handle_event(Event::InstallerChecked(Check { window, server }, true));
+    assert!(!tiles(&mut reactor, window));
+}
+
+#[test]
+fn a_finder_window_tiles_when_nobody_can_look_at_it() {
+    let (_, mut reactor, window) =
+        opened(&rules(vec![]), finder(Some(AutomaticFloat::CheckingInstaller)));
+    assert!(tiles(&mut reactor, window));
+}
+
+#[test]
+fn a_choice_made_by_hand_outlasts_what_a_finder_window_shows() {
+    let (mut apps, mut reactor, window, checks) =
+        opened_in_finder(Some(AutomaticFloat::CheckingInstaller));
+    let check = checks.try_iter().last().unwrap();
+    reactor.handle_test_layout_command(LayoutCommand::ToggleWindowFloating);
+    apps.simulate_until_quiet(&mut reactor);
+    for installer in [true, false, true] {
+        reactor.handle_event(Event::InstallerChecked(check, installer));
+        assert!(tiles(&mut reactor, window));
+    }
+}

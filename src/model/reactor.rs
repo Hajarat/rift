@@ -8,7 +8,7 @@ use crate::actor::app::{AppInfo, AppThreadHandle, WindowId, pid_t};
 use crate::common::log::MetricsCommand;
 use crate::layout_engine::{LayoutCommand, WindowLayoutInfo};
 use crate::model::WindowStore;
-use crate::sys::app::WindowInfo;
+use crate::sys::app::{AutomaticFloat, WindowInfo};
 use crate::sys::screen::SpaceId;
 
 /// Compatibility container for Rust callers. Reactor owns its `WindowStore` directly.
@@ -79,6 +79,8 @@ pub(crate) struct WindowState {
     pub(crate) is_manageable: bool,
     pub(crate) native_transient: bool,
     pub(crate) manage_override: Option<bool>,
+    /// Whether the Finder window was last found to show an installer.
+    pub(crate) shows_installer: Option<bool>,
 }
 
 impl From<WindowInfo> for WindowState {
@@ -89,11 +91,20 @@ impl From<WindowInfo> for WindowState {
             is_manageable: false,
             native_transient: false,
             manage_override: None,
+            shows_installer: None,
         }
     }
 }
 
 impl WindowState {
+    /// Why the window floats when neither a person nor a rule has decided.
+    pub(crate) fn automatic_float(&self) -> Option<AutomaticFloat> {
+        match self.shows_installer {
+            Some(shown) => shown.then_some(AutomaticFloat::Installer),
+            None => self.info.automatic_float,
+        }
+    }
+
     pub(crate) fn layout_info(&self, wid: WindowId) -> WindowLayoutInfo {
         WindowLayoutInfo {
             window_id: wid,

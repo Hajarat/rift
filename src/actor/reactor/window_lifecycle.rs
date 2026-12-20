@@ -7,6 +7,8 @@ use crate::layout_engine::{LayoutCommand, LayoutEvent};
 use crate::model::virtual_workspace::WorkspaceContext;
 use crate::model::window_store::NativeFullscreenTransition;
 use crate::model::{AppRuleEffects, AppRuleResult, WindowRuleContext};
+use crate::sys::app::AutomaticFloat;
+use crate::sys::finder_installer::{self, Check};
 use crate::sys::geometry::SameAs;
 use crate::sys::screen::SpaceId;
 use crate::sys::window_server::{WindowServerId, WindowServerInfo};
@@ -237,6 +239,10 @@ impl Reactor {
             self.window_tx_store.get(&id).and_then(|record| record.target()).is_some()
         });
         let minimized = info.is_minimized;
+        let floated_itself = self
+            .windows
+            .window(wid)
+            .is_some_and(|window| window.automatic_float().is_some());
         let (new, restored, geometry_changed) = if let Some(window) = self.windows.window_mut(wid) {
             let restored = window.info.is_minimized && !minimized;
             let geometry_changed = update_ax_snapshot(window, info, had_target);
@@ -249,6 +255,12 @@ impl Reactor {
             self.windows.set_minimized_visibility(wid, minimized);
         }
         self.refresh_admission_facts(wid, true);
+        let floats_itself = self.windows.window(wid).and_then(|window| window.automatic_float());
+        if new && floats_itself == Some(AutomaticFloat::CheckingInstaller) {
+            self.check_installer(changes, wid);
+        } else if !new && floated_itself != floats_itself.is_some() {
+            self.reapply_automatic_float(changes, wid);
+        }
         if restored {
             self.restore_window_to_active_workspace(changes, wid);
         }
@@ -267,6 +279,51 @@ impl Reactor {
         let readmitted = !new && admitted && !was_admitted;
         let resumed = !minimized && (restored || ax_returned || previous.is_some() || readmitted);
         (new, resumed)
+    }
+
+    /// A Finder window is new or may show another folder: ask whether it is an installer.
+    pub(super) fn check_installer(&mut self, changes: &mut Changes, wid: WindowId) {
+        let Some(server) = self
+            .windows
+            .window(wid)
+            .map(|window| &window.info)
+            .filter(|info| info.is_standard && info.is_root)
+            .filter(|info| info.bundle_id.as_deref() == Some(finder_installer::FINDER))
+            .and_then(|info| info.sys_id)
+        else {
+            return;
+        };
+        let check = Check { window: wid, server };
+        let asked = self.channels.installer_tx.as_ref().is_some_and(|tx| tx.send(check).is_ok());
+        if !asked {
+            self.installer_checked(changes, check, false);
+        }
+    }
+
+    pub(super) fn installer_checked(&mut self, changes: &mut Changes, check: Check, shown: bool) {
+        // The window may have closed meanwhile, and its id may name another one.
+        let Some(window) = self
+            .windows
+            .window_mut(check.window)
+            .filter(|window| window.info.sys_id == Some(check.server))
+        else {
+            return;
+        };
+        let floated_itself = window.automatic_float().is_some();
+        window.shows_installer = Some(shown);
+        if window.automatic_float().is_some() != floated_itself {
+            self.reapply_automatic_float(changes, check.window);
+        }
+    }
+
+    /// Float or tile a window already in a workspace after its evidence changed.
+    fn reapply_automatic_float(&mut self, changes: &mut Changes, wid: WindowId) {
+        if self.windows.workspace_for_window(wid).is_some()
+            && let Some(app) = self.apps.get(&wid.pid)
+        {
+            let info = app.info.clone();
+            self.process_windows_for_app_rules(changes, [wid], info, false);
+        }
     }
 
     pub(super) fn observe_window_minimization(
@@ -622,6 +679,18 @@ fn update_ax_snapshot(
         || window.info.min_size != info.min_size
         || window.info.max_size != info.max_size;
     info.frame = window.info.frame;
+    info.automatic_float = match (window.info.automatic_float, info.automatic_float) {
+        // A minimized window is not asked.
+        (known, _) if info.is_minimized => known,
+        // Only a new window waits for an answer. A tile stays one until there is a finding.
+        (known, seen @ Some(AutomaticFloat::CheckingInstaller)) if known != seen => None,
+        // One that could be resized until now must say otherwise twice.
+        (None, Some(AutomaticFloat::FixedSize)) if window.info.is_resizable => None,
+        (_, seen) => seen,
+    };
+    if window.info.sys_id != info.sys_id {
+        window.shows_installer = None;
+    }
     window.info = info;
     geometry_changed
 }

@@ -2566,7 +2566,7 @@ pub fn render(
         .app_rules
         .push(crate::common::config::AppWorkspaceRule {
             app_id: Some("com.example.Tool".into()),
-            floating: true,
+            floating: Some(true),
             ..Default::default()
         });
     snapshot

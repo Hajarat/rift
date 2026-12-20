@@ -2033,6 +2033,7 @@ mod tests {
             ax_role: None,
             ax_subrole: None,
             ignores_mouse_events: false,
+            automatic_float: None,
         });
         state.is_manageable = true;
         state
@@ -2327,6 +2328,7 @@ mod tests {
                 ax_role: None,
                 ax_subrole: None,
                 ignores_mouse_events: false,
+                automatic_float: None,
             }),
         );
         let _ = window_store.suspend_window_to_native_fullscreen(

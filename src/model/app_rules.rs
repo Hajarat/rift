@@ -26,7 +26,8 @@ pub struct WindowRuleContext<'a> {
 pub struct AppRuleDecision {
     pub manage: Option<bool>,
     pub workspace: Option<WorkspaceSelector>,
-    pub floating: bool,
+    /// What the rule says about floating; None leaves it to the window's own evidence.
+    pub floating: Option<bool>,
     pub position: Option<AppRulePosition>,
     pub size: Option<AppRuleSize>,
     pub focus: bool,
@@ -42,26 +43,39 @@ pub struct AppRuleEffects {
     pub source_workspace: Option<VirtualWorkspaceId>,
     pub workspace_id: VirtualWorkspaceId,
     pub(crate) names_workspace: bool,
+    /// The rule floats the window or, without a rule's word, its own evidence does.
     pub floating: bool,
     pub position: Option<AppRulePosition>,
     pub size: Option<AppRuleSize>,
     pub focus: bool,
     pub was_rule_floating: bool,
+    /// Whether the user floated (true) or tiled this one window, which outranks `floating`.
+    pub(crate) by_hand: Option<bool>,
+    /// The size the window opened with, when it floats on its own evidence.
+    pub(crate) natural_size: Option<CGSize>,
     /// The window took its saved placement and floating state from a layout file.
     pub(crate) restored: bool,
 }
 
 impl AppRuleEffects {
     pub(crate) fn should_float(self, was_floating: bool) -> bool {
-        self.floating || (!self.was_rule_floating && was_floating)
+        match self.by_hand {
+            Some(true) => true,
+            // Only its workspace can still float it, which is no business of rules.
+            Some(false) => was_floating,
+            None => self.floating || (!self.was_rule_floating && was_floating),
+        }
     }
+
+    /// The window floats for a rule or its own evidence, whatever else floats it.
+    pub(crate) fn floats_itself(self) -> bool { self.floating && self.by_hand != Some(false) }
 
     pub(crate) fn floating_placement(
         self,
         window: WindowId,
         space: SpaceId,
     ) -> Option<AppRulePlacement> {
-        (self.floating && (self.position.is_some() || self.size.is_some())).then_some(
+        (self.floats_itself() && (self.position.is_some() || self.size.is_some())).then_some(
             AppRulePlacement {
                 window,
                 space,
@@ -77,7 +91,8 @@ impl AppRuleEffects {
         space: SpaceId,
         was_floating: bool,
     ) -> Option<AppRuleResize> {
-        (!self.should_float(was_floating)).then_some(AppRuleResize {
+        // A floating rule's size is not meant for the tile the user made of the window.
+        (!self.should_float(was_floating) && !self.floating).then_some(AppRuleResize {
             window,
             space,
             workspace_id: self.workspace_id,
@@ -411,7 +426,7 @@ mod tests {
     fn tag_mask_requires_all_bits_and_known_tags() {
         let engine = AppRuleEngine::new(&[AppWorkspaceRule {
             window_tags: Some(130),
-            floating: true,
+            floating: Some(true),
             ..Default::default()
         }]);
         for (tags, matches) in [
@@ -449,7 +464,7 @@ mod tests {
         let rule = AppWorkspaceRule {
             app_id: Some("com.example.Editor".into()),
             workspace: None,
-            floating: true,
+            floating: Some(true),
             position: Some(AppRulePosition { x: 0.4, y: 0.7 }),
             size: Some(toml::from_str("w = 640\nh = 480").unwrap()),
             focus: true,
@@ -467,7 +482,7 @@ mod tests {
             Some(AppRuleDecision {
                 manage: Some(true),
                 workspace: None,
-                floating: true,
+                floating: Some(true),
                 position: Some(AppRulePosition { x: 0.4, y: 0.7 }),
                 size: Some(AppRuleSize { w: Some(640.0), h: Some(480.0) }),
                 focus: true,

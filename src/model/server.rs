@@ -208,6 +208,7 @@ impl<'de> Deserialize<'de> for RuntimeWindowData {
             ax_role: None,
             ax_subrole: None,
             ignores_mouse_events: false,
+            automatic_float: None,
         };
 
         Ok(RuntimeWindowData {
@@ -326,6 +327,7 @@ mod tests {
             ax_role: None,
             ax_subrole: None,
             ignores_mouse_events: false,
+            automatic_float: None,
         };
         let data = RuntimeWindowData {
             layout_frame: None,

@@ -320,6 +320,9 @@ pub enum Event {
     ),
     WindowFrameWriteFailed(WindowId, TransactionId),
     WindowTitleChanged(WindowId, String),
+    /// Whether the Finder window shows an app's installer.
+    #[serde(skip)]
+    InstallerChecked(crate::sys::finder_installer::Check, bool),
     MenuOpened(pid_t),
     MenuClosed(pid_t),
 
@@ -489,6 +492,12 @@ impl Reactor {
         reactor.channels.stack_line_tx = Some(stack_line_tx);
         reactor.channels.overlay_tx = Some(overlay_tx);
         reactor.channels.events_tx = Some(events_tx_clone.clone());
+        let installer_events = events_tx_clone.clone();
+        reactor.channels.installer_tx = crate::sys::finder_installer::spawn(move |check, shown| {
+            installer_events.send(Event::InstallerChecked(check, shown));
+        })
+        .inspect_err(|error| warn!(%error, "Finder installers will tile"))
+        .ok();
         let query_handle = ReactorQueryHandle::new(events_tx_clone.clone());
         thread::Builder::new()
             .name("reactor".to_string())
@@ -552,6 +561,7 @@ impl Reactor {
                 event_broadcaster: broadcast_tx,
                 wm_sender: None,
                 events_tx: None,
+                installer_tx: None,
             },
             last_sls_notification_ids: Vec::new(),
             last_layout_modes_by_space: HashMap::default(),
@@ -1608,6 +1618,10 @@ impl Reactor {
             self.suppress_auto_workspace_switch_until_input = false;
         }
 
+        if let Event::ApplicationMainWindowChanged(_, Some(window), _) = event {
+            self.check_installer(changes, window);
+        }
+
         match event {
             Event::TopologyInvalidated(revision) => {
                 self.invalidate_native_topology(revision);
@@ -2147,6 +2161,7 @@ impl Reactor {
                 {
                     let old_title = std::mem::replace(&mut window.info.title, new_title.clone());
                     self.maybe_reapply_app_rules_for_window(changes, wid);
+                    self.check_installer(changes, wid);
                     changes.title_changed = Some((wid, old_title, new_title));
                     changes.overview_changed = true;
                 }
@@ -2525,6 +2540,10 @@ impl Reactor {
             }
             Event::StackFinished(generation) => {
                 self.advance_stacking(generation, false);
+                return Ok(());
+            }
+            Event::InstallerChecked(check, shown) => {
+                self.installer_checked(changes, check, shown);
                 return Ok(());
             }
             Event::FocusInput => return Ok(()),

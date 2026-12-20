@@ -4357,6 +4357,7 @@ mod tests {
                 ax_role: None,
                 ax_subrole: None,
                 ignores_mouse_events: false,
+                automatic_float: None,
             },
         }
     }

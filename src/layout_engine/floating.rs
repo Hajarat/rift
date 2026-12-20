@@ -49,6 +49,10 @@ pub(crate) struct FloatingManager {
     /// rules set it again when they apply. Saved and loaded like `by_hand`.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     by_rule: BTreeSet<WindowId>,
+    /// Windows the user tiled by hand. Neither a rule nor the window's own evidence floats one
+    /// again; only its workspace or the user does. Saved and loaded like `by_hand`.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    hand_tiled: BTreeSet<WindowId>,
     /// Set in every file saved with the reasons: in a file without it, an empty `by_hand` and
     /// `by_rule` say nothing.
     #[serde(default)]
@@ -82,23 +86,26 @@ impl FloatingManager {
     pub(crate) fn reasons_saved(&self) -> bool { self.reasons_saved }
 
     /// Saved floating windows leave the live marker set: they exist as restoration candidates
-    /// until they match a window. Returns them, the ones floated by hand and the ones an app rule
-    /// floated.
-    pub(crate) fn take_persisted_windows(&mut self) -> [BTreeSet<WindowId>; 3] {
+    /// until they match a window. Returns them, the ones floated by hand, the ones an app rule
+    /// floated and the windows tiled by hand.
+    pub(crate) fn take_persisted_windows(&mut self) -> [BTreeSet<WindowId>; 4] {
         [
             std::mem::take(&mut self.floating_windows),
             std::mem::take(&mut self.by_hand),
             std::mem::take(&mut self.by_rule),
+            std::mem::take(&mut self.hand_tiled),
         ]
     }
 
     /// The serialized view of `windows`, which are live and pending floating windows alike, of
-    /// which `by_hand` were floated by hand and `by_rule` by an app rule.
+    /// which `by_hand` were floated by hand and `by_rule` by an app rule. `hand_tiled` are other
+    /// saved windows.
     pub(crate) fn persisted_view(
         &self,
         windows: impl Iterator<Item = WindowId>,
         by_hand: BTreeSet<WindowId>,
         by_rule: BTreeSet<WindowId>,
+        hand_tiled: BTreeSet<WindowId>,
     ) -> Self {
         let floating_windows: BTreeSet<_> = windows.collect();
         Self {
@@ -107,6 +114,7 @@ impl FloatingManager {
                 .filter(|focus| floating_windows.contains(focus)),
             by_hand: by_hand.intersection(&floating_windows).copied().collect(),
             by_rule: by_rule.intersection(&floating_windows).copied().collect(),
+            hand_tiled,
             reasons_saved: true,
             floating_windows,
             ..Self::default()
@@ -125,6 +133,35 @@ impl FloatingManager {
     pub(crate) fn add_floating_by_hand(&mut self, window_id: WindowId) {
         self.add_floating(window_id);
         self.by_hand.insert(window_id);
+        self.hand_tiled.remove(&window_id);
+    }
+
+    /// The user tiles a window with toggle_window_floating.
+    pub(crate) fn tile_by_hand(&mut self, window_id: WindowId) {
+        self.remove_floating(window_id);
+        self.hand_tiled.insert(window_id);
+    }
+
+    /// Whether the user floated (true) or tiled this one window; None leaves it to others.
+    pub(crate) fn chosen_by_hand(&self, window_id: WindowId) -> Option<bool> {
+        if self.hand_tiled.contains(&window_id) {
+            Some(false)
+        } else {
+            self.floated_by_hand(window_id).then_some(true)
+        }
+    }
+
+    pub(crate) fn set_tiled_by_hand(&mut self, window_id: WindowId, tiled: bool) {
+        if tiled {
+            self.hand_tiled.insert(window_id);
+        } else {
+            self.hand_tiled.remove(&window_id);
+        }
+    }
+
+    /// Neither a rule nor the window's own evidence floats it any more.
+    pub(crate) fn drop_rule_reason(&mut self, window_id: WindowId) {
+        self.by_rule.remove(&window_id);
     }
 
     /// An app rule floats the window.
@@ -243,6 +280,7 @@ impl FloatingManager {
             &mut self.floating_windows,
             &mut self.by_hand,
             &mut self.by_rule,
+            &mut self.hand_tiled,
             &mut self.detached,
         ] {
             if set.remove(&from) {
@@ -291,6 +329,7 @@ impl FloatingManager {
         let _ = self.floating_windows.remove_all_for_pid(pid);
         self.by_hand.retain(|w| w.pid != pid);
         self.by_rule.retain(|w| w.pid != pid);
+        self.hand_tiled.retain(|w| w.pid != pid);
         self.detached.retain(|w| w.pid != pid);
         self.opened.retain(|w, _| w.pid != pid);
         self.fullscreen_windows.retain(|w, _| w.pid != pid);

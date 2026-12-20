@@ -1,3 +1,4 @@
+// Modified in the Hajarat/rift fork, December 2026: positive evidence for windows that float by themselves.
 use std::ffi::c_void;
 use std::panic::AssertUnwindSafe;
 use std::path::PathBuf;
@@ -11,6 +12,7 @@ use objc2_core_foundation::{CGRect, CGSize};
 use objc2_foundation::{NSObject, NSObjectProtocol, NSString, ns_string};
 use serde::{Deserialize, Serialize};
 
+use super::finder_installer;
 use super::geometry::CGRectDef;
 use super::window_server::{WindowServerId, WindowServerInfo, window_snapshot};
 use crate::sys::axuielement::{
@@ -208,6 +210,68 @@ pub struct WindowInfo {
     pub ax_subrole: Option<String>,
     #[serde(default)]
     pub(crate) ignores_mouse_events: bool,
+    #[serde(skip)]
+    pub(crate) automatic_float: Option<AutomaticFloat>,
+}
+
+/// What shows that a window is a utility that should float at its own size. Each is something
+/// the window states about itself; a title, a small size or a failed query is not enough.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AutomaticFloat {
+    /// The window says that its size cannot be changed.
+    FixedSize,
+    /// SwiftUI marks it as the app's settings window.
+    Settings,
+    /// Its size is restricted and it shows a progress indicator of its own.
+    Progress,
+    /// A Finder window showing an app's installer.
+    Installer,
+    /// A new Finder window that may turn out to show an installer. It floats until that is
+    /// known, so that an installer is not resized and the other windows move once at most.
+    CheckingInstaller,
+}
+
+/// The identifier SwiftUI gives the window of a `Settings` scene.
+const SWIFTUI_SETTINGS_WINDOW: &str = "com_apple_SwiftUI_Settings_window";
+
+/// The evidence an independent standard window gives. `resizable` is None if it did not say,
+/// and `limits` are the smallest and largest size WindowServer allows, zero where unknown.
+fn automatic_float(
+    element: &AXUIElement,
+    resizable: Option<bool>,
+    limits: Option<(CGSize, CGSize)>,
+    bundle_id: Option<&str>,
+) -> Option<AutomaticFloat> {
+    if bundle_id == Some(finder_installer::FINDER) && finder_installer::is_possible(element) {
+        return Some(AutomaticFloat::CheckingInstaller);
+    }
+    if is_fixed_size(resizable, limits) && !element.fullscreen().unwrap_or(false) {
+        return Some(AutomaticFloat::FixedSize);
+    }
+    if element
+        .identifier()
+        .is_ok_and(|identifier| identifier == SWIFTUI_SETTINGS_WINDOW)
+    {
+        return Some(AutomaticFloat::Settings);
+    }
+    let restricted = limits.is_some_and(|(min, max)| has_fixed_axis(min, max));
+    let shows_progress = || {
+        element.children().is_ok_and(|children| {
+            children
+                .iter()
+                .any(|child| child.role().is_ok_and(|role| role == "AXProgressIndicator"))
+        })
+    };
+    (restricted && shows_progress()).then_some(AutomaticFloat::Progress)
+}
+
+/// The window must say so itself, and WindowServer must not know of a range it can take.
+fn is_fixed_size(resizable: Option<bool>, limits: Option<(CGSize, CGSize)>) -> bool {
+    resizable == Some(false)
+        && limits.is_none_or(|(min, max)| {
+            let varies = |min: f64, max: f64| min > 0. && max > min;
+            !varies(min.width, max.width) && !varies(min.height, max.height)
+        })
 }
 
 pub(crate) struct AxWindowObservation {
@@ -288,17 +352,25 @@ impl WindowInfo {
         } else {
             server_info_hint
         };
-        let is_resizable = element.can_resize().unwrap_or(true)
+        let resizable = element.can_resize().ok();
+        let is_resizable = resizable.unwrap_or(true)
             && !server_info.is_some_and(|info| has_fixed_axis(info.min_frame, info.max_frame));
         let (bundle_id, path) = if is_window && let Some(info) = server_info {
             bundle_info_for_pid(info.pid)
         } else {
             (None, None)
         };
+        let is_root = attributes.parent.is_none();
+        let automatic_float = (is_standard && is_root && !is_minimized)
+            .then(|| {
+                let limits = server_info.map(|info| (info.min_frame, info.max_frame));
+                automatic_float(element, resizable, limits, bundle_id.as_deref())
+            })
+            .flatten();
         let info = WindowInfo {
             has_native_tabs: is_standard && element.has_native_tabs(),
             is_standard,
-            is_root: attributes.parent.is_none(),
+            is_root,
             is_minimized,
             is_resizable,
             min_size: server_info.map(|info| info.min_frame),
@@ -311,6 +383,7 @@ impl WindowInfo {
             ax_role,
             ax_subrole,
             ignores_mouse_events: attributes.ignores_events(),
+            automatic_float,
         };
 
         Ok(AxWindowObservation {
@@ -352,6 +425,23 @@ mod resize_tests {
         assert!(has_fixed_axis(min, min));
         assert!(has_fixed_axis(min, CGSize::new(404.0, 600.0)));
         assert!(has_fixed_axis(min, CGSize::new(800.0, 88.0)));
+    }
+
+    #[test]
+    fn only_a_window_that_says_so_has_a_fixed_size() {
+        let size = CGSize::new(404.0, 88.0);
+        let larger = CGSize::new(800.0, 600.0);
+        assert!(is_fixed_size(Some(false), None));
+        assert!(is_fixed_size(Some(false), Some((size, size))));
+        assert!(is_fixed_size(Some(false), Some((CGSize::ZERO, CGSize::ZERO))));
+        // A failed query, a window that can be resized, and a known range of sizes.
+        assert!(!is_fixed_size(None, Some((size, size))));
+        assert!(!is_fixed_size(Some(true), Some((size, size))));
+        assert!(!is_fixed_size(Some(false), Some((size, larger))));
+        assert!(!is_fixed_size(
+            Some(false),
+            Some((size, CGSize::new(404.0, 600.0)))
+        ));
     }
 
     #[test]

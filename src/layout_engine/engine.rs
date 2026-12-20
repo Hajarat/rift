@@ -25,7 +25,9 @@ use crate::layout_engine::systems::{
     WindowQuery,
 };
 use crate::layout_engine::utils::compute_tiling_area;
-use crate::model::app_rules::{AppRuleFrame, AppRuleOutcome, AppRuleResize, AppRuleWorkspaceFocus};
+use crate::model::app_rules::{
+    AppRuleFrame, AppRuleOutcome, AppRulePlacement, AppRuleResize, AppRuleWorkspaceFocus,
+};
 use crate::model::virtual_workspace::{
     VirtualWorkspace, VirtualWorkspaceId, WorkspaceContext, WorkspaceStore,
 };
@@ -1827,6 +1829,9 @@ impl LayoutEngine {
 
         if !preserve_floating || for_flag {
             self.floating.remove_floating(wid);
+            if !preserve_floating {
+                self.floating.set_tiled_by_hand(wid, false);
+            }
             // Only a float that travels needs the workspace it left.
             window_store.forget_departed(wid);
         } else {
@@ -2216,10 +2221,11 @@ impl LayoutEngine {
         let should_float = effects.should_float(was_floating);
         // A restored window floats for the reasons its saved entry gave it.
         if !effects.restored {
-            if should_float && effects.floating {
+            if should_float && effects.floats_itself() {
                 self.floating.add_floating_by_rule(window);
             } else if should_float {
                 self.floating.add_floating(window);
+                self.floating.drop_rule_reason(window);
             } else if was_floating {
                 self.floating.remove_floating(window);
             }
@@ -2229,6 +2235,24 @@ impl LayoutEngine {
             effects.floating_placement(window, space).map(AppRuleFrame::Place).or_else(|| {
                 effects.tiled_resize(window, space, was_floating).map(AppRuleFrame::Resize)
             });
+        // A tile that turns out to be a utility takes back the size it opened with.
+        if app_rule_outcome.frame.is_none()
+            && effects.source_workspace.is_some()
+            && !effects.restored
+            && !was_floating
+            && effects.floats_itself()
+            && let Some(size) = effects.natural_size
+        {
+            app_rule_outcome.frame = Some(AppRuleFrame::Place(AppRulePlacement {
+                window,
+                space,
+                position: None,
+                size: Some(crate::common::config::AppRuleSize {
+                    w: Some(size.width),
+                    h: Some(size.height),
+                }),
+            }));
+        }
 
         effects.focus.then_some((window, effects.workspace_id))
     }
@@ -2795,7 +2819,7 @@ impl LayoutEngine {
                         wid, ws_id
                     );
                 }
-                self.floating.remove_floating(wid);
+                self.floating.tile_by_hand(wid);
                 self.floating.set_last_focus(None);
                 self.record_focus(window_store, wid);
             } else {
@@ -3969,6 +3993,9 @@ impl LayoutEngine {
             }
             return Ok(None);
         }
+        let automatic = window_store.window(window_id).and_then(|w| w.automatic_float());
+        let rule_says = decision.as_ref().and_then(|decision| decision.floating);
+        let floating = rule_says.unwrap_or(automatic.is_some());
         let workspace_context = workspace_context.into();
         let space = workspace_context.space;
         let observation =
@@ -3986,7 +4013,7 @@ impl LayoutEngine {
                 Some(&title),
                 size,
                 context.app_bundle_id,
-                Some(decision.as_ref().is_some_and(|decision| decision.floating)),
+                Some(floating),
             )
         });
         // A persistence match is an explicit restoration of the user's previous
@@ -4006,11 +4033,21 @@ impl LayoutEngine {
                 window_id,
                 workspace_context,
                 decision,
+                floating,
                 !reapply_workspace_rule,
             )
             .map(|result| match result {
                 AppRuleResult::Managed(effects) => {
-                    Some(AppRuleResult::Managed(AppRuleEffects { restored, ..effects }))
+                    let natural_size = window_store
+                        .window(window_id)
+                        .filter(|_| rule_says.is_none() && floating)
+                        .map(|window| window.info.frame.size);
+                    Some(AppRuleResult::Managed(AppRuleEffects {
+                        restored,
+                        by_hand: self.floating.chosen_by_hand(window_id),
+                        natural_size,
+                        ..effects
+                    }))
                 }
                 rejected => Some(rejected),
             })
@@ -6725,7 +6762,7 @@ mod flag_floating_tests {
             let settings = VirtualWorkspaceSettings {
                 app_rules: vec![crate::common::config::AppWorkspaceRule {
                     app_id: Some("com.example.calculator".into()),
-                    floating: true,
+                    floating: Some(true),
                     ..Default::default()
                 }],
                 ..VirtualWorkspaceSettings::default()
@@ -7630,10 +7667,12 @@ mod hidden_floating_workspace_tests {
                 ax_role: None,
                 ax_subrole: None,
                 ignores_mouse_events: false,
+                automatic_float: None,
             },
             frame_monotonic: frame,
             is_manageable: true,
             manage_override: None,
+            shows_installer: None,
         }
     }
 
@@ -7761,7 +7800,7 @@ mod hidden_floating_workspace_tests {
         let mut settings = VirtualWorkspaceSettings::default();
         settings.app_rules.push(AppWorkspaceRule {
             app_id: Some("com.apple.Calculator".into()),
-            floating: true,
+            floating: Some(true),
             ..Default::default()
         });
         let space = SpaceId::new(900);
@@ -7893,7 +7932,7 @@ mod hidden_floating_workspace_tests {
         settings.app_rules.push(AppWorkspaceRule {
             app_id: Some("com.apple.Calculator".into()),
             workspace: Some(WorkspaceSelector::Index(1)),
-            floating: true,
+            floating: Some(true),
             ..Default::default()
         });
         let space = SpaceId::new(1);
@@ -8083,7 +8122,7 @@ mod hidden_floating_workspace_tests {
         let mut settings = VirtualWorkspaceSettings::default();
         settings.app_rules.push(AppWorkspaceRule {
             app_id: Some("com.apple.Calculator".into()),
-            floating: true,
+            floating: Some(true),
             ..Default::default()
         });
         let (left, right) = (SpaceId::new(1), SpaceId::new(2));

@@ -133,6 +133,7 @@ impl LayoutEngine {
             self.floating_positions.remove_workspace_window(previous, live);
         }
         self.transfer_persistent_window_identity(old, live);
+        self.floating.set_tiled_by_hand(live, saved.hand_tiled);
         if let Some(frame) = saved.frame {
             // A floating workspace holds its floats; a tiled one only its tiles.
             if !self.workspaces[saved.workspace].floating {

@@ -160,9 +160,11 @@ pub struct AppWorkspaceRule {
     /// Target workspace index (0 based) OR workspace name. If None, window goes to active workspace.
     #[setting(custom)]
     pub workspace: Option<WorkspaceSelector>,
+    /// `true` floats matching windows and `false` tiles them. When omitted, a window that is
+    /// clearly a utility floats and any other tiles.
     #[serde(default)]
     #[setting(custom)]
-    pub floating: bool,
+    pub floating: Option<bool>,
     /// Initial normalized position for a floating window. `(0, 0)` is the top-left
     /// and `(1, 1)` is the bottom-right of the available screen area.
     #[setting(custom)]
@@ -515,7 +517,7 @@ impl VirtualWorkspaceSettings {
                         index
                     ));
                 }
-                if !rule.floating {
+                if rule.floating != Some(true) {
                     issues.push(format!(
                         "App rule {} specifies position, but position only applies when floating = true",
                         index
@@ -564,7 +566,7 @@ impl VirtualWorkspaceSettings {
 
             if rule.manage == Some(false)
                 && (rule.workspace.is_some()
-                    || rule.floating
+                    || rule.floating == Some(true)
                     || rule.position.is_some()
                     || resize.is_some()
                     || rule.focus)

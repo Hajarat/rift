@@ -148,6 +148,7 @@ pub(super) struct Channels {
     pub event_broadcaster: BroadcastSender,
     pub wm_sender: Option<wm_controller::Sender>,
     pub events_tx: Option<actor::Sender<Event>>,
+    pub installer_tx: Option<crate::sys::finder_installer::Sender>,
 }
 
 /// Manages layout engine state

@@ -1076,8 +1076,10 @@ pub(super) fn rules(ui: Ui, model: &Rc<Model>) -> Page {
 fn rule_behavior(rule: &AppWorkspaceRule) -> String {
     let mut parts = vec![if rule.manage == Some(false) {
         "Ignore".into()
-    } else if rule.floating {
+    } else if rule.floating == Some(true) {
         "Floating".into()
+    } else if rule.floating == Some(false) {
+        "Tiled".into()
     } else if rule.manage == Some(true) {
         "Manage".into()
     } else {
@@ -1625,18 +1627,23 @@ fn rule_detail(ui: Ui, model: &Rc<Model>, i: usize) -> Page {
     );
     let actions = Section::new(&ui, "Window behavior")
         .row(workspace)
-        .row(f.switch(
+        .row(f.popup(
             "Floating",
-            move |s| s.virtual_workspaces.app_rules.get(i).is_some_and(|r| r.floating),
+            vec![
+                ("Automatic", None),
+                ("Float", Some(true)),
+                ("Tile", Some(false)),
+            ],
+            move |s| s.virtual_workspaces.app_rules.get(i).and_then(|r| r.floating),
             move |s, v| {
                 if let Some(r) = s.virtual_workspaces.app_rules.get_mut(i) {
                     r.floating = v;
-                    if !v {
+                    if v != Some(true) {
                         r.position = None;
                     }
                 }
             },
-        ))
+        ).help("Automatic floats utility windows, such as fixed-size and settings windows, and tiles the rest."))
         .row(f.switch(
             "Focus window",
             move |s| s.virtual_workspaces.app_rules.get(i).is_some_and(|r| r.focus),
@@ -1694,7 +1701,7 @@ fn rule_detail(ui: Ui, model: &Rc<Model>, i: usize) -> Page {
             },
         );
         f.enabled(&row, move |s| {
-            s.virtual_workspaces.app_rules.get(i).is_some_and(|r| r.floating)
+            s.virtual_workspaces.app_rules.get(i).is_some_and(|r| r.floating == Some(true))
         });
         geometry = geometry.row(row);
     }

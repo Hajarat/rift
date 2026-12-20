@@ -196,7 +196,7 @@ impl PersistedLayout {
     /// fingerprint without a location has nowhere to restore it to: both are dropped here.
     fn resolve_locations(&mut self, positions: FloatingPositionStore) {
         let recorded = self.floating.reasons_saved();
-        let [marked, by_hand, by_rule] = self.floating.take_persisted_windows();
+        let [marked, by_hand, by_rule, hand_tiled] = self.floating.take_persisted_windows();
         let windows = &mut self.identities.windows;
         let pending = &mut self.pending;
         for (workspace, window, frame) in positions.into_sorted() {
@@ -209,6 +209,7 @@ impl PersistedLayout {
                     frame: Some(frame),
                     by_hand: by_hand.contains(&window),
                     by_rule: by_rule.contains(&window),
+                    hand_tiled: hand_tiled.contains(&window),
                     recorded,
                 });
             }
@@ -242,6 +243,7 @@ impl PersistedLayout {
                                 frame: None,
                                 by_hand: false,
                                 by_rule: false,
+                                hand_tiled: hand_tiled.contains(&window),
                                 recorded: true,
                             });
                             return true;
@@ -315,6 +317,7 @@ impl LayoutEngine {
         };
         let mut by_hand = crate::common::collections::BTreeSet::new();
         let mut by_rule = crate::common::collections::BTreeSet::new();
+        let mut hand_tiled = crate::common::collections::BTreeSet::new();
         let mut reasons = |window, hand: bool, rule: bool| {
             if hand {
                 by_hand.insert(window);
@@ -334,6 +337,9 @@ impl LayoutEngine {
                 floating.store(saved.workspace, window, frame);
             }
             reasons(window, saved.by_hand, saved.by_rule);
+            if saved.hand_tiled {
+                hand_tiled.insert(window);
+            }
         }
         for (window, state) in window_store.iter_windows() {
             // An unassigned window has no restorable location, and tiled windows carry no frame.
@@ -346,6 +352,9 @@ impl LayoutEngine {
                 self.floating.floated_by_hand(window),
                 self.floating.floated_by_rule(window),
             );
+            if self.floating.chosen_by_hand(window) == Some(false) {
+                hand_tiled.insert(window);
+            }
             if self.floating.is_floating(window) {
                 // A hidden window's live frame is its parked position, not its placement.
                 let stored = self.floating_positions.get(workspace, window).filter(|_| {
@@ -361,6 +370,7 @@ impl LayoutEngine {
                 floating.positioned_windows(),
                 by_hand,
                 by_rule,
+                hand_tiled,
             ),
             floating_positions: &floating,
             workspaces: &self.workspaces,

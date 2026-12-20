@@ -60,10 +60,12 @@ fn live_state(window: WindowId) -> WindowState {
             ax_role: None,
             ax_subrole: None,
             ignores_mouse_events: false,
+            automatic_float: None,
         },
         frame_monotonic: frame,
         is_manageable: true,
         manage_override: None,
+        shows_installer: None,
     }
 }
 
@@ -1093,7 +1095,7 @@ mod floating_records_and_shown_windows {
         let mut settings = VirtualWorkspaceSettings::default();
         settings.app_rules.push(AppWorkspaceRule {
             app_id: Some("com.apple.Calculator".into()),
-            floating: true,
+            floating: Some(true),
             ..Default::default()
         });
         let (left, right) = (SpaceId::new(900), SpaceId::new(901));
@@ -1235,7 +1237,7 @@ mod floating_records_and_shown_windows {
         let mut settings = VirtualWorkspaceSettings::default();
         settings.app_rules.push(AppWorkspaceRule {
             app_id: Some("com.apple.Calculator".into()),
-            floating: true,
+            floating: Some(true),
             ..Default::default()
         });
         let (s1, s2) = (SpaceId::new(900), SpaceId::new(901));
@@ -1297,7 +1299,7 @@ mod floating_records_and_shown_windows {
         let mut settings = VirtualWorkspaceSettings::default();
         settings.app_rules.push(AppWorkspaceRule {
             app_id: Some("com.apple.Calculator".into()),
-            floating: true,
+            floating: Some(true),
             ..Default::default()
         });
         let space = SpaceId::new(900);
@@ -1633,7 +1635,7 @@ mod floating_records_and_shown_windows {
         let mut settings = VirtualWorkspaceSettings::default();
         settings.app_rules.push(AppWorkspaceRule {
             app_id: Some("com.apple.Calculator".into()),
-            floating: true,
+            floating: Some(true),
             ..Default::default()
         });
         let space = SpaceId::new(900);
@@ -1740,7 +1742,7 @@ mod floating_records_and_shown_windows {
         let mut settings = VirtualWorkspaceSettings::default();
         settings.app_rules.push(AppWorkspaceRule {
             app_id: Some("com.apple.Calculator".into()),
-            floating: true,
+            floating: Some(true),
             focus: true,
             ..Default::default()
         });
@@ -1814,7 +1816,7 @@ mod floating_records_and_shown_windows {
         settings.app_rules.push(AppWorkspaceRule {
             app_id: Some("com.example.Chat".into()),
             title_substring: Some("Chat".into()),
-            floating: true,
+            floating: Some(true),
             focus: true,
             ..Default::default()
         });
@@ -1909,7 +1911,7 @@ mod floating_records_and_shown_windows {
         let mut settings = VirtualWorkspaceSettings::default();
         settings.app_rules.push(AppWorkspaceRule {
             app_id: Some("com.apple.Calculator".into()),
-            floating: true,
+            floating: Some(true),
             ..Default::default()
         });
         let (left, right) = (SpaceId::new(1), SpaceId::new(2));
@@ -1951,7 +1953,7 @@ mod floating_records_and_shown_windows {
         let mut settings = VirtualWorkspaceSettings::default();
         settings.app_rules.push(AppWorkspaceRule {
             app_id: Some("com.apple.Calculator".into()),
-            floating: true,
+            floating: Some(true),
             ..Default::default()
         });
         let (left, right) = (SpaceId::new(1), SpaceId::new(2));
@@ -2015,7 +2017,7 @@ mod floating_records_and_shown_windows {
         let mut with_rule = VirtualWorkspaceSettings::default();
         with_rule.app_rules.push(AppWorkspaceRule {
             app_id: Some("com.apple.Calculator".into()),
-            floating: true,
+            floating: Some(true),
             ..Default::default()
         });
         let (left, right) = (SpaceId::new(900), SpaceId::new(901));
@@ -2083,6 +2085,64 @@ mod floating_records_and_shown_windows {
         assert!(eng.is_window_floating(calculator) && !eng.floating.floated_by_rule(calculator));
     }
 
+    /// Tiling a window by hand is saved and loaded, and outranks the rule that floats it until
+    /// the user floats the window again.
+    #[test]
+    fn a_window_tiled_by_hand_stays_tiled_after_a_restart() {
+        let mut settings = VirtualWorkspaceSettings::default();
+        settings.app_rules.push(AppWorkspaceRule {
+            app_id: Some("com.apple.Calculator".into()),
+            floating: Some(true),
+            ..Default::default()
+        });
+        let space = SpaceId::new(900);
+        let calculator = WindowId::new(9, 1);
+        let mut eng = LayoutEngine::new(&settings, &LayoutSettings::default());
+        let mut st = WindowStore::default();
+        let _ = eng.handle_event(
+            &mut st,
+            LayoutEvent::SpaceExposed(space, CGSize::new(1440., 900.)),
+        );
+        let toggle = |eng: &mut LayoutEngine, st: &mut WindowStore| {
+            let _ = eng.handle_event(st, LayoutEvent::WindowFocused(space, calculator));
+            let _ = eng.handle_command(
+                st,
+                Some(space),
+                &[space],
+                &Default::default(),
+                LayoutCommand::ToggleWindowFloating,
+            );
+        };
+        open_with_app_rule(&mut eng, &mut st, space, calculator, "com.apple.Calculator");
+        assert!(eng.is_window_floating(calculator));
+        toggle(&mut eng, &mut st);
+        for _ in 0..2 {
+            let saved = eng.serialize_to_string(&st);
+            assert!(saved.contains("hand_tiled"), "{saved}");
+            eng = LayoutEngine::deserialize_from_str(&saved).unwrap();
+            eng.finish_loading(&settings, &LayoutSettings::default()).unwrap();
+            // Saved again before the app is back, the choice is still there.
+            let pending = eng.serialize_to_string(&WindowStore::default());
+            assert!(pending.contains("hand_tiled"), "{pending}");
+            st = WindowStore::default();
+            for _ in 0..2 {
+                open_with_app_rule(&mut eng, &mut st, space, calculator, "com.apple.Calculator");
+                assert!(!eng.is_window_floating(calculator));
+            }
+        }
+        toggle(&mut eng, &mut st);
+        open_with_app_rule(&mut eng, &mut st, space, calculator, "com.apple.Calculator");
+        assert!(eng.is_window_floating(calculator));
+        assert!(!eng.serialize_to_string(&st).contains("hand_tiled"));
+
+        // A window that takes the id of a closed one starts without its choice.
+        toggle(&mut eng, &mut st);
+        let _ = eng.handle_event(&mut st, LayoutEvent::WindowRemoved(calculator));
+        st.remove_window(calculator);
+        open_with_app_rule(&mut eng, &mut st, space, calculator, "com.apple.Calculator");
+        assert!(eng.is_window_floating(calculator));
+    }
+
     /// Random journeys through everything that changes why or where a window floats: opening
     /// (reusing closed window ids), closing, floating by hand, the workspace flag, switching and
     /// moving workspaces, macOS moving windows, minimising, re-applying app rules, saving and
@@ -2136,7 +2196,7 @@ mod floating_records_and_shown_windows {
                 }
                 settings.app_rules.push(AppWorkspaceRule {
                     app_id: Some(RULE_APP.into()),
-                    floating: true,
+                    floating: Some(true),
                     ..Default::default()
                 });
                 let mut eng = LayoutEngine::new(&settings, &LayoutSettings::default());
@@ -3081,7 +3141,7 @@ mod floating_changes_focus_and_reasons {
             app_id: Some("com.example.Mover".into()),
             title_regex: Some("Done".into()),
             workspace: Some(WorkspaceSelector::Index(1)),
-            floating: false,
+            floating: Some(false),
             ..Default::default()
         });
         let mut eng = LayoutEngine::new(&settings, &LayoutSettings::default());
@@ -3425,7 +3485,7 @@ mod floating_changes_focus_and_reasons {
         let mut settings = VirtualWorkspaceSettings::default();
         settings.app_rules.push(AppWorkspaceRule {
             app_id: Some("com.apple.Calculator".into()),
-            floating: true,
+            floating: Some(true),
             ..Default::default()
         });
         let layout_settings = LayoutSettings::default();
@@ -4478,7 +4538,7 @@ mod verify_9_floating_repros {
         let mut with_rule = VirtualWorkspaceSettings::default();
         with_rule.app_rules.push(AppWorkspaceRule {
             app_id: Some("com.apple.Calculator".into()),
-            floating: true,
+            floating: Some(true),
             ..Default::default()
         });
         let s1 = SpaceId::new(10);
@@ -4540,7 +4600,7 @@ mod verify_9_floating_repros {
         let mut with_rule = VirtualWorkspaceSettings::default();
         with_rule.app_rules.push(AppWorkspaceRule {
             app_id: Some("com.apple.Calculator".into()),
-            floating: true,
+            floating: Some(true),
             ..Default::default()
         });
         let s1 = SpaceId::new(10);
@@ -4598,7 +4658,7 @@ mod verify_9_floating_repros {
         let mut with_rule = VirtualWorkspaceSettings::default();
         with_rule.app_rules.push(AppWorkspaceRule {
             app_id: Some("com.apple.Calculator".into()),
-            floating: true,
+            floating: Some(true),
             ..Default::default()
         });
         let (s1, s2) = (SpaceId::new(10), SpaceId::new(20));
@@ -5112,7 +5172,7 @@ mod verify_10_floating_repros {
                 app_id: Some("com.t.A".into()),
                 title_regex: Some("^Move$".into()),
                 workspace: Some(rift_protocol::WorkspaceSelector::Index(1)),
-                floating: true,
+                floating: Some(true),
                 ..Default::default()
             });
             let mut eng = LayoutEngine::new(&settings, &LayoutSettings::default());
@@ -5651,7 +5711,7 @@ mod verify_10_floating_repros {
             let mut settings = VirtualWorkspaceSettings::default();
             settings.app_rules.push(AppWorkspaceRule {
                 app_id: Some("com.apple.Calculator".into()),
-                floating: true,
+                floating: Some(true),
                 ..Default::default()
             });
             let mut eng = LayoutEngine::new(&settings, &LayoutSettings::default());
@@ -7235,7 +7295,7 @@ mod verify_11_floating_repros {
         let mut vws = VirtualWorkspaceSettings::default();
         vws.app_rules.push(AppWorkspaceRule {
             app_id: Some("com.r.Rule".into()),
-            floating: true,
+            floating: Some(true),
             ..Default::default()
         });
         let mut eng = LayoutEngine::new(&vws, &ls_for(LayoutMode::Bsp));
@@ -7870,7 +7930,7 @@ mod verify_11_floating_repros {
         let mut vws = VirtualWorkspaceSettings::default();
         vws.app_rules.push(AppWorkspaceRule {
             app_id: Some("com.r.Rule".into()),
-            floating: true,
+            floating: Some(true),
             ..Default::default()
         });
         let mut eng = LayoutEngine::new(&vws, &ls_for(LayoutMode::Bsp));
@@ -8053,7 +8113,7 @@ mod verify_11_floating_repros {
         let mut vws = VirtualWorkspaceSettings::default();
         vws.app_rules.push(AppWorkspaceRule {
             app_id: Some("com.r.Rule".into()),
-            floating: true,
+            floating: Some(true),
             ..Default::default()
         });
         let mut eng = LayoutEngine::new(&vws, &ls_for(LayoutMode::Bsp));
@@ -8538,7 +8598,7 @@ mod verify_11_floating_repros {
             let mut vw = VirtualWorkspaceSettings::default();
             vw.app_rules.push(AppWorkspaceRule {
                 app_id: Some("com.rule.Float".into()),
-                floating: true,
+                floating: Some(true),
                 ..AppWorkspaceRule::default()
             });
             let ls = LayoutSettings {
@@ -9088,7 +9148,7 @@ mod verify_11_floating_repros {
             let mut vw = VirtualWorkspaceSettings::default();
             vw.app_rules.push(AppWorkspaceRule {
                 app_id: Some("com.rule.Float".into()),
-                floating: true,
+                floating: Some(true),
                 ..AppWorkspaceRule::default()
             });
             let ls = LayoutSettings {
@@ -9146,7 +9206,7 @@ mod verify_11_floating_repros {
             let mut vw = VirtualWorkspaceSettings::default();
             vw.app_rules.push(AppWorkspaceRule {
                 app_id: Some("com.rule.Float".into()),
-                floating: true,
+                floating: Some(true),
                 ..AppWorkspaceRule::default()
             });
             let ls = LayoutSettings {

@@ -124,6 +124,8 @@ struct SavedWindow {
     by_hand: bool,
     /// An app rule floated it.
     by_rule: bool,
+    /// The user tiled it by hand.
+    hand_tiled: bool,
     /// The file recorded the two reasons.
     recorded: bool,
 }

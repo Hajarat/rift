@@ -293,10 +293,12 @@ impl Reactor {
                 ax_role: None,
                 ax_subrole: None,
                 ignores_mouse_events: false,
+                automatic_float: None,
             },
             frame_monotonic: frame,
             is_manageable,
             manage_override: None,
+            shows_installer: None,
         });
     }
 }
@@ -482,6 +484,7 @@ pub fn make_window_info(
         ax_role: None,
         ax_subrole: None,
         ignores_mouse_events: false,
+        automatic_float: None,
     }
 }
 

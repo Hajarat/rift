@@ -192,7 +192,7 @@ fn app_rule_geometry_validation_rejects_invalid_values() {
     settings.app_rules.push(AppWorkspaceRule {
         app_id: Some("com.example.Tool".into()),
         workspace: None,
-        floating: false,
+        floating: Some(false),
         position: Some(AppRulePosition { x: -0.1, y: 1.1 }),
         size: Some(AppRuleDimensions {
             w: Some(RuleDimension::Resize(0.0)),
@@ -267,7 +267,7 @@ fn app_rule_validation_reports_invalid_regex_and_ignored_effects() {
     settings.app_rules.push(AppWorkspaceRule {
         app_id: Some("com.example.Tool".into()),
         workspace: Some(WorkspaceSelector::Index(1)),
-        floating: true,
+        floating: Some(true),
         focus: true,
         manage: Some(false),
         title_regex: Some("[".into()),
@@ -709,7 +709,7 @@ fn typed_collections_keep_source_aliases_and_inline_commands() {
             });
             source.virtual_workspaces.app_rules.push(AppWorkspaceRule {
                 app_id: Some("com.example.Tool".into()),
-                floating: true,
+                floating: Some(true),
                 position: Some(AppRulePosition { x: 0.4, y: 0.7 }),
                 ..Default::default()
             });
@@ -1068,7 +1068,7 @@ fn app_rule_commas_stay_on_the_preceding_line() {
         .unwrap();
     check(&document, 4);
     document
-        .update(|source| source.virtual_workspaces.app_rules[1].floating = true)
+        .update(|source| source.virtual_workspaces.app_rules[1].floating = Some(true))
         .unwrap();
     check(&document, 4);
     document
