@@ -1861,19 +1861,25 @@ fn launch_tracking_matches_executable_event_order_model() {
         ],
     ));
     // Continuous 10 s activation across the 120 s checkpoint horizon preserves exact parity and
-    // Finder exclusion on delayed identification.
+    // Finder exclusion on delayed identification (alternating with a windowed app so global
+    // activations are not deduplicated by the reactor).
     for cycles in [29u64, 30, 31, 32] {
         for start_on_a in [true, false] {
             for bundle in [BUNDLE, finder] {
-                let mut s = Vec::new();
+                let mut s = vec![Step::Identify(p3, other), Step::OpenWindow(p3, 1)];
                 for i in 1..=cycles {
                     s.push(Step::AgeMs(10_000));
+                    s.push(Step::Activate(p3, Disp::B));
                     let on_a = (i % 2 == 1) == start_on_a;
                     s.push(Step::Activate(p2, if on_a { Disp::A } else { Disp::B }));
                 }
                 s.push(Step::Identify(p2, bundle));
                 s.push(Step::OpenWindow(p2, 1));
-                scenarios.push(("continuous-helper-cadence-delayed-id", vec![(p2, bundle)], s));
+                scenarios.push((
+                    "continuous-helper-cadence-delayed-id",
+                    vec![(p2, bundle), (p3, other)],
+                    s,
+                ));
             }
         }
     }
@@ -2091,13 +2097,21 @@ fn retained_history_stays_bounded_under_continuous_helper_cadence() {
     // 2. Unbound bundle-only announcement at t = 0 cannot pin continuous 10 s helper history
     //    past the bounded horizon.
     {
-        let (_apps, mut reactor, a, b) = displays();
+        let (mut apps, mut reactor, a, b) = displays();
+        attach_pid(
+            windowed,
+            Some("org.example.windowed"),
+            &mut apps,
+            &mut reactor,
+            vec![window(1200.)],
+        );
         reactor.space_state.command_space = Some(a);
         announce(&mut reactor);
         reactor.space_state.command_space = Some(b);
         let mut warm = None;
         for i in 1..=90 {
             reactor.launches.age(Duration::from_secs(10));
+            reactor.handle_event(Event::ApplicationGloballyActivated(windowed));
             reactor.handle_event(Event::ApplicationGloballyActivated(helper));
             if i == 30 {
                 warm = Some(reactor.launches.history_counts());
@@ -2113,8 +2127,17 @@ fn retained_history_stays_bounded_under_continuous_helper_cadence() {
         for start_on_a in [true, false] {
             for bundle in [BUNDLE, "com.apple.finder"] {
                 let (mut apps, mut reactor, a, b) = displays();
+                attach_pid(
+                    windowed,
+                    Some("org.example.windowed"),
+                    &mut apps,
+                    &mut reactor,
+                    vec![window(1200.)],
+                );
                 for i in 1..=cycles {
                     reactor.launches.age(Duration::from_secs(10));
+                    reactor.space_state.command_space = Some(b);
+                    reactor.handle_event(Event::ApplicationGloballyActivated(windowed));
                     let on_a = (i % 2 == 1) == start_on_a;
                     reactor.space_state.command_space = Some(if on_a { a } else { b });
                     reactor.handle_event(Event::ApplicationGloballyActivated(helper));
