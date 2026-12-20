@@ -89,7 +89,13 @@ impl RuleFacts {
                 (wanted, same, winner)
             }
         };
-        if same.is_none() && self.overrides(rules, &wanted) {
+        // Ties go to the earlier rule, so a rule only as narrow as the one it narrows goes
+        // right before it.
+        let strength = self.covered_by(&wanted).unwrap_or_default();
+        let at = replaces
+            .filter(|&(_, specificity)| specificity >= strength)
+            .map_or(rules.len(), |(index, _)| index);
+        if same.is_none() && self.overrides(rules, &wanted, at) {
             return Err(NoOffer::OverridesAnother);
         }
         let mut rules = rules.to_vec();
@@ -97,8 +103,8 @@ impl RuleFacts {
             // Only one rule decides about a window. The new one covers no window the current
             // one does not, so it takes over what that one does besides floating.
             let actions = replaces.map(|(index, _)| rules[index].clone()).unwrap_or_default();
-            rules.push(with_conditions(actions, &wanted));
-            rules.len() - 1
+            rules.insert(at, with_conditions(actions, &wanted));
+            at
         });
         rules[index].floating = Some(floating);
         if !floating {
@@ -137,14 +143,14 @@ impl RuleFacts {
         self.winner(std::slice::from_ref(rule)).map(|(_, specificity)| specificity)
     }
 
-    /// A new rule of `wanted`, saved last, would decide for windows that another rule decides
-    /// now. A rule that covers this window already lost to the one `wanted` narrows.
-    fn overrides(&self, rules: &[AppWorkspaceRule], wanted: &AppWorkspaceRule) -> bool {
+    /// A new rule of `wanted`, saved at `at`, would decide for windows that another rule
+    /// decides now. A rule that covers this window already lost to the one `wanted` narrows.
+    fn overrides(&self, rules: &[AppWorkspaceRule], wanted: &AppWorkspaceRule, at: usize) -> bool {
         let strength = self.covered_by(wanted).unwrap_or_default();
-        rules.iter().map(conditions).any(|other| {
-            self.covered_by(&other).is_none()
-                && specificity(&other) < strength
-                && !self.apart(wanted, &other)
+        rules.iter().map(conditions).enumerate().any(|(index, other)| {
+            let weaker =
+                specificity(&other) < strength || (specificity(&other) == strength && index >= at);
+            self.covered_by(&other).is_none() && weaker && !self.apart(wanted, &other)
         })
     }
 
@@ -576,7 +582,9 @@ mod tests {
 
     #[test]
     fn offered_rules_survive_the_config_file() {
-        let rules = [settings(), palette()].iter().fold(Vec::new(), |rules, window| {
+        // A size outranks a title, so the palette's rule comes first: the other way round it
+        // could take a settings window that opens at the palette's size.
+        let rules = [palette(), settings()].iter().fold(Vec::new(), |rules, window| {
             window.offer(&rules, RuleScope::Similar, false).unwrap().rules
         });
         let mut document = crate::common::config::ConfigDocument::parse(
@@ -698,7 +706,7 @@ mod tests {
             let offer = offer.unwrap();
             assert_eq!(offer.covers, "Editor: windows titled “Settings”");
             let rules = saved(&offer.rules);
-            assert_eq!(rules[0], every);
+            assert_eq!(rules[1], every);
             let own = decision(&rules, &settings());
             assert_eq!(
                 (own.floating, own.workspace),
