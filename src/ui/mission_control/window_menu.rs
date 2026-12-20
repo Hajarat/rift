@@ -168,7 +168,11 @@ fn rows(window: &RuntimeWindowData, desktop: CGRect, rules: &[AppWorkspaceRule])
             }
             (Some(None), Some(facts)) => row(
                 label,
-                &format!("Nothing sets this window apart in {}", facts.app_name),
+                &format!(
+                    "A rule tells windows apart by a settings title, a fixed size or a window \
+                     kind, and this {} window has none of these",
+                    facts.app_name
+                ),
                 None,
             ),
             _ => row(label, "This app has no identifier for a rule", None),

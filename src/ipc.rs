@@ -1,4 +1,4 @@
-// Modified in the Hajarat/rift fork, December 2026: requests are decoded by rift_protocol::decode_request.
+// Modified in the Hajarat/rift fork, December 2026: requests are decoded by rift_protocol::decode_request; app rules keep a boolean floating in the config response.
 use std::cell::RefCell;
 use std::ffi::c_char;
 use std::rc::Rc;
@@ -476,7 +476,10 @@ impl ConfigRequestHandler {
     fn handle_request(&self, request: RiftRequest) -> Vec<u8> {
         match request {
             RiftRequest::GetConfig => match self.perform(config_actor::Event::QueryConfig) {
-                Ok(config) => encode_success(config),
+                Ok(config) => match public_config(&config) {
+                    Ok(config) => encode_success(config),
+                    Err(error) => encode_error(&format!("Failed to encode config: {error}")),
+                },
                 Err(error) => encode_response(&ErrorResponse {
                     error: ErrorDetails {
                         message: "Failed to get config response",
@@ -572,6 +575,60 @@ unsafe extern "C" fn handle_mach_client_disconnect_c(
 fn send_error_response(header: &mut mach_msg_header_t, message: &str) {
     let response = encode_error(message);
     send_encoded_response(header, &response);
+}
+
+/// The config as clients have always read it: an app rule's `floating` is a boolean, `false`
+/// also where the file leaves it out and Rift decides by the window.
+fn public_config(config: &crate::common::config::Config) -> serde_json::Result<serde_json::Value> {
+    let mut value = serde_json::to_value(config)?;
+    if let Some(rules) = value
+        .pointer_mut("/virtual_workspaces/app_rules")
+        .and_then(|v| v.as_array_mut())
+    {
+        for floating in rules.iter_mut().filter_map(|rule| rule.get_mut("floating")) {
+            if floating.is_null() {
+                *floating = false.into();
+            }
+        }
+    }
+    Ok(value)
+}
+
+#[cfg(test)]
+#[test]
+fn the_config_response_keeps_a_boolean_floating() {
+    let text = "[settings]\n[keys]\n[virtual_workspaces]\napp_rules = [\n  \
+                { app_id = \"com.example.Omitted\" },\n  \
+                { app_id = \"com.example.Tiled\", floating = false },\n  \
+                { app_id = \"com.example.Floated\", floating = true },\n]\n";
+    let config = crate::common::config::Config::parse(text).unwrap();
+    let floating = |config: &crate::common::config::Config| {
+        config
+            .virtual_workspaces
+            .app_rules
+            .iter()
+            .map(|rule| rule.floating)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(floating(&config), [None, Some(false), Some(true)]);
+    let bytes = encode_success(public_config(&config).unwrap());
+    let response: serde_json::Value =
+        serde_json::from_slice(bytes.strip_suffix(&[0]).unwrap()).unwrap();
+    let rules = &response["data"]["virtual_workspaces"]["app_rules"];
+    let wire: Vec<_> =
+        rules.as_array().unwrap().iter().map(|rule| rule["floating"].clone()).collect();
+    assert_eq!(wire, [false, false, true]);
+    // The settings source keeps an omitted value omitted.
+    let source = serde_json::to_value(&config.virtual_workspaces).unwrap();
+    let back: crate::common::config::VirtualWorkspaceSettings =
+        serde_json::from_value(source).unwrap();
+    assert_eq!(
+        floating(&crate::common::config::Config {
+            virtual_workspaces: back,
+            ..config
+        }),
+        [None, Some(false), Some(true)]
+    );
 }
 
 fn encode_success<T: Serialize>(data: T) -> Vec<u8> {
