@@ -3,12 +3,12 @@
 [counts]
 "clippy::allow_attributes_without_reason" = 0
 "clippy::expect_used" = 55
-"clippy::multiple_unsafe_ops_per_block" = 52
+"clippy::multiple_unsafe_ops_per_block" = 51
 "clippy::panic" = 7
 "clippy::todo" = 0
-"clippy::undocumented_unsafe_blocks" = 430
+"clippy::undocumented_unsafe_blocks" = 427
 "clippy::unimplemented" = 0
 "clippy::unreachable" = 56
 "clippy::unwrap_used" = 137
-"unsafe_code" = 273
+"unsafe_code" = 270
 "unsafe_op_in_unsafe_fn" = 175
