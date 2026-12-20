@@ -5,7 +5,7 @@ use objc2_app_kit::NSColor;
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_quartz_core::CALayer;
 
-use super::{color, contains, layer, pill, rect, text, window_caption};
+use super::{color, contains, layer, pill, rect, text, window_name};
 use crate::actor::app::WindowId;
 use crate::common::config::AppWorkspaceRule;
 use crate::model::app_rule_offer::{RuleFacts, RuleScope};
@@ -237,7 +237,7 @@ impl WindowMenu {
             line.setForegroundColor(Some(&color(1., 1., 1., alpha)));
             line.setWrapped(height > size * 2.);
         };
-        write(window_caption(window), 9., 19., TITLE + 1., 1.);
+        write(window_name(window), 9., 19., TITLE + 1., 1.);
         write(&reason, 28., reason_height, DETAIL, 0.75);
         let line = layer(rect(INSET, header, WIDTH - 2. * INSET, 0.5), scale);
         line.setBackgroundColor(Some(&color(1., 1., 1., 0.2)));

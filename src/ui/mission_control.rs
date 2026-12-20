@@ -34,7 +34,10 @@ use crate::actor::app::WindowId;
 use crate::actor::mission_control::{Event, Input, Sender};
 use crate::actor::reactor::{OverviewDrop, OverviewTarget, ReactorHandle};
 use crate::common::config::{AppWorkspaceRule, MissionControlSettings};
-use crate::model::server::{RuntimeDisplayData, RuntimeWindowData, RuntimeWorkspaceData};
+use crate::model::server::{
+    PlacementReason, RuntimeDisplayData, RuntimeWindowData, RuntimeWorkspaceData,
+};
+use crate::sys::app::AutomaticFloat;
 use crate::sys::geometry::IsWithin;
 use crate::sys::screen::{NSScreenExt, ScreenInfo};
 use crate::ui::mission_control::window_menu::WindowMenu;
@@ -471,7 +474,7 @@ fn same_workspace_scene(
             a.id == b.id
                 && a.info.sys_id == b.info.sys_id
                 && a.app_name == b.app_name
-                && window_caption(a) == window_caption(b)
+                && window_name(a) == window_name(b)
                 && a.is_floating == b.is_floating
                 && a.reason == b.reason
                 && a.layout_position == b.layout_position
@@ -522,7 +525,7 @@ impl Card {
         }
         root.addSublayer(&image);
         // The camera shrinks the card, so point resolution is already sharper than needed.
-        let title = text(&root, window_caption(window), CGRect::ZERO, 1., 14.);
+        let title = text(&root, &window_caption(window), CGRect::ZERO, 1., 14.);
         title.setAlignmentMode(unsafe { objc2_quartz_core::kCAAlignmentCenter });
         Self { root, icon: image, title }
     }
@@ -547,12 +550,23 @@ impl Card {
     }
 }
 
-fn window_caption(window: &RuntimeWindowData) -> &str {
+/// The window's title, or its app's name.
+fn window_name(window: &RuntimeWindowData) -> &str {
     let title = window.info.title.trim();
     if title.is_empty() {
         window.app_name.as_deref().unwrap_or("Window")
     } else {
         title
+    }
+}
+
+/// The name a card shows without a picture. A recognized installer says so, as a Finder
+/// folder of the same name would look alike.
+fn window_caption(window: &RuntimeWindowData) -> String {
+    let name = window_name(window);
+    match window.reason {
+        PlacementReason::Evidence(AutomaticFloat::Installer) => format!("{name} · app installer"),
+        _ => name.to_owned(),
     }
 }
 
@@ -643,7 +657,7 @@ impl SceneWindow {
         if let Some(card) = &self.card
             && window_caption(&self.data) != window_caption(&data)
         {
-            set_text(&card.title, window_caption(&data));
+            set_text(&card.title, &window_caption(&data));
         }
         self.data = data;
     }
@@ -4211,7 +4225,6 @@ impl OverviewSession {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::server::PlacementReason;
 
     #[test]
     fn overview_handoff_aligns_an_app_adjusted_size_under_the_cover() {
@@ -4896,6 +4909,19 @@ mod tests {
         assert_eq!(shown(&session), "First document");
         for (title, caption) in [("Second document", "Second document"), ("", "Editor")] {
             catalog[0].windows[2].info.title = title.into();
+            refreshed(&mut session, &catalog);
+            assert_eq!(shown(&session), caption);
+        }
+        // Only the evidence changes: a folder becomes an installer of the same name and back.
+        catalog[0].windows[2].info.title = "Daylight".into();
+        for (reason, caption) in [
+            (
+                PlacementReason::Evidence(AutomaticFloat::Installer),
+                "Daylight · app installer",
+            ),
+            (PlacementReason::Other, "Daylight"),
+        ] {
+            catalog[0].windows[2].reason = reason;
             refreshed(&mut session, &catalog);
             assert_eq!(shown(&session), caption);
         }
