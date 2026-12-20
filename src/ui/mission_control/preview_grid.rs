@@ -1,0 +1,243 @@
+//! Where the overview draws each window. Previews never overlap, unlike the desktop
+//! frames they stand for, so a covered or off-viewport window stays easy to find.
+use objc2_core_foundation::{CGPoint, CGRect, CGSize};
+
+/// Viewport points a fitted scene leaves free: screen edges, notch and toolbar.
+pub(super) const SIDE_MARGINS: f64 = 112.;
+pub(super) const END_MARGINS: f64 = 160.;
+pub(super) const MAX_FIT_ZOOM: f64 = 0.75;
+/// Viewport points above each workspace for its label, once everything is fitted.
+const HEADER: f64 = 44.;
+/// Share of a cell left empty on each side of its preview.
+const CELL_PADDING: f64 = 0.04;
+/// How far a small window may grow beyond its size relative to the display.
+const MAX_ENLARGEMENT: f64 = 2.5;
+
+/// One full-width strip per workspace, stacked in workspace order.
+pub(super) struct Bands {
+    pub(super) frames: Vec<CGRect>,
+    /// World height reserved above every strip for its label.
+    pub(super) header: f64,
+}
+
+pub(super) fn bands(count: usize, display: CGSize, viewport: CGSize) -> Bands {
+    let rows = count.max(1) as f64;
+    let width = (viewport.width - SIDE_MARGINS).max(1.);
+    let height = (viewport.height - END_MARGINS).max(1.);
+    let header = HEADER.min(height * 0.5 / rows);
+    let zoom = ((height - rows * header) / (rows * display.height)).min(MAX_FIT_ZOOM);
+    let header = header / zoom;
+    let size = CGSize::new((width / zoom).max(display.width), display.height);
+    Bands {
+        frames: (0..count)
+            .map(|row| {
+                let y = row as f64 * (size.height + header) + header;
+                CGRect::new(CGPoint::new(0., y), size)
+            })
+            .collect(),
+        header,
+    }
+}
+
+/// A preview frame for every window size, in the given order. Cells depend on the number
+/// of windows only, so a window that changes size never moves its neighbours.
+pub(super) fn previews(band: CGRect, display: CGSize, windows: &[CGSize]) -> Vec<CGRect> {
+    let (columns, cell) = cells(windows.len(), band.size, display);
+    let rows = windows.len().div_ceil(columns);
+    let left = band.mid().x - columns as f64 * cell.width / 2.;
+    let top = band.mid().y - rows as f64 * cell.height / 2.;
+    let inner = CGSize::new(
+        cell.width * (1. - 2. * CELL_PADDING),
+        cell.height * (1. - 2. * CELL_PADDING),
+    );
+    let natural = inner.height / display.height;
+    windows
+        .iter()
+        .enumerate()
+        .map(|(index, window)| {
+            let (width, height) = (window.width.max(1.), window.height.max(1.));
+            let scale =
+                (inner.width / width).min(inner.height / height).min(natural * MAX_ENLARGEMENT);
+            let size = CGSize::new(width * scale, height * scale);
+            let x = left + ((index % columns) as f64 + 0.5) * cell.width;
+            let y = top + ((index / columns) as f64 + 0.5) * cell.height;
+            CGRect::new(CGPoint::new(x - size.width / 2., y - size.height / 2.), size)
+        })
+        .collect()
+}
+
+/// What an empty workspace shows: the outline of one whole display.
+pub(super) fn placeholder(band: CGRect, display: CGSize) -> CGRect {
+    previews(band, display, &[display]).pop().unwrap_or(band)
+}
+
+/// The column count that gives the largest display-shaped cells, preferring fewer rows.
+fn cells(count: usize, band: CGSize, display: CGSize) -> (usize, CGSize) {
+    let aspect = display.width / display.height;
+    let mut best = (1, 0.);
+    for columns in (1..=count.max(1)).rev() {
+        let rows = count.max(1).div_ceil(columns) as f64;
+        let height = (band.height / rows).min(band.width / (columns as f64 * aspect));
+        if height > best.1 + 1e-6 {
+            best = (columns, height);
+        }
+    }
+    (best.0, CGSize::new(best.1 * aspect, best.1))
+}
+
+/// The frame a floating window takes when it moves to another display: the same offset
+/// from the display's corner, pulled back inside when the new display is smaller.
+pub(super) fn carry_frame(frame: CGRect, from: CGRect, to: CGRect) -> CGRect {
+    if from == to {
+        return frame;
+    }
+    let axis = |origin: f64, size: f64, from: f64, to: f64, room: f64| {
+        to + (origin - from).clamp(0., (room - size).max(0.))
+    };
+    CGRect::new(
+        CGPoint::new(
+            axis(
+                frame.origin.x,
+                frame.size.width,
+                from.origin.x,
+                to.origin.x,
+                to.size.width,
+            ),
+            axis(
+                frame.origin.y,
+                frame.size.height,
+                from.origin.y,
+                to.origin.y,
+                to.size.height,
+            ),
+        ),
+        frame.size,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const LAPTOP: CGSize = CGSize { width: 1440., height: 900. };
+    const PORTRAIT: CGSize = CGSize { width: 1080., height: 1920. };
+
+    fn overlaps(a: CGRect, b: CGRect) -> bool {
+        a.min().x < b.max().x
+            && b.min().x < a.max().x
+            && a.min().y < b.max().y
+            && b.min().y < a.max().y
+    }
+
+    fn inside(outer: CGRect, inner: CGRect) -> bool {
+        inner.min().x >= outer.min().x - 1e-6
+            && inner.min().y >= outer.min().y - 1e-6
+            && inner.max().x <= outer.max().x + 1e-6
+            && inner.max().y <= outer.max().y + 1e-6
+    }
+
+    #[test]
+    fn every_window_gets_its_own_preview_with_its_own_shape() {
+        let shapes = [
+            CGSize::new(1440., 900.),
+            CGSize::new(1440., 900.),
+            CGSize::new(300., 200.),
+            CGSize::new(200., 1600.),
+            CGSize::new(5000., 400.),
+        ];
+        for display in [LAPTOP, PORTRAIT] {
+            for count in [1, 2, 3, 7, 40, 200] {
+                let windows: Vec<_> = (0..count).map(|i| shapes[i % shapes.len()]).collect();
+                for band in bands(3, display, display).frames {
+                    let frames = previews(band, display, &windows);
+                    assert_eq!(frames.len(), count);
+                    for (i, (frame, window)) in frames.iter().zip(&windows).enumerate() {
+                        assert!(
+                            inside(band, *frame),
+                            "{count} windows: {frame:?} leaves {band:?}"
+                        );
+                        let aspect = frame.size.width / frame.size.height;
+                        assert!((aspect - window.width / window.height).abs() < 1e-6);
+                        assert!(frames[..i].iter().all(|other| !overlaps(*other, *frame)));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn previews_keep_their_place_when_a_neighbour_changes_size() {
+        let band = bands(3, LAPTOP, LAPTOP).frames[1];
+        let mut windows = vec![CGSize::new(720., 900.); 6];
+        let before = previews(band, LAPTOP, &windows);
+        windows[2] = CGSize::new(1200., 300.);
+        let after = previews(band, LAPTOP, &windows);
+        for i in [0, 1, 3, 4, 5] {
+            assert_eq!(before[i], after[i]);
+        }
+        assert!((before[2].mid().x - after[2].mid().x).abs() < 1e-6);
+        assert!((before[2].mid().y - after[2].mid().y).abs() < 1e-6);
+    }
+
+    #[test]
+    fn previews_read_left_to_right_then_down() {
+        let band = bands(2, LAPTOP, LAPTOP).frames[0];
+        let frames = previews(band, LAPTOP, &vec![LAPTOP; 12]);
+        for pair in frames.windows(2) {
+            let same_row = (pair[0].mid().y - pair[1].mid().y).abs() < 1e-6;
+            assert!(if same_row {
+                pair[1].min().x > pair[0].max().x
+            } else {
+                pair[1].min().y > pair[0].max().y
+            });
+        }
+    }
+
+    #[test]
+    fn a_small_window_stays_recognisably_smaller_than_a_full_one() {
+        let band = bands(3, LAPTOP, LAPTOP).frames[0];
+        let frames = previews(band, LAPTOP, &[LAPTOP, CGSize::new(200., 150.)]);
+        assert!(frames[1].size.height < frames[0].size.height / 2.);
+        assert!(frames[1].size.height > frames[0].size.height * 150. / 900.);
+    }
+
+    #[test]
+    fn workspaces_stack_in_order_with_room_for_their_labels() {
+        for count in [1, 3, 10, 128] {
+            let layout = bands(count, LAPTOP, LAPTOP);
+            assert_eq!(layout.frames.len(), count);
+            let bottom = layout.frames[count - 1].max().y;
+            let zoom = (LAPTOP.height - END_MARGINS) / bottom;
+            assert!(layout.frames[0].min().y >= layout.header - 1e-6);
+            assert!(
+                layout.frames.windows(2).all(|pair| {
+                    (pair[1].min().y - pair[0].max().y - layout.header).abs() < 1e-6
+                })
+            );
+            if count <= 3 {
+                assert!(layout.header * zoom.min(MAX_FIT_ZOOM) >= HEADER - 1e-6);
+            }
+        }
+    }
+
+    #[test]
+    fn an_empty_workspace_has_a_display_shaped_target_inside_its_band() {
+        let band = bands(3, LAPTOP, LAPTOP).frames[2];
+        let target = placeholder(band, LAPTOP);
+        assert!(inside(band, target));
+        assert!((target.size.width / target.size.height - 1.6).abs() < 1e-6);
+    }
+
+    #[test]
+    fn a_floating_window_keeps_its_offset_on_another_display_and_stays_inside() {
+        let left = CGRect::new(CGPoint::new(-1920., 40.), CGSize::new(1920., 1080.));
+        let main = CGRect::new(CGPoint::new(0., 25.), CGSize::new(1440., 875.));
+        let frame = CGRect::new(CGPoint::new(-1800., 140.), CGSize::new(500., 400.));
+        assert_eq!(carry_frame(frame, left, left), frame);
+        assert_eq!(carry_frame(frame, left, main).origin, CGPoint::new(120., 125.));
+        let corner = CGRect::new(CGPoint::new(-500., 700.), CGSize::new(500., 400.));
+        assert_eq!(carry_frame(corner, left, main).origin, CGPoint::new(940., 500.));
+        let huge = CGRect::new(CGPoint::new(-1900., 60.), CGSize::new(1900., 1000.));
+        assert_eq!(carry_frame(huge, left, main).origin, main.origin);
+    }
+}

@@ -1,4 +1,4 @@
-// Modified in the Hajarat/rift fork, December 2026: three layouts (bsp, master_stack, scrolling) and a workspace floating flag.
+// Modified in the Hajarat/rift fork, December 2026: three layouts (bsp, master_stack, scrolling), a workspace floating flag and on-top windows in the overview.
 use std::collections::BTreeMap;
 use std::sync::mpsc::{RecvError, SyncSender, sync_channel};
 
@@ -113,6 +113,15 @@ impl ReactorQueryHandle {
             .unwrap_or_default()
     }
 
+    /// Workspaces as the overview lists them, with on-top windows Rift leaves alone.
+    pub(crate) fn query_overview_workspaces(
+        &self,
+        space_id: Option<SpaceId>,
+    ) -> Vec<RuntimeWorkspaceData> {
+        self.send_query(|resp| QueryRequest::OverviewWorkspaces { space_id, resp })
+            .unwrap_or_default()
+    }
+
     pub fn query_windows(&self, space_id: Option<SpaceId>) -> Vec<RuntimeWindowData> {
         self.send_query(|resp| QueryRequest::Windows { space_id, resp })
             .unwrap_or_default()
@@ -173,6 +182,10 @@ pub enum QueryRequest {
         moved: Option<WindowId>,
         reply: crate::actor::mission_control::Sender,
     },
+    OverviewWorkspaces {
+        space_id: Option<SpaceId>,
+        resp: SyncSender<Vec<RuntimeWorkspaceData>>,
+    },
     Workspaces {
         space_id: Option<SpaceId>,
         resp: SyncSender<Vec<RuntimeWorkspaceData>>,
@@ -217,13 +230,13 @@ impl Reactor {
                 // that can notify the overview again and create a refresh loop.
                 let displays = self.query_displays();
                 let workspaces = if shared {
-                    self.query_workspaces(None)
+                    self.query_overview_workspaces(None)
                 } else {
                     displays
                         .iter()
                         .filter(|d| d.is_visible_space)
                         .filter_map(|d| d.info.space)
-                        .flat_map(|space| self.query_workspaces(Some(space)))
+                        .flat_map(|space| self.query_overview_workspaces(Some(space)))
                         .collect()
                 };
                 reply.send(crate::actor::mission_control::Event::Snapshot {
@@ -232,6 +245,9 @@ impl Reactor {
                     displays,
                     workspaces,
                 });
+            }
+            QueryRequest::OverviewWorkspaces { space_id, resp } => {
+                let _ = resp.send(self.query_overview_workspaces(space_id));
             }
             QueryRequest::Workspaces { space_id, resp } => {
                 let _ = resp.send(self.query_workspaces(space_id));
@@ -443,6 +459,33 @@ impl Reactor {
             &gaps,
             self.config.settings.ui.stack_line.reserve(),
         )
+    }
+
+    /// The overview shows every independent open window, so each active workspace also
+    /// lists the on-top windows its display holds. They gain no membership by it.
+    pub(super) fn query_overview_workspaces(
+        &mut self,
+        space: Option<SpaceId>,
+    ) -> Vec<RuntimeWorkspaceData> {
+        let mut workspaces = self.query_workspaces(space);
+        let mut on_top: Vec<_> = self
+            .windows
+            .iter_windows()
+            .map(|(id, _)| id)
+            .filter(|&id| self.is_unmanaged_open_window(id))
+            .filter_map(|id| Some((self.best_space_for_window_id(id)?, id)))
+            .collect();
+        on_top.sort_unstable_by_key(|(_, id)| (id.pid, id.idx.get()));
+        for (space, id) in on_top {
+            let workspace = workspaces.iter_mut().find(|ws| ws.is_active && ws.space == space);
+            if let Some(workspace) = workspace
+                && let Some(mut data) = self.window_data(id)
+            {
+                data.is_floating = true;
+                workspace.windows.push(data);
+            }
+        }
+        workspaces
     }
 
     pub fn query_workspaces(

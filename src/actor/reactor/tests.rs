@@ -14246,6 +14246,51 @@ fn restored_window_can_be_explicitly_moved_into_the_active_workspace() {
 }
 
 #[test]
+fn overview_lists_an_on_top_window_without_managing_it() {
+    let (mut apps, mut reactor) = test_context();
+    let screen = CGRect::new(CGPoint::ZERO, CGSize::new(1000., 1000.));
+    let space = SpaceId::new(1);
+    apps.make_app_and_settle_on_screen(&mut reactor, screen, space, 1, make_windows(1));
+    let on_top = WindowId::new(1, 9);
+    let server = WindowServerId::new(909);
+    let frame = CGRect::new(CGPoint::new(700., 40.), CGSize::new(280., 160.));
+    reactor.insert_test_window(on_top, server, Some(space), frame, false);
+    reactor.windows.mark_window_visible(server);
+
+    let listed = |workspaces: Vec<crate::model::server::RuntimeWorkspaceData>| -> Vec<bool> {
+        workspaces
+            .iter()
+            .map(|ws| ws.windows.iter().any(|window| window.id == on_top))
+            .collect()
+    };
+    let everywhere = listed(reactor.query_overview_workspaces(Some(space)));
+    assert!(everywhere[0] && everywhere[1..].iter().all(|listed| !listed));
+    assert!(listed(reactor.query_workspaces(Some(space))).iter().all(|listed| !listed));
+    assert_eq!(reactor.windows.workspace_for_window(on_top), None);
+
+    let (wm_tx, mut wm_rx) = actor::channel();
+    reactor.channels.wm_sender = Some(wm_tx);
+    let stamp = Instant::now();
+    let workspace = reactor.test_workspace_ids(space)[0];
+    reactor.handle_event(Event::OverviewSelectWorkspace {
+        display: reactor.space_state.screen_by_space(space).unwrap().display_uuid.clone(),
+        workspace,
+        window: Some(on_top),
+        transition: Some(stamp),
+    });
+    let events: Vec<_> = std::iter::from_fn(|| wm_rx.try_recv().ok()).collect();
+    assert!(events.iter().any(|(_, event)| matches!(
+        event,
+        WmEvent::OverviewFocusOutcome(at, true) if *at == stamp
+    )));
+    assert_eq!(reactor.windows.workspace_for_window(on_top), None);
+
+    reactor.windows.window_mut(on_top).unwrap().manage_override = Some(false);
+    let excluded = listed(reactor.query_overview_workspaces(Some(space)));
+    assert!(excluded.iter().all(|listed| !listed));
+}
+
+#[test]
 fn overview_activation_arranges_and_focuses_under_cover() {
     for (switch_workspace, restore, fails) in [
         (false, false, false),

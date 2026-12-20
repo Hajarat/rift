@@ -2,6 +2,7 @@
 // Modified in the Hajarat/rift fork, December 2026: a clean quit removes the crash guard marker.
 // Also three layouts (bsp, master_stack, scrolling) and a workspace floating flag.
 // Also the next display, following a moved window, and new apps on the focused display.
+// Also on-top windows in the overview.
 //! The Reactor's job is to maintain coherence between the system and model state.
 //!
 //! It takes events from the rest of the system and builds a coherent picture of
@@ -2298,6 +2299,14 @@ impl Reactor {
                 let changed =
                     self.layout_manager.layout_engine.workspaces().active_workspace(space)
                         != Some(workspace);
+                if let Some(window) = window.filter(|&id| self.is_unmanaged_open_window(id)) {
+                    // On top of the workspace already shown: there is nothing to arrange.
+                    self.cancel_focus();
+                    changes.overview_activation =
+                        transition.map(|stamp| (space, workspace, Some(window), stamp));
+                    self.stage_focus(changes, window);
+                    return Ok(());
+                }
                 self.cancel_focus();
                 if transition.is_some() {
                     self.stop_camera(space);
@@ -2362,9 +2371,7 @@ impl Reactor {
                     .get(intent.workspace)
                     .map(|ws| ws.space);
                 let valid = self.windows.window(intent.window).is_some_and(|window| {
-                    self.windows.is_admitted(intent.window)
-                        && window.info.is_standard
-                        && !window.info.is_minimized
+                    self.windows.is_admitted(intent.window) && !window.info.is_minimized
                 }) && source.zip(destination).is_some_and(|(source, destination)| {
                     [
                         self.layout_manager.layout_engine.workspaces()[source].space,
@@ -3157,6 +3164,7 @@ impl Reactor {
             let overview = changes.overview_activation.and_then(|(space, _, selected, stamp)| {
                 let (target, _) = focus.focus_window?;
                 (selected.is_none_or(|selected| selected == target)
+                    && self.windows.is_admitted(target)
                     && self.apps.contains_key(&target.pid))
                 .then_some((space, stamp))
             });
@@ -3182,7 +3190,7 @@ impl Reactor {
                 .into_iter()
                 .filter_map(|id| {
                     let state = self.windows.window(id)?;
-                    (state.is_admitted() && !state.info.is_minimized && state.info.is_standard)
+                    (state.is_admitted() && !state.info.is_minimized)
                         .then_some((id, state.frame_monotonic))
                 })
                 .collect();
@@ -3196,7 +3204,9 @@ impl Reactor {
         if let Some((_, _, selected, stamp)) = changes.overview_activation
             && !covered_focus
         {
-            self.overview_focus_outcome(stamp, selected.is_none());
+            // An on-top window is already in sight and may refuse key focus.
+            let settled = selected.is_none_or(|window| self.is_unmanaged_open_window(window));
+            self.overview_focus_outcome(stamp, settled);
         }
         if (changes.overview_changed
             || changes.refresh_notifications
@@ -3314,7 +3324,6 @@ impl Reactor {
     }
 
     fn create_window_data(&self, window_id: WindowId) -> Option<RuntimeWindowData> {
-        let window_state = self.windows.window(window_id)?;
         let externally_managed = self.windows.is_claimed(window_id);
         if (!self.windows.is_admitted(window_id)
             || self.windows.is_temporarily_unavailable(window_id))
@@ -3322,6 +3331,28 @@ impl Reactor {
         {
             return None;
         }
+        self.window_data(window_id)
+    }
+
+    /// An independent open window that Rift leaves alone because it stays on top or on
+    /// every Space, such as picture in picture. A rule's `manage = false` still excludes it.
+    fn is_unmanaged_open_window(&self, window: WindowId) -> bool {
+        self.windows.can_reconcile_admission(window)
+            && self.windows.workspace_for_window(window).is_none()
+            && self.windows.window(window).is_some_and(|state| {
+                !state.is_admitted()
+                    && !state.native_transient
+                    && state.manage_override != Some(false)
+                    && state.info.is_standard
+                    && state.info.is_root
+                    && !state.info.ignores_mouse_events
+                    && state.info.sys_id.is_some_and(|id| self.windows.is_window_visible(id))
+            })
+    }
+
+    fn window_data(&self, window_id: WindowId) -> Option<RuntimeWindowData> {
+        let window_state = self.windows.window(window_id)?;
+        let externally_managed = self.windows.is_claimed(window_id);
         let app = self.apps.get(&window_id.pid)?;
 
         Some(RuntimeWindowData {

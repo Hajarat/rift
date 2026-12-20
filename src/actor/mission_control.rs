@@ -1,9 +1,7 @@
 // Modified in the Hajarat/rift fork, December 2026: send overview bounds to the overlay actor;
 // non-toggling OpenAll event for trackpad overview swipes.
 use objc2_core_foundation::CGPoint;
-use objc2_core_graphics::{
-    CGEventFlags, CGPreflightScreenCaptureAccess, CGRequestScreenCaptureAccess,
-};
+use objc2_core_graphics::{CGEventFlags, CGPreflightScreenCaptureAccess};
 use objc2_foundation::MainThreadMarker;
 
 use crate::actor::{self, reactor};
@@ -321,14 +319,10 @@ impl MissionControlActor {
         if self.session.is_some() || !self.settings.enabled {
             return;
         }
-        if self.settings.window_previews && !CGPreflightScreenCaptureAccess() {
-            CGRequestScreenCaptureAccess();
-            // Cancel a pending release-to-activate opener when no session was opened.
-            self.input_tx
-                .send(super::input::Request::SetMissionControlActive(false, Vec::new()));
-            return;
-        }
-        if self.settings.window_previews {
+        // Without the permission every window still shows as an icon and title. Asking for
+        // it belongs to the preview switch in Settings, not to a gesture.
+        let previews = self.settings.window_previews && CGPreflightScreenCaptureAccess();
+        if previews {
             let _ = cgs::compositor::preview::PreviewCompositor::prepare();
         }
         self.backgrounds.sync(self.mtm, &self.tx);
@@ -340,11 +334,7 @@ impl MissionControlActor {
             &mut self.backgrounds,
         );
         if let Some(session) = &mut self.session {
-            session.start_previews(
-                self.settings.window_previews,
-                self.tx.clone(),
-                self.cache.as_mut(),
-            );
+            session.start_previews(previews, self.tx.clone(), self.cache.as_mut());
         }
         self.input_tx.send(super::input::Request::SetMissionControlActive(
             self.session.is_some(),
