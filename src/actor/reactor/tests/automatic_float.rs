@@ -480,3 +480,93 @@ fn the_overview_hears_when_a_checked_window_turns_out_an_installer() {
         PlacementReason::Evidence(AutomaticFloat::Installer)
     );
 }
+
+/// What saving "always float windows like this" for a Settings window leaves of the app's other
+/// rules: a window they exclude stays out, through the save, a reload and a restart, and one
+/// they send to another workspace stays there.
+#[test]
+fn a_rule_saved_for_one_window_leaves_the_others_to_their_rules() {
+    use crate::common::config::{ConfigDocument, WorkspaceSelector};
+    use crate::model::app_rule_offer::{RuleFacts, RuleScope};
+    let app = "com.testapp2";
+    let by_title = |title: &str| AppWorkspaceRule {
+        app_id: Some(app.into()),
+        title_substring: Some(title.into()),
+        ..Default::default()
+    };
+    let before = vec![
+        AppWorkspaceRule {
+            manage: Some(false),
+            ..by_title("Private")
+        },
+        AppWorkspaceRule {
+            workspace: Some(WorkspaceSelector::Index(1)),
+            ..by_title("Journal")
+        },
+    ];
+    let size = CGSize::new(500., 400.);
+    let facts = RuleFacts {
+        app_id: app.into(),
+        app_name: "testapp2".into(),
+        title: "Settings".into(),
+        ax_role: None,
+        ax_subrole: None,
+        window_tags: None,
+        opened_size: size,
+        has_fixed_size: false,
+    };
+    let offer = facts.offer(&before, RuleScope::Similar, true).unwrap();
+    // Saved as the overview saves it, and read back from the file.
+    let mut document = ConfigDocument::parse("[settings]\n[keys]\n[virtual_workspaces]\n").unwrap();
+    document
+        .update(|source| source.virtual_workspaces.app_rules = offer.rules)
+        .unwrap();
+    let saved = ConfigDocument::parse(&document.to_string()).unwrap();
+    let after = saved.source().unwrap().virtual_workspaces.app_rules;
+    assert_eq!(after[..2], before[..]);
+
+    let (settings, private, journal) =
+        (WindowId::new(2, 1), WindowId::new(2, 2), WindowId::new(2, 3));
+    let open = |app_rules: Vec<AppWorkspaceRule>| {
+        let settings = rules(app_rules);
+        let mut reactor = test_reactor_with_workspace_settings(&settings);
+        reactor.config.virtual_workspaces = settings;
+        let mut apps = Apps::new();
+        reactor.handle_event(space_state_event(vec![SCREEN], vec![Some(space())]));
+        make_active_app(&mut apps, &mut reactor, 1, make_windows(1), Some(editor()));
+        let window = |n: u32, title: &str| {
+            let frame = CGRect::new(CGPoint::new(100. * f64::from(n), 100.), size);
+            make_window_info(frame, Some(WindowServerId::new(20_000 + n)), title, None)
+        };
+        let windows = vec![
+            window(1, "Settings"),
+            window(2, "Private Notes"),
+            window(3, "Journal"),
+        ];
+        make_active_app(&mut apps, &mut reactor, 2, windows, Some(WindowId::new(2, 1)));
+        (apps, reactor)
+    };
+    let check = |reactor: &mut Reactor, saved: bool, when: &str| {
+        let workspaces = reactor.test_workspace_ids(space());
+        let listed = reactor.query_overview_workspaces(Some(space()));
+        assert!(
+            listed.iter().all(|ws| ws.windows.iter().all(|w| w.id != private)),
+            "{when}: an excluded window is in the overview"
+        );
+        assert_eq!(reactor.windows.workspace_for_window(private), None, "{when}");
+        assert_eq!(
+            reactor.windows.workspace_for_window(journal),
+            Some(workspaces[1]),
+            "{when}"
+        );
+        let floats = reactor.layout_manager.layout_engine.is_window_floating(settings);
+        assert_eq!(floats, saved, "{when}");
+    };
+    let (mut apps, mut reactor) = open(before);
+    check(&mut reactor, false, "before saving");
+    reload(&mut reactor, after.clone());
+    apps.simulate_until_quiet(&mut reactor);
+    check(&mut reactor, true, "after saving");
+    let (_apps, mut reactor) = open(after);
+    check(&mut reactor, true, "after a restart");
+}

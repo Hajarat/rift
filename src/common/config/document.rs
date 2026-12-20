@@ -421,8 +421,16 @@ fn patch(
             if matches!(key.as_str(), "workspace_names" | "app_rules" | "workspace_rules")
                 && !array.is_empty()
             {
+                // An app rule list keeps what closes it, such as a comment, when that ends the
+                // line; without a trailing comma the line break sits on the last rule instead.
+                let closes_line = |old: &toml_edit::Array| {
+                    key == "workspace_rules"
+                        || old.trailing().as_str().is_some_and(|text| text.contains('\n'))
+                };
                 if let Some(old) = old_array.filter(|old| {
-                    matches!(key.as_str(), "workspace_rules" | "app_rules") && !old.is_empty()
+                    matches!(key.as_str(), "workspace_rules" | "app_rules")
+                        && !old.is_empty()
+                        && closes_line(old)
                 }) {
                     array.set_trailing(old.trailing().clone());
                     array.set_trailing_comma(old.trailing_comma());
