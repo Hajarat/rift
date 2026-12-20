@@ -1756,11 +1756,227 @@ fn launch_tracking_matches_executable_event_order_model() {
             }
         }
     }
+    // Interleaved windowless activations before a second instance's Carbon start (and confirming
+    // Carbon after an earlier WillLaunch must not re-supersede a newer activation).
+    for second_bundle in [BUNDLE, other] {
+        for carbon in [true, false] {
+            for early in [true, false] {
+                let mut s = vec![Step::Identify(p1, BUNDLE)];
+                if early {
+                    s.push(Step::Activate(p2, Disp::B));
+                }
+                s.push(Step::Activate(p1, Disp::A));
+                if carbon {
+                    s.push(Step::Carbon(p2, Some(second_bundle), Disp::A));
+                }
+                s.push(Step::Identify(p2, second_bundle));
+                s.push(Step::OpenWindow(p1, 1));
+                scenarios.push((
+                    "interleaved-activations-before-carbon",
+                    vec![(p1, BUNDLE), (p2, second_bundle)],
+                    s,
+                ));
+            }
+        }
+    }
+    scenarios.push((
+        "confirming-carbon-after-will-launch-preserves-newer-activation",
+        vec![(p1, BUNDLE), (p2, BUNDLE)],
+        vec![
+            Step::Identify(p1, BUNDLE),
+            Step::WillLaunchPid(p2, Some(BUNDLE), Disp::B),
+            Step::Activate(p1, Disp::A),
+            Step::Carbon(p2, Some(BUNDLE), Disp::A),
+            Step::Identify(p2, BUNDLE),
+            Step::OpenWindow(p1, 1),
+        ],
+    ));
 
     for (i, (label, bundles, steps)) in scenarios.iter().enumerate() {
         let expected = run_oracle(steps, bundles);
         let actual = run_reactor(steps);
         assert_eq!(actual, expected, "scenario #{i} ({label}) diverged from oracle");
+    }
+}
+
+#[test]
+fn interleaved_activations_before_carbon_replaces_earlier_claim() {
+    let next: pid_t = 99;
+    // 1. Interleaved windowless activations before a second instance's Carbon start:
+    //    when the second instance activates first, the first activates on A, and the second then
+    //    receives its Carbon start for the same bundle, that later start supersedes the first
+    //    instance's activation on A (while different-bundle or no-Carbon controls stay on A).
+    for other_bundle in [BUNDLE, "org.example.other"] {
+        for carbon in [true, false] {
+            for early in [true, false] {
+                let (mut apps, mut reactor, a, b) = displays();
+                attach_pid(APP, Some(BUNDLE), &mut apps, &mut reactor, vec![]);
+                reactor.space_state.command_space = Some(b);
+                if early {
+                    reactor.handle_event(Event::ApplicationGloballyActivated(next));
+                }
+                reactor.space_state.command_space = Some(a);
+                reactor.handle_event(Event::ApplicationGloballyActivated(APP));
+                if carbon {
+                    reactor.handle_event(Event::ApplicationStarted {
+                        pid: next,
+                        bundle_id: Some(other_bundle.into()),
+                    });
+                }
+                attach_pid(next, Some(other_bundle), &mut apps, &mut reactor, vec![]);
+                let w1 = open(&mut reactor, 1, window(1200.));
+                let superseded = other_bundle == BUNDLE && carbon;
+                assert_eq!(
+                    shown_on(&reactor, w1),
+                    Some(if superseded { b } else { a }),
+                    "other={other_bundle} carbon={carbon} early={early}"
+                );
+                assert_eq!(
+                    reactor.focus.pending().is_some_and(|intent| intent.window == w1),
+                    !superseded,
+                    "follow: other={other_bundle} carbon={carbon} early={early}"
+                );
+            }
+        }
+    }
+
+    // 2. Paired control: when the second instance already started via WillLaunch before the first
+    //    instance activates on A, its later confirming Carbon report must not wipe the newer claim.
+    {
+        let (mut apps, mut reactor, a, b) = displays();
+        attach_pid(APP, Some(BUNDLE), &mut apps, &mut reactor, vec![]);
+        reactor.space_state.command_space = Some(b);
+        reactor.handle_event(Event::ApplicationStarting {
+            pid: Some(next),
+            bundle_id: Some(BUNDLE.into()),
+        });
+        reactor.space_state.command_space = Some(a);
+        reactor.handle_event(Event::ApplicationGloballyActivated(APP));
+        reactor.handle_event(Event::ApplicationStarted {
+            pid: next,
+            bundle_id: Some(BUNDLE.into()),
+        });
+        attach_pid(next, Some(BUNDLE), &mut apps, &mut reactor, vec![]);
+        let w1 = open(&mut reactor, 1, window(1200.));
+        assert_eq!(shown_on(&reactor, w1), Some(a));
+        assert_eq!(
+            reactor.focus.pending().map(|intent| (intent.window, intent.space)),
+            Some((w1, Some(a)))
+        );
+    }
+}
+
+#[test]
+fn exited_history_stays_bounded_across_overlapping_unknown_helpers() {
+    // 1. Overlapping vs non-overlapping bundleless helpers with steady app churn:
+    //    tombstones are released as soon as the earlier unidentified helper exits, so retained
+    //    history stays flat across cycles and clears completely across a gap.
+    for overlap in [false, true] {
+        let (_apps, mut reactor, _a, b) = displays();
+        reactor.space_state.command_space = Some(b);
+        let mut prev_helper: Option<pid_t> = None;
+        let mut warm = None;
+        for i in 1..=90 {
+            reactor.launches.age(Duration::from_secs(60));
+            let helper: pid_t = 1000 + i;
+            if !overlap && let Some(p) = prev_helper {
+                reactor.handle_event(Event::ApplicationThreadTerminated(p));
+            }
+            reactor.handle_event(Event::ApplicationStarted { pid: helper, bundle_id: None });
+            reactor.launches.identify(helper, None, Instant::now());
+            if overlap && let Some(p) = prev_helper {
+                reactor.handle_event(Event::ApplicationThreadTerminated(p));
+            }
+            prev_helper = Some(helper);
+            let pid: pid_t = 2000 + i;
+            reactor.handle_event(Event::ApplicationStarted {
+                pid,
+                bundle_id: Some(BUNDLE.into()),
+            });
+            reactor.launches.identify(pid, Some(BUNDLE), Instant::now());
+            reactor.handle_event(Event::ApplicationThreadTerminated(pid));
+            if i == 10 {
+                warm = Some(reactor.launches.history_counts());
+            }
+        }
+        let end = reactor.launches.history_counts();
+        assert_eq!(
+            Some(end),
+            warm,
+            "retained history grew under steady churn: overlap={overlap} warm={warm:?} end={end:?}"
+        );
+        if let Some(p) = prev_helper {
+            reactor.handle_event(Event::ApplicationThreadTerminated(p));
+        }
+        reactor.handle_event(Event::ApplicationStarted { pid: 8888, bundle_id: None });
+        assert_eq!(
+            reactor.launches.history_counts(),
+            (1, 0, 0, 0),
+            "backlog must clear after gap: overlap={overlap}"
+        );
+    }
+
+    // 2. Sibling: a permanently-activating bundleless helper (never exiting or identifying) must
+    //    not cause tombstones, superseded marks, or its own expired activations to grow linearly
+    //    for either same-bundle or distinct-bundle churning apps.
+    for distinct_bundles in [false, true] {
+        let (_apps, mut reactor, _a, b) = displays();
+        reactor.space_state.command_space = Some(b);
+        let helper: pid_t = 9999;
+        let mut warm = None;
+        for i in 1..=90 {
+            reactor.launches.age(Duration::from_secs(30));
+            reactor.handle_event(Event::ApplicationGloballyActivated(helper));
+            let pid: pid_t = 3000 + i;
+            let bundle = if distinct_bundles {
+                format!("org.example.app{i}")
+            } else {
+                BUNDLE.to_owned()
+            };
+            reactor.handle_event(Event::ApplicationStarted {
+                pid,
+                bundle_id: Some(bundle.clone()),
+            });
+            reactor.launches.identify(pid, Some(&bundle), Instant::now());
+            reactor.handle_event(Event::ApplicationThreadTerminated(pid));
+            if i == 30 {
+                warm = Some(reactor.launches.history_counts());
+            }
+        }
+        let end = reactor.launches.history_counts();
+        assert_eq!(
+            Some(end),
+            warm,
+            "permanent helper caused unbounded growth: distinct={distinct_bundles} warm={warm:?} end={end:?}"
+        );
+    }
+
+    // 3. Sibling: a permanently-activating bundleless helper must also not prevent non-exited
+    //    identified apps from retiring their event history past the 120 s correlation bound.
+    {
+        let (_apps, mut reactor, _a, b) = displays();
+        reactor.space_state.command_space = Some(b);
+        let helper: pid_t = 9998;
+        let mut warm_events = None;
+        for i in 1..=90 {
+            reactor.launches.age(Duration::from_secs(30));
+            reactor.handle_event(Event::ApplicationGloballyActivated(helper));
+            let pid: pid_t = 4000 + i;
+            reactor.handle_event(Event::ApplicationStarted {
+                pid,
+                bundle_id: Some(BUNDLE.into()),
+            });
+            reactor.launches.identify(pid, Some(BUNDLE), Instant::now());
+            if i == 30 {
+                warm_events = Some(reactor.launches.history_counts().0);
+            }
+        }
+        let end_events = reactor.launches.history_counts().0;
+        assert_eq!(
+            Some(end_events),
+            warm_events,
+            "permanent helper prevented event retirement for non-exited apps"
+        );
     }
 }
 
