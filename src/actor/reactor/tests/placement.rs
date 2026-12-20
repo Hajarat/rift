@@ -1883,11 +1883,241 @@ fn launch_tracking_matches_executable_event_order_model() {
             }
         }
     }
+    // Reactivation after an earlier same-bundle cancellation restores replacement eligibility for
+    // a later Carbon start even past the 15 s move deadline, without renewing the expired deadline.
+    for second_bundle in [BUNDLE, other] {
+        for repeat in [true, false] {
+            for delay_ms in [1_000u64, 4_000] {
+                for known in [true, false] {
+                    let mut s = vec![
+                        Step::Activate(p2, Disp::B),
+                        Step::AgeMs(2_000),
+                        Step::Carbon(p1, Some(BUNDLE), Disp::B),
+                        Step::Identify(p1, BUNDLE),
+                    ];
+                    if repeat {
+                        s.push(Step::Activate(p1, Disp::B));
+                    }
+                    s.push(Step::AgeMs(4_000));
+                    if repeat {
+                        s.push(Step::Activate(p2, Disp::B));
+                    }
+                    s.extend([
+                        Step::AgeMs(12_000),
+                        Step::Activate(p1, Disp::A),
+                        Step::AgeMs(delay_ms),
+                        Step::Carbon(p2, known.then_some(second_bundle), Disp::A),
+                        Step::Identify(p2, second_bundle),
+                        Step::OpenWindow(p1, 1),
+                        Step::OpenWindow(p2, 1),
+                    ]);
+                    scenarios.push((
+                        "reactivation-before-carbon",
+                        vec![(p1, BUNDLE), (p2, second_bundle)],
+                        s,
+                    ));
+                }
+            }
+        }
+    }
+    // Prefix checkpointing at 120 s preserves a same-bundle start (live or exited, before or after
+    // the first checkpoint trigger) that is still inside the 120 s replay horizon.
+    let u1: pid_t = 301;
+    let u2: pid_t = 302;
+    for second_bundle in [BUNDLE, other] {
+        for triggers in [0usize, 1, 2] {
+            for exit_mode in ["keep", "exit-before", "exit-after-checkpoint"] {
+                let mut s = vec![
+                    Step::Identify(p3, "org.example.windowed"),
+                    Step::OpenWindow(p3, 1),
+                ];
+                for i in 0..=12 {
+                    if i == 1 {
+                        s.extend([
+                            Step::AgeMs(5_000),
+                            Step::Carbon(p2, Some(second_bundle), Disp::B),
+                            Step::Identify(p2, second_bundle),
+                        ]);
+                        if exit_mode == "exit-before" {
+                            s.push(Step::Exit(p2));
+                        }
+                        s.push(Step::AgeMs(5_000));
+                    } else if i > 0 {
+                        let dt = if i == 12 { 9_000 } else { 10_000 };
+                        s.push(Step::AgeMs(dt));
+                    }
+                    s.push(Step::Activate(p3, Disp::B));
+                    s.push(Step::Activate(p1, if i % 2 == 1 { Disp::A } else { Disp::B }));
+                }
+                for t_idx in 1..=3usize {
+                    s.push(Step::AgeMs(if t_idx == 1 { 2_000 } else { 1_000 }));
+                    if t_idx <= triggers {
+                        let upid = if t_idx == 1 { u1 } else { u2 };
+                        s.push(Step::Carbon(upid, Some(unrelated), Disp::B));
+                    }
+                    if t_idx == 1 && exit_mode == "exit-after-checkpoint" {
+                        s.push(Step::Exit(p2));
+                    }
+                }
+                s.extend([Step::Identify(p1, BUNDLE), Step::OpenWindow(p1, 1)]);
+                scenarios.push((
+                    "checkpoint-with-start",
+                    vec![
+                        (p1, BUNDLE),
+                        (p2, second_bundle),
+                        (p3, "org.example.windowed"),
+                        (u1, unrelated),
+                        (u2, unrelated),
+                    ],
+                    s,
+                ));
+            }
+        }
+    }
 
     for (i, (label, bundles, steps)) in scenarios.iter().enumerate() {
         let expected = run_oracle(steps, bundles);
         let actual = run_reactor(steps);
         assert_eq!(actual, expected, "scenario #{i} ({label}) diverged from oracle");
+    }
+}
+
+#[test]
+fn reactivation_after_cancellation_restores_carbon_replacement_across_expiry() {
+    let next: pid_t = 99;
+    // Activate p2 on B at 0 s; at 2 s start and attach p1 of BUNDLE (cancelling p2's 0 s claim).
+    // When `repeat`, reactivate p2 at 6 s; then activate p1 on A at 18 s and deliver p2's first
+    // Carbon report at 19 s (`delay=1`) or 22 s (`delay=4`, past p2's 15 s deadline).
+    // Cleanup before `reported` must preserve p2's 6 s reactivation so same-bundle Carbon replaces
+    // p1 without renewing p2's expired 6 s deadline.
+    for second_bundle in [BUNDLE, "org.example.other"] {
+        for repeat in [true, false] {
+            for delay_secs in [1u64, 4] {
+                for known in [true, false] {
+                    let (mut apps, mut reactor, a, b) = displays();
+                    reactor.space_state.command_space = Some(b);
+                    reactor.handle_event(Event::ApplicationGloballyActivated(next));
+                    reactor.launches.age(Duration::from_secs(2));
+                    reactor.handle_event(Event::ApplicationStarted {
+                        pid: APP,
+                        bundle_id: Some(BUNDLE.into()),
+                    });
+                    attach_pid(APP, Some(BUNDLE), &mut apps, &mut reactor, vec![]);
+                    if repeat {
+                        reactor.handle_event(Event::ApplicationGloballyActivated(APP));
+                    }
+                    reactor.launches.age(Duration::from_secs(4));
+                    if repeat {
+                        reactor.handle_event(Event::ApplicationGloballyActivated(next));
+                    }
+                    reactor.launches.age(Duration::from_secs(12));
+                    reactor.space_state.command_space = Some(a);
+                    reactor.handle_event(Event::ApplicationGloballyActivated(APP));
+                    reactor.launches.age(Duration::from_secs(delay_secs));
+                    reactor.handle_event(Event::ApplicationStarted {
+                        pid: next,
+                        bundle_id: known.then(|| second_bundle.into()),
+                    });
+                    attach_pid(next, Some(second_bundle), &mut apps, &mut reactor, vec![]);
+
+                    let w1 = open(&mut reactor, 1, window(1200.));
+                    let superseded = second_bundle == BUNDLE && repeat;
+                    assert_eq!(
+                        shown_on(&reactor, w1),
+                        Some(if superseded { b } else { a }),
+                        "p1 move: second={second_bundle} repeat={repeat} delay={delay_secs} known={known}"
+                    );
+                    assert_eq!(
+                        reactor.focus.pending().is_some_and(|intent| intent.window == w1),
+                        !superseded,
+                        "p1 follow: second={second_bundle} repeat={repeat} delay={delay_secs} known={known}"
+                    );
+
+                    // Even when p2 replaces p1 at 22 s, p2's own 6 s activation deadline expired
+                    // at 21 s, so p2's own window stays on B without focus follow.
+                    let w2 = WindowId::new(next, 1);
+                    reactor.handle_event(Event::WindowCreated(w2, window(1200.), None, None));
+                    assert_eq!(
+                        shown_on(&reactor, w2),
+                        Some(b),
+                        "p2 stays on B: second={second_bundle} repeat={repeat} delay={delay_secs} known={known}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn checkpoint_preserves_same_bundle_start_within_replay_horizon() {
+    let next: pid_t = 99;
+    let windowed: pid_t = 55;
+    // Alternate a windowed app and unidentified PID 17 on B/A every 10 s through 110 s, then B at
+    // 119 s, with a same-bundle (or different-bundle) start of PID 99 at 5 s. Unrelated starts at
+    // 121 s and 122 s fold t = 0 into `prior_procs`, while PID 99 (at 117–118 s old, still inside
+    // the 120 s horizon) must remain ordered against unidentified PID 17 — whether PID 99 stays
+    // live, exits before checkpointing, or exits right after the first checkpoint trigger.
+    for other_bundle in [BUNDLE, "org.example.other"] {
+        for triggers in [0usize, 1, 2] {
+            for exit_mode in ["keep", "exit-before", "exit-after-checkpoint"] {
+                let (mut apps, mut reactor, a, b) = displays();
+                attach_pid(
+                    windowed,
+                    Some("org.example.windowed"),
+                    &mut apps,
+                    &mut reactor,
+                    vec![window(1200.)],
+                );
+                for i in 0..=12 {
+                    if i == 1 {
+                        reactor.launches.age(Duration::from_secs(5));
+                        reactor.space_state.command_space = Some(b);
+                        reactor.handle_event(Event::ApplicationStarted {
+                            pid: next,
+                            bundle_id: Some(other_bundle.into()),
+                        });
+                        reactor.launches.identify(next, Some(other_bundle), Instant::now());
+                        if exit_mode == "exit-before" {
+                            reactor.handle_event(Event::ApplicationThreadTerminated(next));
+                        }
+                        reactor.launches.age(Duration::from_secs(5));
+                    } else if i > 0 {
+                        let dt = if i == 12 { 9 } else { 10 };
+                        reactor.launches.age(Duration::from_secs(dt));
+                    }
+                    reactor.space_state.command_space = Some(b);
+                    reactor.handle_event(Event::ApplicationGloballyActivated(windowed));
+                    reactor.space_state.command_space = Some(if i % 2 == 1 { a } else { b });
+                    reactor.handle_event(Event::ApplicationGloballyActivated(APP));
+                }
+                for t_idx in 1..=3usize {
+                    reactor.launches.age(Duration::from_secs(if t_idx == 1 { 2 } else { 1 }));
+                    if t_idx <= triggers {
+                        reactor.space_state.command_space = Some(b);
+                        reactor.handle_event(Event::ApplicationStarted {
+                            pid: 300 + t_idx as pid_t,
+                            bundle_id: Some("org.example.unrelated".into()),
+                        });
+                    }
+                    if t_idx == 1 && exit_mode == "exit-after-checkpoint" {
+                        reactor.handle_event(Event::ApplicationThreadTerminated(next));
+                    }
+                }
+                attach_pid(APP, Some(BUNDLE), &mut apps, &mut reactor, vec![]);
+                let w1 = open(&mut reactor, 1, window(1200.));
+                let expected_moves_to_a = other_bundle == BUNDLE;
+                assert_eq!(
+                    shown_on(&reactor, w1),
+                    Some(if expected_moves_to_a { a } else { b }),
+                    "move: other={other_bundle} triggers={triggers} exit_mode={exit_mode}"
+                );
+                assert_eq!(
+                    reactor.focus.pending().is_some_and(|intent| intent.window == w1),
+                    expected_moves_to_a,
+                    "follow: other={other_bundle} triggers={triggers} exit_mode={exit_mode}"
+                );
+            }
+        }
     }
 }
 
