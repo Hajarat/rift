@@ -7,6 +7,7 @@ use objc2_quartz_core::CALayer;
 
 use super::{color, contains, layer, pill, rect, text, window_name};
 use crate::actor::app::WindowId;
+use crate::common::PRODUCT_NAME;
 use crate::common::config::AppWorkspaceRule;
 use crate::model::app_rule_offer::{RuleFacts, RuleScope};
 use crate::model::server::{PlacementReason, RuntimeWindowData};
@@ -66,9 +67,7 @@ pub(super) fn explain(window: &RuntimeWindowData, rules: &[AppWorkspaceRule]) ->
     let floats = window.is_floating;
     match window.reason {
         PlacementReason::External => "Another app places this window.".into(),
-        PlacementReason::Unmanaged => {
-            "Rift leaves this window alone: it stays on top or on every Space.".into()
-        }
+        PlacementReason::Unmanaged => "Left alone, as it stays on top or on every Space.".into(),
         PlacementReason::Workspace => "Floats because its workspace floats every window.".into(),
         PlacementReason::ByHand if floats => "Floats because you floated it.".into(),
         PlacementReason::ByHand => "Tiles because you tiled it.".into(),
@@ -85,9 +84,7 @@ pub(super) fn explain(window: &RuntimeWindowData, rules: &[AppWorkspaceRule]) ->
             AutomaticFloat::Settings => "Floats because it is a settings window.",
             AutomaticFloat::Progress => "Floats because it shows progress.",
             AutomaticFloat::Installer => "Floats because it shows an app installer.",
-            AutomaticFloat::CheckingInstaller => {
-                "Floats while Rift checks whether it shows an app installer."
-            }
+            AutomaticFloat::CheckingInstaller => "Floats while it is checked for an app installer.",
         }
         .into(),
         PlacementReason::Other if floats => "Floats as it did before.".into(),
@@ -129,6 +126,7 @@ fn rows(window: &RuntimeWindowData, desktop: CGRect, rules: &[AppWorkspaceRule])
         floating,
         frame: desktop,
     };
+    let unplaced = format!("{PRODUCT_NAME} does not place it");
     let mut rows = vec![row(
         if floating {
             "Float this window"
@@ -136,7 +134,7 @@ fn rows(window: &RuntimeWindowData, desktop: CGRect, rules: &[AppWorkspaceRule])
             "Tile this window"
         },
         match window.reason {
-            _ if !managed => "Rift does not place it",
+            _ if !managed => &unplaced,
             PlacementReason::Workspace => "Not while its workspace floats every window",
             _ => "Only this window, until it closes",
         },
@@ -150,7 +148,7 @@ fn rows(window: &RuntimeWindowData, desktop: CGRect, rules: &[AppWorkspaceRule])
     ] {
         let offer = facts.as_ref().map(|facts| facts.offer(rules, scope, floating));
         rows.push(match (offer, &facts) {
-            _ if !managed => row(label, "Rift does not place it", None),
+            _ if !managed => row(label, &unplaced, None),
             (Some(Some(offer)), Some(facts)) => {
                 let saved = if offer.rules == rules { "✓ " } else { "" };
                 let choice = RuleChoice {

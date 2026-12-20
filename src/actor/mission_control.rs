@@ -157,7 +157,8 @@ fn save_rule(config: &config::Sender, choice: &RuleChoice) -> Result<bool, Strin
     let ask = |event: &dyn Fn(_) -> config::Event| {
         let (response, rx) = std::sync::mpsc::sync_channel(1);
         config.send(event(response));
-        rx.recv().unwrap_or_else(|_| Err("Rift is closing.".into()))
+        rx.recv()
+            .unwrap_or_else(|_| Err(format!("{} is closing.", crate::common::PRODUCT_NAME)))
     };
     let snapshot: config::SourceSnapshot = ask(&config::Event::QuerySource)?;
     let mut source = snapshot.source;

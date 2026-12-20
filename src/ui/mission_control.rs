@@ -4612,10 +4612,12 @@ pub(crate) mod tests {
     }
 
     fn opened(catalog: &[RuntimeWorkspaceData]) -> OverviewSession {
+        // A display without workspaces has no scene, as when the overview opens for real.
         let displays = [(0, MAIN), (1, SIDE)]
             .into_iter()
-            .map(|(index, frame)| {
-                let info = screen(index, frame);
+            .map(|(index, frame)| (screen(index, frame), frame))
+            .filter(|(info, _)| catalog.iter().any(|ws| Some(ws.space) == info.space))
+            .map(|(info, frame)| {
                 let own = catalog.iter().filter(|ws| Some(ws.space) == info.space);
                 let background = PreviewLayer::with_layer(layer(frame, 1.));
                 DisplayOverview::scene(info.clone(), frame, 1., own.cloned().collect(), background)
@@ -5163,7 +5165,7 @@ pub(crate) mod tests {
             (
                 PlacementReason::Unmanaged,
                 false,
-                "Rift leaves this window alone: it stays on top or on every Space.",
+                "Left alone, as it stays on top or on every Space.",
                 false,
             ),
         ] {
