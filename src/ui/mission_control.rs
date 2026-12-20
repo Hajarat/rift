@@ -468,6 +468,7 @@ fn same_workspace_scene(
             a.id == b.id
                 && a.info.sys_id == b.info.sys_id
                 && a.app_name == b.app_name
+                && window_caption(a) == window_caption(b)
                 && a.is_floating == b.is_floating
                 && a.layout_position == b.layout_position
                 && a.layout_frame.unwrap_or(a.info.frame) == b.layout_frame.unwrap_or(b.info.frame)

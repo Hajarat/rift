@@ -2148,6 +2148,7 @@ impl Reactor {
                     let old_title = std::mem::replace(&mut window.info.title, new_title.clone());
                     self.maybe_reapply_app_rules_for_window(changes, wid);
                     changes.title_changed = Some((wid, old_title, new_title));
+                    changes.overview_changed = true;
                 }
                 self.reconcile_observed_focus(changes, raised_window);
                 return Ok(());
