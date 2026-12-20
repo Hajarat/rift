@@ -15917,6 +15917,7 @@ fn shared_workspace_switch_does_not_undo_a_confirmed_cross_display_move() {
     settings.default_workspace_count = 10;
     settings.workspace_rules = (0..10)
         .map(|i| crate::common::config::WorkspaceLayoutRule {
+            floating: None,
             workspace: WorkspaceSelector::Index(i),
             layout: None,
             display: Some(vec![format!("test-display-{}", usize::from(i >= 3))]),
