@@ -105,9 +105,10 @@ impl From<WindowInfo> for WindowState {
 impl WindowState {
     /// Why the window floats when neither a person nor a rule has decided.
     pub(crate) fn automatic_float(&self) -> Option<AutomaticFloat> {
-        match self.shows_installer {
-            Some(shown) => shown.then_some(AutomaticFloat::Installer),
-            None => self.info.automatic_float,
+        match (self.shows_installer, self.info.automatic_float) {
+            (Some(true), _) => Some(AutomaticFloat::Installer),
+            (Some(false), Some(AutomaticFloat::CheckingInstaller)) => None,
+            (_, evidence) => evidence,
         }
     }
 

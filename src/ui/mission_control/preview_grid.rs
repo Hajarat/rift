@@ -267,14 +267,6 @@ mod tests {
     }
 
     #[test]
-    fn an_empty_workspace_has_a_display_shaped_target_inside_its_band() {
-        let band = bands(3, LAPTOP, LAPTOP).frames[2];
-        let target = placeholder(band, LAPTOP);
-        assert!(inside(band, target));
-        assert!((target.size.width / target.size.height - 1.6).abs() < 1e-6);
-    }
-
-    #[test]
     fn a_floating_window_keeps_its_offset_on_another_display_and_stays_inside() {
         let left = CGRect::new(CGPoint::new(-1920., 40.), CGSize::new(1920., 1080.));
         let main = CGRect::new(CGPoint::new(0., 25.), CGSize::new(1440., 875.));

@@ -54,9 +54,9 @@ pub(super) struct WindowMenu {
     pub(super) window: WindowId,
     /// The display it is open on.
     pub(super) display: u32,
-    at: CGPoint,
+    pub(super) at: CGPoint,
     rows: Vec<Row>,
-    highlighted: Option<usize>,
+    pub(super) highlighted: Option<usize>,
     pub(super) root: Retained<CALayer>,
     highlight: Retained<CALayer>,
 }
@@ -122,10 +122,7 @@ fn rows(window: &RuntimeWindowData, desktop: CGRect, rules: &[AppWorkspaceRule])
         choice,
         frame: CGRect::ZERO,
     };
-    let managed = !matches!(
-        window.reason,
-        PlacementReason::External | PlacementReason::Unmanaged
-    );
+    let managed = window.reason.is_placed();
     let floating = !window.is_floating;
     let once = WindowChoice::Once {
         window: window.id,
@@ -139,7 +136,7 @@ fn rows(window: &RuntimeWindowData, desktop: CGRect, rules: &[AppWorkspaceRule])
             "Tile this window"
         },
         match window.reason {
-            PlacementReason::External | PlacementReason::Unmanaged => "Rift does not place it",
+            _ if !managed => "Rift does not place it",
             PlacementReason::Workspace => "Not while its workspace floats every window",
             _ => "Only this window, until it closes",
         },
@@ -180,10 +177,11 @@ fn rows(window: &RuntimeWindowData, desktop: CGRect, rules: &[AppWorkspaceRule])
     rows
 }
 
-/// The height of text of `size`, over as many lines as it takes, up to three.
+/// The height of text of `size`, over as many lines as it takes. Six lines show a long saved
+/// condition in full, which three cut short.
 fn text_height(value: &str, size: f64) -> f64 {
     let lines = (value.chars().count() as f64 * size * 0.56 / (WIDTH - 2. * INSET)).ceil();
-    lines.clamp(1., 3.) * (size * 1.3).ceil()
+    lines.clamp(1., 6.) * (size * 1.3).ceil()
 }
 
 impl WindowMenu {
@@ -262,10 +260,6 @@ impl WindowMenu {
             highlight,
         }
     }
-
-    pub(super) fn at(&self) -> CGPoint { self.at }
-
-    pub(super) fn highlighted(&self) -> Option<usize> { self.highlighted }
 
     pub(super) fn contains(&self, local: CGPoint) -> bool { contains(self.root.frame(), local) }
 

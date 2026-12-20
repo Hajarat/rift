@@ -49,6 +49,11 @@ pub enum PlacementReason {
     Other,
 }
 
+impl PlacementReason {
+    /// Rift decides where the window goes.
+    pub(crate) fn is_placed(self) -> bool { !matches!(self, Self::External | Self::Unmanaged) }
+}
+
 #[derive(Debug, Clone)]
 pub struct RuntimeWindowData {
     pub(crate) reason: PlacementReason,

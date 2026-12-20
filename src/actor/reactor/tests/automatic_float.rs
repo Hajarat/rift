@@ -420,3 +420,17 @@ fn an_overview_drag_within_a_workspace_moves_the_floating_window_itself() {
         assert!(!tiles(&mut reactor, window) && tiles(&mut reactor, editor()));
     }
 }
+
+#[test]
+fn a_finder_window_that_is_no_installer_keeps_its_other_evidence() {
+    for evidence in [AutomaticFloat::FixedSize, AutomaticFloat::Progress] {
+        let (mut apps, mut reactor, window, checks) = opened_in_finder(Some(evidence));
+        assert!(!tiles(&mut reactor, window));
+        reactor.handle_event(Event::WindowTitleChanged(window, "Copy".into()));
+        let check = checks.try_iter().last().unwrap();
+        reactor.handle_event(Event::InstallerChecked(check, false));
+        apps.simulate_until_quiet(&mut reactor);
+        assert!(!tiles(&mut reactor, window), "{evidence:?}");
+        assert_eq!(reason(&reactor, window), PlacementReason::Evidence(evidence));
+    }
+}

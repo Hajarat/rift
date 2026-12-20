@@ -417,10 +417,9 @@ workspace_names = [
 # Rule options:
 #   - workspace (integer, 0-based): target workspace index. If omitted or invalid, uses the active workspace.
 #     Alternatively, `workspace` may be a workspace name string to target by name.
-#   - floating (boolean): true floats matched windows, false tiles them. If omitted, Rift decides:
-#     windows that cannot be resized, settings and progress windows that say so, and app
-#     installers in Finder float at their own size; other windows tile. A window floated or
-#     tiled by hand stays so. Right-click a window in Overview to save such a rule.
+#   - floating (boolean): true floats matched windows, false tiles them. If omitted, utility
+#     windows float and others tile. A choice made by hand wins. Right-click a window in
+#     Overview to save such a rule.
 #   - position ({ x, y }): initial normalized position for floating windows. Values range from
 #     0.0 (top/left) to 1.0 (bottom/right); the window remains freely movable afterward.
 #   - size ({ w, h }): dimensions in logical points. Numbers resize once. Comparison strings

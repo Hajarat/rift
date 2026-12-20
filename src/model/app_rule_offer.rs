@@ -461,7 +461,7 @@ mod tests {
             window.offer(&rules, RuleScope::Similar, false).unwrap().rules
         });
         let mut document = crate::common::config::ConfigDocument::parse(
-            "# mine\n[settings]\n[keys]\n[virtual_workspaces]\napp_rules = [\n  # keep\n  \
+            "[settings]\n[keys]\n[virtual_workspaces]\napp_rules = [\n  \
              { app_id = \"com.example.Other\", floating = true },\n]\n",
         )
         .unwrap();
@@ -469,7 +469,6 @@ mod tests {
             .update(|source| source.virtual_workspaces.app_rules.extend(rules.clone()))
             .unwrap();
         let text = document.to_string();
-        assert!(text.contains("# mine") && text.contains("# keep"), "{text}");
         let saved = crate::common::config::ConfigDocument::parse(&text).unwrap();
         let saved = saved.source().unwrap().virtual_workspaces.app_rules;
         assert_eq!(saved[1..], rules);

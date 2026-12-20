@@ -164,15 +164,14 @@ impl FloatingManager {
         self.hand_tiled.remove(&window_id);
     }
 
-    /// Neither a rule nor the window's own evidence floats it any more.
-    pub(crate) fn drop_rule_reason(&mut self, window_id: WindowId) {
-        self.by_rule.remove(&window_id);
-    }
-
-    /// An app rule floats the window.
-    pub(crate) fn add_floating_by_rule(&mut self, window_id: WindowId) {
+    /// The window floats, `by_rule` if an app rule or its own evidence says so now.
+    pub(crate) fn add_floating_for(&mut self, window_id: WindowId, by_rule: bool) {
         self.add_floating(window_id);
-        self.by_rule.insert(window_id);
+        if by_rule {
+            self.by_rule.insert(window_id);
+        } else {
+            self.by_rule.remove(&window_id);
+        }
     }
 
     /// The window floats for its workspace's flag. Its hand record goes once that workspace lays

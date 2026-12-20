@@ -1829,9 +1829,6 @@ impl LayoutEngine {
 
         if !preserve_floating || for_flag {
             self.floating.remove_floating(wid);
-            if !preserve_floating {
-                self.floating.set_tiled_by_hand(wid, false);
-            }
             // Only a float that travels needs the workspace it left.
             window_store.forget_departed(wid);
         } else {
@@ -1839,6 +1836,7 @@ impl LayoutEngine {
         }
 
         if !preserve_floating {
+            self.floating.set_tiled_by_hand(wid, false);
             self.workspaces.remove_window(window_store, wid);
             self.floating_positions.remove_window(wid);
             self.forget_persisted_window(wid);
@@ -2221,11 +2219,8 @@ impl LayoutEngine {
         let should_float = effects.should_float(was_floating);
         // A restored window floats for the reasons its saved entry gave it.
         if !effects.restored {
-            if should_float && effects.floats_itself() {
-                self.floating.add_floating_by_rule(window);
-            } else if should_float {
-                self.floating.add_floating(window);
-                self.floating.drop_rule_reason(window);
+            if should_float {
+                self.floating.add_floating_for(window, effects.floats_itself());
             } else if was_floating {
                 self.floating.remove_floating(window);
             }
@@ -2735,9 +2730,6 @@ impl LayoutEngine {
         if !floating {
             if self.floating.is_floating(window) {
                 self.tile_by_hand(workspace, window);
-                if self.floating.last_focus() == Some(window) {
-                    self.floating.set_last_focus(None);
-                }
             } else {
                 self.floating.set_tiled_by_hand(window, true);
             }

@@ -34,9 +34,7 @@ use crate::actor::app::WindowId;
 use crate::actor::mission_control::{Event, Input, Sender};
 use crate::actor::reactor::{OverviewDrop, OverviewTarget, ReactorHandle};
 use crate::common::config::{AppWorkspaceRule, MissionControlSettings};
-use crate::model::server::{
-    PlacementReason, RuntimeDisplayData, RuntimeWindowData, RuntimeWorkspaceData,
-};
+use crate::model::server::{RuntimeDisplayData, RuntimeWindowData, RuntimeWorkspaceData};
 use crate::sys::geometry::IsWithin;
 use crate::sys::screen::{NSScreenExt, ScreenInfo};
 use crate::ui::mission_control::window_menu::WindowMenu;
@@ -1142,7 +1140,6 @@ impl DisplayOverview {
                 region.drops.targets.extend(
                     self.windows
                         .iter()
-                        .rev()
                         .filter(|w| w.workspace == region.id && !w.data.is_floating)
                         .map(|w| crate::actor::drag::DragSceneTarget {
                             window: w.data.id,
@@ -1165,8 +1162,8 @@ impl DisplayOverview {
             || {
                 // The active workspace is empty and not listed: the desktop shows no
                 // preview, so start below the whole scene.
-                let bottom = self.regions.iter().map(|r| r.band.max().y).fold(0., f64::max);
-                CGPoint::new(self.home_center().x, bottom + self.header + size.height)
+                let bands = self.regions.iter().map(|r| r.band).reduce(union).unwrap_or_default();
+                CGPoint::new(bands.mid().x, bands.max().y + self.header + size.height)
             },
             |region| region.band.mid(),
         );
@@ -1178,14 +1175,6 @@ impl DisplayOverview {
             let band = region.band;
             (band.min().y - world.y).max(world.y - band.max().y).max(0.)
         })
-    }
-
-    fn home_center(&self) -> CGPoint {
-        self.regions
-            .iter()
-            .map(|r| r.band)
-            .reduce(union)
-            .map_or(CGPoint::ZERO, |all| all.mid())
     }
 
     fn desktop_camera(&self, workspace: Option<crate::model::VirtualWorkspaceId>) -> Camera {
@@ -1296,6 +1285,14 @@ impl DisplayOverview {
                 .reduce(union),
         };
         frame.map_or(self.camera, |frame| Camera::fit(frame, self.bounds.size))
+    }
+
+    /// Show the whole grid at once.
+    fn show_fitted(&mut self) {
+        self.camera = self.home;
+        self.show_grid(None);
+        self.background.layer().setOpacity(1.);
+        self.apply_camera(1.);
     }
 
     fn invalidate_scene(&mut self) {
@@ -1600,21 +1597,6 @@ impl DisplayOverview {
                 0.5
             });
         }
-        // Drag targeting uses front-to-back order, just like pointer picking.
-        for region in &mut self.regions {
-            region.drops.targets.sort_by(|a, b| {
-                let rank = |id| {
-                    self.windows
-                        .iter()
-                        .enumerate()
-                        .find(|(_, w)| w.data.id == id)
-                        .map_or((0., 0), |(index, w)| (w.shadow.zPosition(), index))
-                };
-                let a = rank(a.window);
-                let b = rank(b.window);
-                b.0.total_cmp(&a.0).then_with(|| b.1.cmp(&a.1))
-            });
-        }
     }
 
     /// The preview drawn under the pointer, also while it is still on its way.
@@ -1639,22 +1621,17 @@ impl DisplayOverview {
         } else if let Some(index) = self.hit(p) {
             Target::Window(self.windows[index].data.id)
         } else {
-            Target::Ground(self.empty_workspace_at(p))
+            let world = self.camera.unproject(local);
+            let empty = |r: &&WorkspaceRegion| {
+                !r.placeholder.isHidden() && contains(r.placeholder.frame(), world)
+            };
+            Target::Ground(self.regions.iter().find(empty).map(|r| r.id))
         }
-    }
-
-    fn empty_workspace_at(&self, p: CGPoint) -> Option<crate::model::VirtualWorkspaceId> {
-        let world = self.camera.unproject(self.local(p));
-        let region = self
-            .regions
-            .iter()
-            .find(|r| !r.placeholder.isHidden() && contains(r.placeholder.frame(), world))?;
-        Some(region.id)
     }
 
     /// Capture sizes that let the next opening start sharp: each window's largest size
     /// on screen between its desktop frame and its place in the grid.
-    fn warm_preview_sizes(&self, camera: Camera) -> impl Iterator<Item = WarmPreviewSize> + '_ {
+    fn warm_preview_sizes(&self) -> impl Iterator<Item = WarmPreviewSize> + '_ {
         let active = self.active_workspace();
         let desktop = self.desktop_camera(active);
         let viewport = self.bounds.size;
@@ -1665,7 +1642,7 @@ impl DisplayOverview {
             } else {
                 w.world
             });
-            let end = camera.frame(w.world);
+            let end = self.home.frame(w.world);
             // CA interpolates the projected edges. Intersect the four intervals
             // in which a window overlaps the viewport to find its peak on-screen size.
             let edges = |frame: CGRect| {
@@ -1703,7 +1680,7 @@ impl DisplayOverview {
             } else {
                 // Keep parked cards that stay offscreen at point resolution.
                 self.scale.min(1.)
-                    * (w.world.size.width * camera.zoom.min(OFFSCREEN_PREVIEW_ZOOM)
+                    * (w.world.size.width * self.home.zoom.min(OFFSCREEN_PREVIEW_ZOOM)
                         / w.desktop.size.width.max(1.))
                     .min(1.)
             };
@@ -2039,10 +2016,7 @@ fn start_display(
     }
 
     if d.captures.is_none() {
-        d.camera = d.home;
-        d.show_grid(None);
-        d.background.layer().setOpacity(1.);
-        d.apply_camera(1.);
+        d.show_fitted();
     }
 }
 
@@ -2326,7 +2300,7 @@ impl OverviewSession {
         let Some(menu) = &self.menu else {
             return;
         };
-        let (window, at, highlighted) = (menu.window, menu.at(), menu.highlighted());
+        let (window, at, highlighted) = (menu.window, menu.at, menu.highlighted);
         let display = menu.display;
         self.close_menu();
         if let Some(index) = self.displays.iter().position(|d| d.info.id.as_u32() == display) {
@@ -2366,9 +2340,9 @@ impl OverviewSession {
                     choose = !menu.contains(d.local(point));
                 }
                 menu.highlight(row);
-                choose |= menu.highlighted().is_some();
+                choose |= menu.highlighted.is_some();
             }
-            Input::Activate => choose = menu.highlighted().is_some(),
+            Input::Activate => choose = menu.highlighted.is_some(),
             Input::Up => menu.step(-1),
             Input::Down => menu.step(1),
             Input::Cycle(forward) => menu.step(if forward { 1 } else { -1 }),
@@ -2427,10 +2401,7 @@ impl OverviewSession {
     fn open_fitted(&mut self) {
         self.phase = Phase::Overview;
         for d in &mut self.displays {
-            d.camera = d.home;
-            d.show_grid(None);
-            d.background.layer().setOpacity(1.);
-            d.apply_camera(1.);
+            d.show_fitted();
         }
     }
 
@@ -2494,7 +2465,7 @@ impl OverviewSession {
             if let Some(mut m) = d.captures.take() {
                 tracing::debug!(display = %d.info.display_uuid, stats = ?m.stats(), "Spatial overview closed");
                 // Every opening starts at the fitted view.
-                m.park(d.warm_preview_sizes(d.home));
+                m.park(d.warm_preview_sizes());
                 let state = ViewState {
                     workspace: d.active_workspace(),
                     selection: d.selection,
@@ -2637,10 +2608,7 @@ impl OverviewSession {
                     start_display(&mut d, self.previews, wake, None);
                     d.update_sources_at(d.selection.window, true, d.home);
                 }
-                d.camera = d.home;
-                d.show_grid(None);
-                d.background.layer().setOpacity(1.);
-                d.apply_camera(1.);
+                d.show_fitted();
                 self.displays.push(d);
             }
         }
@@ -3061,7 +3029,7 @@ impl OverviewSession {
                 self.zoom_view(d.fit(Some(ws)), Some(self.duration));
             }
             Input::FitAllWorkspaces => {
-                self.move_cameras(Some(self.duration), |_, d| d.fit(None));
+                self.move_cameras(Some(self.duration), |_, d| d.home);
             }
             _ => unreachable!(),
         }
@@ -3285,15 +3253,10 @@ impl OverviewSession {
                 }
                 if self.drag.is_none() && self.pressed.is_none() {
                     let d = &self.displays[self.active];
-                    let local = d.local(point);
                     if contains(d.bounds, point)
-                        && d.toolbar_item_at(local).is_none()
-                        && !d
-                            .regions
-                            .iter()
-                            .any(|r| !r.label.isHidden() && contains(r.label.frame(), local))
-                        && let Some(w) = d.hit(point).map(|i| &d.windows[i])
-                        && Some(w.data.id) != self.selection.window
+                        && let Target::Window(id) = d.target_at(point)
+                        && Some(id) != self.selection.window
+                        && let Some(w) = d.windows.iter().find(|w| w.data.id == id)
                     {
                         self.change_selection(Selection {
                             workspace: w.workspace_index,
@@ -3316,8 +3279,9 @@ impl OverviewSession {
                     if matches!(target, Target::Toolbar(_) | Target::Label(_)) {
                         return None;
                     }
-                    if let Some(j) = d.hit(point) {
-                        let w = &d.windows[j];
+                    if let Target::Window(id) = target
+                        && let Some(w) = d.windows.iter().find(|w| w.data.id == id)
+                    {
                         self.drag = Some(Drag {
                             window: w.data.id,
                             display: i,
@@ -3773,10 +3737,7 @@ impl OverviewSession {
             return None;
         };
         // Rift does not place such a window, so it could not land.
-        if matches!(
-            w.data.reason,
-            PlacementReason::Unmanaged | PlacementReason::External
-        ) {
+        if !w.data.reason.is_placed() {
             return None;
         }
         let region = d.region(ws.workspace_id)?;
@@ -4250,6 +4211,7 @@ impl OverviewSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::server::PlacementReason;
 
     #[test]
     fn overview_handoff_aligns_an_app_adjusted_size_under_the_cover() {

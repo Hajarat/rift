@@ -52,8 +52,8 @@ pub(crate) fn spawn(report: impl Fn(Check, bool) + Send + 'static) -> std::io::R
     Ok(tx)
 }
 
-/// A window asked about again meanwhile may show another folder, so only the last look at it
-/// is reported.
+/// A window asked about again meanwhile may show another folder, so only the last question
+/// about it is worth a look.
 fn run(rx: &mpsc::Receiver<Check>, look: impl Fn(Check) -> bool, report: impl Fn(Check, bool)) {
     let mut waiting = VecDeque::<Check>::new();
     while let Some(check) = waiting.pop_front().or_else(|| rx.recv().ok()) {
@@ -61,11 +61,7 @@ fn run(rx: &mpsc::Receiver<Check>, look: impl Fn(Check) -> bool, report: impl Fn
         if waiting.iter().any(|later| later.window == check.window) {
             continue;
         }
-        let installer = look(check);
-        waiting.extend(rx.try_iter());
-        if !waiting.iter().any(|later| later.window == check.window) {
-            report(check, installer);
-        }
+        report(check, look(check));
     }
 }
 
@@ -269,31 +265,19 @@ mod tests {
     }
 
     #[test]
-    fn only_the_last_look_at_a_window_is_reported() {
+    fn only_the_last_question_about_a_window_is_looked_into() {
         let (tx, rx) = mpsc::channel();
         for asked in [check(1, 1), check(2, 1), check(1, 2)] {
             tx.send(asked).unwrap();
         }
-        let again = RefCell::new(Some(tx));
-        let looks = RefCell::new(Vec::new());
+        drop(tx);
         let reports = RefCell::new(Vec::new());
         run(
             &rx,
-            |seen| {
-                looks.borrow_mut().push(seen);
-                // Window 1 goes to another folder while its first look is under way.
-                if seen == check(1, 2)
-                    && let Some(tx) = again.take()
-                {
-                    tx.send(check(1, 3)).unwrap();
-                    return true;
-                }
-                false
-            },
+            |seen| seen == check(1, 2),
             |seen, installer| reports.borrow_mut().push((seen, installer)),
         );
-        assert_eq!(*looks.borrow(), [check(2, 1), check(1, 2), check(1, 3)]);
-        assert_eq!(*reports.borrow(), [(check(2, 1), false), (check(1, 3), false)]);
+        assert_eq!(*reports.borrow(), [(check(2, 1), false), (check(1, 2), true)]);
     }
 
     /// Run by hand on a Mac, with Accessibility allowed for the terminal:
