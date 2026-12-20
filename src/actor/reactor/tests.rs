@@ -14576,6 +14576,7 @@ fn display_refresh_reapplies_frames_when_macos_resized_windows_without_notificat
 
 mod automatic_float;
 mod claims;
+mod overview_floating;
 mod placement;
 
 #[test]

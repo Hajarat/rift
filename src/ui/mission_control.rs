@@ -4223,7 +4223,7 @@ impl OverviewSession {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -4657,6 +4657,56 @@ mod tests {
                 ))
             })
             .unwrap()
+    }
+
+    /// What the overview, opened on the main display with workspaces as a reactor lists them,
+    /// lets the user reach of `workspace`: the window a click on each preview opens, every
+    /// window the keyboard selects there, and the one Return then opens. No pictures.
+    pub(crate) fn reached(
+        catalog: &[RuntimeWorkspaceData],
+        workspace: crate::model::VirtualWorkspaceId,
+    ) -> (Vec<Option<WindowId>>, Vec<WindowId>, Option<WindowId>) {
+        let listed: Vec<_> = catalog
+            .iter()
+            .find(|ws| ws.workspace_id == workspace)
+            .map(|ws| ws.windows.iter().map(|w| w.id).collect())
+            .unwrap_or_default();
+        let session = opened(catalog);
+        assert!(session.displays[0].windows.iter().all(|w| w.card.is_some()));
+        let clicked = listed
+            .iter()
+            .map(|&id| {
+                let mut session = opened(catalog);
+                let point = preview_point(&session, id);
+                match click(&mut session, point) {
+                    Some(OverviewAction::Activate { selection, .. }) => selection.window,
+                    _ => None,
+                }
+            })
+            .collect();
+        let mut session = opened(catalog);
+        let index = session.displays[0]
+            .workspaces
+            .iter()
+            .position(|ws| ws.workspace_id == workspace)
+            .unwrap();
+        for _ in 0..catalog.len() {
+            if session.selection.workspace != index {
+                session.input(Input::Down);
+            }
+        }
+        let mut selected = Vec::new();
+        for right in (0..3 * listed.len()).map(|step| step < listed.len()) {
+            selected.extend(session.selection.window.filter(|id| !selected.contains(id)));
+            session.input(if right { Input::Right } else { Input::Left });
+        }
+        let current = session.selection.window;
+        let opened = match session.input(Input::Activate) {
+            Some(OverviewAction::Activate { selection, .. }) => selection.window,
+            _ => None,
+        };
+        assert_eq!(opened, current);
+        (clicked, selected, opened)
     }
 
     fn click(session: &mut OverviewSession, point: CGPoint) -> Option<OverviewAction> {
