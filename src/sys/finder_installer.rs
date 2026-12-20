@@ -85,8 +85,11 @@ fn is_installer(check: Check) -> bool {
     };
     for wait in LOOKS {
         std::thread::sleep(wait);
+        let Ok(title) = window.title() else {
+            return false;
+        };
         let finding = match shown_by(&window) {
-            Shown::Icons(icons) => evidence::judge(&icons, &images),
+            Shown::Icons(icons) => evidence::judge(&title, &icons, &images),
             Shown::Unclear => Finding::Incomplete,
             Shown::SomethingElse => Finding::Other,
         };
@@ -104,8 +107,11 @@ fn confirm(window: &AXUIElement) -> bool {
     let Some(images) = list_images() else {
         return false;
     };
+    let Ok(title) = window.title() else {
+        return false;
+    };
     matches!(shown_by(window), Shown::Icons(icons)
-        if evidence::judge(&icons, &images) == Finding::Installer)
+        if evidence::judge(&title, &icons, &images) == Finding::Installer)
 }
 
 fn folder_window(check: Check) -> Option<AXUIElement> {

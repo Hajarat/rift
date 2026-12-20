@@ -2,6 +2,7 @@
 //! listing a volume or opening a file on it can make macOS ask for permission.
 
 use std::collections::BTreeSet;
+use std::ffi::OsStr;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 
@@ -13,17 +14,28 @@ pub(super) enum Finding {
     Incomplete,
 }
 
-/// `icons` are the items one window displays and `images` the mount points of disk images.
-pub(super) fn judge(icons: &[PathBuf], images: &BTreeSet<PathBuf>) -> Finding {
-    judge_for(Path::new("/Applications"), icons, images)
+/// `title` is the window's title, `icons` the items it displays and `images` the mount points
+/// of disk images.
+pub(super) fn judge(title: &str, icons: &[PathBuf], images: &BTreeSet<PathBuf>) -> Finding {
+    judge_for(Path::new("/Applications"), title, icons, images)
 }
 
-fn judge_for(applications: &Path, icons: &[PathBuf], images: &BTreeSet<PathBuf>) -> Finding {
+fn judge_for(
+    applications: &Path,
+    title: &str,
+    icons: &[PathBuf],
+    images: &BTreeSet<PathBuf>,
+) -> Finding {
     let mut folders = icons.iter().filter_map(|icon| icon.parent());
     let Some(folder) = folders.next() else {
         return Finding::Incomplete;
     };
     if !images.contains(folder) || folders.any(|other| other != folder) {
+        return Finding::Other;
+    }
+    // The window is named after the folder it shows. A search that lists the same items is
+    // named after the search.
+    if folder.file_name() != Some(OsStr::new(title)) {
         return Finding::Other;
     }
     if icons.iter().any(|icon| is_app(icon))
@@ -35,13 +47,17 @@ fn judge_for(applications: &Path, icons: &[PathBuf], images: &BTreeSet<PathBuf>)
     }
 }
 
+/// A bundle with a filled-in Info.plist and a folder for its executable. Only the file
+/// system's own records are read, never a file.
 fn is_app(path: &Path) -> bool {
+    let contents = path.join("Contents");
     path.extension().is_some_and(|extension| extension.eq_ignore_ascii_case("app"))
         && path.symlink_metadata().is_ok_and(|bundle| bundle.is_dir())
-        && path
-            .join("Contents/Info.plist")
+        && contents
+            .join("Info.plist")
             .symlink_metadata()
-            .is_ok_and(|info| info.is_file())
+            .is_ok_and(|info| info.is_file() && info.len() > 0)
+        && contents.join("MacOS").symlink_metadata().is_ok_and(|code| code.is_dir())
 }
 
 /// The name of the link means nothing; it must lead to `applications`.
@@ -111,10 +127,15 @@ mod tests {
 
     use super::*;
 
+    /// A bundle as an app has it: an Info.plist with something in it and a folder for code.
+    fn app(bundle: &Path) {
+        std::fs::create_dir_all(bundle.join("Contents/MacOS")).unwrap();
+        std::fs::write(bundle.join("Contents/Info.plist"), "<plist/>").unwrap();
+    }
+
     /// A folder with an app, a link to `applications` and a read-me, and its displayed items.
     fn folder(root: &Path, applications: &Path) -> Vec<PathBuf> {
-        std::fs::create_dir_all(root.join("Tool.app/Contents")).unwrap();
-        std::fs::write(root.join("Tool.app/Contents/Info.plist"), "").unwrap();
+        app(&root.join("Tool.app"));
         std::fs::write(root.join("Read Me.txt"), "").unwrap();
         symlink(applications, root.join("Applications")).unwrap();
         ["Read Me.txt", "Applications", "Tool.app"].map(|name| root.join(name)).into()
@@ -137,8 +158,10 @@ mod tests {
         let root = volumes.join("Tool # 100%");
         let icons = folder(&root, &applications);
         let images = BTreeSet::from([root.clone()]);
-        let judge = |icons: &[PathBuf]| judge_for(&applications, icons, &images);
+        let judge = |icons: &[PathBuf]| judge_for(&applications, "Tool # 100%", icons, &images);
         assert_eq!(judge(&icons), Finding::Installer);
+        // A search or a saved search that lists the same items has a name of its own.
+        assert_eq!(judge_for(&applications, "Apps", &icons, &images), Finding::Other);
         // The link may have any name and spelling; where it leads is what counts.
         let spelled = format!("{}/", applications.display());
         for (name, target) in [
@@ -160,7 +183,7 @@ mod tests {
         let image = volumes.join("Tool");
         let shown = folder(&image, &applications);
         let images = BTreeSet::from([image.clone()]);
-        let judge = |icons: &[PathBuf], images| judge_for(&applications, icons, images);
+        let judge = |icons: &[PathBuf], images| judge_for(&applications, "Tool", icons, images);
         // An external drive.
         let none = BTreeSet::new();
         assert_eq!(judge(&shown, &none), Finding::Other);
@@ -179,9 +202,13 @@ mod tests {
         let (_dir, applications, volumes) = machine();
         let root = volumes.join("Data");
         let images = BTreeSet::from([root.clone()]);
-        std::fs::create_dir_all(root.join("Real.app/Contents")).unwrap();
-        std::fs::write(root.join("Real.app/Contents/Info.plist"), "").unwrap();
+        app(&root.join("Real.app"));
         std::fs::create_dir(root.join("Empty.app")).unwrap();
+        // An empty Info.plist, or no folder for code: not an app.
+        std::fs::create_dir_all(root.join("Blank.app/Contents/MacOS")).unwrap();
+        std::fs::write(root.join("Blank.app/Contents/Info.plist"), "").unwrap();
+        std::fs::create_dir_all(root.join("Codeless.app/Contents")).unwrap();
+        std::fs::write(root.join("Codeless.app/Contents/Info.plist"), "<plist/>").unwrap();
         std::fs::write(root.join("File.app"), "").unwrap();
         symlink("Real.app", root.join("Link.app")).unwrap();
         std::fs::create_dir(root.join("Applications")).unwrap();
@@ -190,10 +217,22 @@ mod tests {
         symlink("missing/../../../Applications", root.join("Broken")).unwrap();
         symlink(&applications, root.join("Good")).unwrap();
         let shown = |names: [&str; 2]| {
-            judge_for(&applications, &names.map(|name| root.join(name)), &images)
+            judge_for(
+                &applications,
+                "Data",
+                &names.map(|name| root.join(name)),
+                &images,
+            )
         };
         assert_eq!(shown(["Real.app", "Good"]), Finding::Installer);
-        for app in ["Empty.app", "File.app", "Link.app", "Missing.app"] {
+        for app in [
+            "Empty.app",
+            "Blank.app",
+            "Codeless.app",
+            "File.app",
+            "Link.app",
+            "Missing.app",
+        ] {
             assert_eq!(shown([app, "Good"]), Finding::Incomplete, "{app}");
         }
         for link in ["Applications", "Utilities", "Inside", "Broken", "Missing"] {
