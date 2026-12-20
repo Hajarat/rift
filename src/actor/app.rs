@@ -30,12 +30,12 @@ pub use crate::sys::app::{AppInfo, WindowInfo, pid_t};
 use crate::sys::app::{AxWindowObservation, NSRunningApplicationExt, NativeWindowIdentity};
 use crate::sys::axuielement::{AXUIElement, Error as AxError};
 use crate::sys::enhanced_ui::EnhancedUi;
-use crate::sys::event;
 use crate::sys::executor::Executor;
 use crate::sys::geometry::SameAs;
 use crate::sys::observer::Observer;
 use crate::sys::process::ProcessInfo;
 use crate::sys::window_server::{self, WindowServerId, WindowServerInfo};
+use crate::sys::{event, finder_installer};
 
 const kAXApplicationActivatedNotification: &str = "AXApplicationActivated";
 const kAXApplicationDeactivatedNotification: &str = "AXApplicationDeactivated";
@@ -51,6 +51,7 @@ const kAXWindowResizedNotification: &str = "AXWindowResized";
 const kAXWindowMiniaturizedNotification: &str = "AXWindowMiniaturized";
 const kAXWindowDeminiaturizedNotification: &str = "AXWindowDeminiaturized";
 const kAXTitleChangedNotification: &str = "AXTitleChanged";
+const kAXFocusedUIElementChangedNotification: &str = "AXFocusedUIElementChanged";
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 enum AxNotificationKind {
@@ -68,6 +69,7 @@ enum AxNotificationKind {
     WindowMiniaturized,
     WindowDeminiaturized,
     TitleChanged,
+    FocusedElementChanged,
 }
 
 const APP_NOTIFICATIONS: &[(AxNotificationKind, &str)] = &[
@@ -243,6 +245,7 @@ impl AxNotificationKind {
             12 => Self::WindowMiniaturized,
             13 => Self::WindowDeminiaturized,
             14 => Self::TitleChanged,
+            15 => Self::FocusedElementChanged,
             _ => return None,
         })
     }
@@ -263,6 +266,7 @@ impl AxNotificationKind {
             Self::WindowMiniaturized => kAXWindowMiniaturizedNotification,
             Self::WindowDeminiaturized => kAXWindowDeminiaturizedNotification,
             Self::TitleChanged => kAXTitleChangedNotification,
+            Self::FocusedElementChanged => kAXFocusedUIElementChangedNotification,
         }
     }
 }
@@ -1348,6 +1352,15 @@ impl State {
             }
         }
 
+        if self.bundle_id.as_deref() == Some(finder_installer::FINDER) {
+            let kind = AxNotificationKind::FocusedElementChanged;
+            let data = encode_notification_data(kind, None);
+            if let Err(err) = self.observer.add_notification_with_data(&self.app, kind.name(), data)
+            {
+                debug!(pid = ?self.pid, ?err, "Finder installers are noticed less often");
+            }
+        }
+
         let mut initial_window_elements: Vec<_> = self
             .app
             .windows()
@@ -1820,6 +1833,18 @@ impl State {
                     Ok(false) => Event::WindowDeminiaturized(wid),
                     Err(_) => Event::WindowInventoryRefreshRequested(self.pid),
                 });
+            }
+            // Finder focuses the new view when a window goes to another folder or view, also
+            // where its title stays the same and no other notification is sent.
+            AxNotificationKind::FocusedElementChanged => {
+                if elem
+                    .role()
+                    .is_ok_and(|role| matches!(role.as_str(), "AXList" | "AXOutline" | "AXBrowser"))
+                    && let Ok(Some(window)) = elem.window()
+                    && let Ok(wid) = self.id(&window)
+                {
+                    self.send_event(Event::FinderViewChanged(wid));
+                }
             }
             AxNotificationKind::TitleChanged => {
                 let Ok(wid) = self.wid_for_notification(&elem, hinted_wid) else {

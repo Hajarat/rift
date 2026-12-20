@@ -331,6 +331,9 @@ pub enum Event {
     /// Whether the Finder window shows an app's installer.
     #[serde(skip)]
     InstallerChecked(crate::sys::finder_installer::Check, bool),
+    /// A Finder window may show another folder, or the same one in another view.
+    #[serde(skip)]
+    FinderViewChanged(WindowId),
     MenuOpened(pid_t),
     MenuClosed(pid_t),
 
@@ -2552,6 +2555,10 @@ impl Reactor {
             }
             Event::StackFinished(generation) => {
                 self.advance_stacking(generation, false);
+                return Ok(());
+            }
+            Event::FinderViewChanged(window) => {
+                self.check_installer(changes, window);
                 return Ok(());
             }
             Event::InstallerChecked(check, shown) => {

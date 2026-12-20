@@ -6,7 +6,7 @@ use std::collections::{BTreeSet, VecDeque};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::mpsc;
 use std::time::Duration;
 
 use objc2_application_services::AXError;
@@ -31,9 +31,6 @@ const LOOKS: [Duration; 4] = [
     Duration::from_millis(320),
 ];
 const IMAGE_LIST_TIMEOUT: Duration = Duration::from_secs(3);
-/// Finder does not tell when a window goes to another view or to a folder of the same name, so
-/// a window that shows an installer is looked at again this often.
-const RECHECK: Duration = Duration::from_secs(2);
 
 /// A window to look at, by both its names so a reused one is noticed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -51,54 +48,23 @@ pub(crate) fn spawn(report: impl Fn(Check, bool) + Send + 'static) -> std::io::R
     let (tx, rx) = mpsc::channel();
     std::thread::Builder::new()
         .name("finder-installer".into())
-        .spawn(move || run(&rx, RECHECK, is_installer, still_shown, report))?;
+        .spawn(move || run(&rx, is_installer, report))?;
     Ok(tx)
 }
 
 /// A window asked about again meanwhile may show another folder, so only the last look at it
-/// is reported. A window found to show an installer is watched until it no longer does.
-fn run(
-    rx: &mpsc::Receiver<Check>,
-    recheck: Duration,
-    look: impl Fn(Check) -> bool,
-    still_shown: impl Fn(Check) -> bool,
-    report: impl Fn(Check, bool),
-) {
-    let mut asked = VecDeque::<Check>::new();
-    let mut shown = VecDeque::<Check>::new();
-    loop {
-        let next = match asked.pop_front() {
-            Some(check) => Ok(check),
-            None if shown.is_empty() => rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
-            None => rx.recv_timeout(recheck),
-        };
-        let (check, installer) = match next {
-            Ok(check) => {
-                asked.extend(rx.try_iter());
-                if asked.iter().any(|later| later.window == check.window) {
-                    continue;
-                }
-                (check, look(check))
-            }
-            Err(RecvTimeoutError::Timeout) => {
-                let Some(check) = shown.pop_front() else {
-                    continue;
-                };
-                if still_shown(check) {
-                    shown.push_back(check);
-                    continue;
-                }
-                (check, false)
-            }
-            Err(RecvTimeoutError::Disconnected) => return,
-        };
-        shown.retain(|known| known.window != check.window);
-        asked.extend(rx.try_iter());
-        if !asked.iter().any(|later| later.window == check.window) {
+/// is reported.
+fn run(rx: &mpsc::Receiver<Check>, look: impl Fn(Check) -> bool, report: impl Fn(Check, bool)) {
+    let mut waiting = VecDeque::<Check>::new();
+    while let Some(check) = waiting.pop_front().or_else(|| rx.recv().ok()) {
+        waiting.extend(rx.try_iter());
+        if waiting.iter().any(|later| later.window == check.window) {
+            continue;
+        }
+        let installer = look(check);
+        waiting.extend(rx.try_iter());
+        if !waiting.iter().any(|later| later.window == check.window) {
             report(check, installer);
-            if installer {
-                shown.push_back(check);
-            }
         }
     }
 }
@@ -146,27 +112,8 @@ fn confirm(window: &AXUIElement) -> bool {
         if evidence::judge(&icons, &images) == Finding::Installer)
 }
 
-/// Whether a window found to show an installer still does. What a busy Finder leaves out says
-/// nothing, so the window stays as it is until something contradicts the installer.
-fn still_shown(check: Check) -> bool {
-    let Ok(windows) = AXUIElement::application(check.window.pid).windows() else {
-        return true;
-    };
-    let (Some(window), Some(images)) = (find_folder_window(windows, check), images()) else {
-        return false;
-    };
-    match shown_by(&window) {
-        Shown::Icons(icons) => evidence::judge(&icons, &images) != Finding::Other,
-        Shown::Unclear => true,
-        Shown::SomethingElse => false,
-    }
-}
-
 fn folder_window(check: Check) -> Option<AXUIElement> {
-    find_folder_window(AXUIElement::application(check.window.pid).windows().ok()?, check)
-}
-
-fn find_folder_window(windows: Vec<AXUIElement>, check: Check) -> Option<AXUIElement> {
+    let windows = AXUIElement::application(check.window.pid).windows().ok()?;
     windows.into_iter().find(|window| {
         WindowServerId::try_from(window).is_ok_and(|id| id == check.server)
             && window.subrole().is_ok_and(|subrole| subrole == AX_STANDARD_WINDOW_SUBROLE)
@@ -332,7 +279,6 @@ mod tests {
         let reports = RefCell::new(Vec::new());
         run(
             &rx,
-            Duration::ZERO,
             |seen| {
                 looks.borrow_mut().push(seen);
                 // Window 1 goes to another folder while its first look is under way.
@@ -344,39 +290,10 @@ mod tests {
                 }
                 false
             },
-            |_| panic!("no window shows an installer"),
             |seen, installer| reports.borrow_mut().push((seen, installer)),
         );
         assert_eq!(*looks.borrow(), [check(2, 1), check(1, 2), check(1, 3)]);
         assert_eq!(*reports.borrow(), [(check(2, 1), false), (check(1, 3), false)]);
-    }
-
-    #[test]
-    fn a_window_with_an_installer_is_watched_until_it_shows_something_else() {
-        let (tx, rx) = mpsc::channel();
-        tx.send(check(1, 1)).unwrap();
-        let open = RefCell::new(Some(tx));
-        let looks = RefCell::new(0);
-        let reports = RefCell::new(Vec::new());
-        run(
-            &rx,
-            Duration::ZERO,
-            |_| true,
-            |seen| {
-                assert_eq!(seen, check(1, 1));
-                *looks.borrow_mut() += 1;
-                *looks.borrow() < 3
-            },
-            |seen, installer| {
-                reports.borrow_mut().push((seen, installer));
-                if !installer {
-                    open.take();
-                }
-            },
-        );
-        assert_eq!(*looks.borrow(), 3);
-        // Each change is reported once, and nothing is looked at after the last.
-        assert_eq!(*reports.borrow(), [(check(1, 1), true), (check(1, 1), false)]);
     }
 
     /// Run by hand on a Mac, with Accessibility allowed for the terminal:

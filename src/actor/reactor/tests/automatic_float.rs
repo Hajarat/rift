@@ -233,7 +233,12 @@ fn a_finder_window_floats_only_while_it_shows_an_installer() {
             assert_eq!(apps.windows[&window].frame.size, SIZE);
         }
         assert_eq!(checks.try_iter().count(), 0);
-        reactor.handle_event(Event::WindowTitleChanged(window, name.into()));
+        // Another folder of the same name changes the view and not the title.
+        reactor.handle_event(if installer {
+            Event::FinderViewChanged(window)
+        } else {
+            Event::WindowTitleChanged(window, name.into())
+        });
         let [asked] = checks.try_iter().collect::<Vec<_>>().try_into().unwrap();
         // A late answer is about the folder before.
         reactor.handle_event(Event::InstallerChecked(check, !installer));
@@ -369,4 +374,24 @@ fn the_overview_floats_a_window_of_a_hidden_workspace_where_it_was_drawn() {
     reactor.handle_test_layout_command(LayoutCommand::SwitchToWorkspace(1));
     apps.simulate_until_quiet(&mut reactor);
     assert!(tiles(&mut reactor, window));
+}
+
+#[test]
+fn an_answer_about_the_folder_before_never_floats_a_finder_window() {
+    let (mut apps, mut reactor, window, checks) =
+        opened_in_finder(Some(AutomaticFloat::CheckingInstaller));
+    let last = || checks.try_iter().last().unwrap();
+    reactor.handle_event(Event::InstallerChecked(last(), false));
+    apps.simulate_until_quiet(&mut reactor);
+    assert!(tiles(&mut reactor, window));
+    // To an installer and on to an ordinary folder, before the first answer is in.
+    reactor.handle_event(Event::FinderViewChanged(window));
+    let installer = last();
+    reactor.handle_event(Event::FinderViewChanged(window));
+    let ordinary = last();
+    for (check, shown) in [(installer, true), (ordinary, false), (installer, true)] {
+        reactor.handle_event(Event::InstallerChecked(check, shown));
+        apps.simulate_until_quiet(&mut reactor);
+        assert!(tiles(&mut reactor, window));
+    }
 }

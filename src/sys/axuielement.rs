@@ -285,8 +285,13 @@ impl AXUIElement {
         })
     }
 
-    pub fn parent(&self) -> Result<Option<AXUIElement>> {
-        let Some(value) = self.copy_attribute("AXParent")? else {
+    pub fn parent(&self) -> Result<Option<AXUIElement>> { self.element_attribute("AXParent") }
+
+    /// The window the element is in.
+    pub fn window(&self) -> Result<Option<AXUIElement>> { self.element_attribute("AXWindow") }
+
+    fn element_attribute(&self, name: &'static str) -> Result<Option<AXUIElement>> {
+        let Some(value) = self.copy_attribute(name)? else {
             return Ok(None);
         };
         let element = self.downcast::<RawAXUIElement>(value)?;
