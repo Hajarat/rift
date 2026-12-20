@@ -325,10 +325,6 @@ fn decoration_fade(layer: &CALayer, shadow: bool, to: f32, duration: f64) {
     }
 }
 
-fn transform_value(transform: CATransform3D) -> Retained<NSValue> {
-    unsafe { NSValue::valueWithCATransform3D(transform) }
-}
-
 fn place_workspace_label(label: &CALayer, target: CGPoint, motion: Option<&Motion>) {
     let key = NSString::from_str("position");
     let start = motion.filter(|_| !label.isHidden()).and_then(|motion| {
@@ -526,7 +522,7 @@ impl Card {
         root.addSublayer(&image);
         // The camera shrinks the card, so point resolution is already sharper than needed.
         let title = text(&root, &window_caption(window), CGRect::ZERO, 1., 14.);
-        title.setAlignmentMode(unsafe { objc2_quartz_core::kCAAlignmentCenter });
+        crate::sys::core_animation::center_text(&title);
         Self { root, icon: image, title }
     }
 
@@ -693,13 +689,13 @@ impl SceneWindow {
         let Some(flight) = self.flight else {
             return;
         };
-        let values = [from, target].map(|frame| transform_value(exit_transform(self.world, frame)));
         let animation =
             CABasicAnimation::animationWithKeyPath(Some(&NSString::from_str("transform")));
-        unsafe {
-            animation.setFromValue(Some(&values[0]));
-            animation.setToValue(Some(&values[1]));
-        }
+        crate::sys::core_animation::animate_transform(
+            &animation,
+            exit_transform(self.world, from),
+            exit_transform(self.world, target),
+        );
         animation.setDuration(flight.duration);
         animation.setTimingFunction(Some(&flight.curve.timing_function()));
         self.shadow.addAnimation_forKey(&animation, Some(&key));
@@ -4693,10 +4689,13 @@ pub(crate) mod tests {
             .position(|ws| ws.workspace_id == workspace)
             .unwrap();
         for _ in 0..catalog.len() {
-            if session.selection.workspace != index {
-                session.input(Input::Down);
-            }
+            match session.selection.workspace.cmp(&index) {
+                std::cmp::Ordering::Less => session.input(Input::Down),
+                std::cmp::Ordering::Greater => session.input(Input::Up),
+                std::cmp::Ordering::Equal => None,
+            };
         }
+        assert_eq!(session.selection.workspace, index);
         let mut selected = Vec::new();
         for right in (0..3 * listed.len()).map(|step| step < listed.len()) {
             selected.extend(session.selection.window.filter(|id| !selected.contains(id)));

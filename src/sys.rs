@@ -14,6 +14,7 @@ pub mod border_controls;
 pub mod carbon;
 #[cfg(feature = "custom-event-loop")]
 mod cocoa;
+pub mod core_animation;
 
 pub mod dispatch;
 pub mod display_link;
