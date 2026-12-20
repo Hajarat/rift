@@ -47,17 +47,21 @@ fn judge_for(
     }
 }
 
-/// A bundle with a filled-in Info.plist and a folder for its executable. Only the file
-/// system's own records are read, never a file.
+/// A bundle with a filled-in Info.plist and an executable named after it, as most apps have.
+/// Only the file system's own records are read, never a file, so an app whose executable has
+/// another name is not recognized.
 fn is_app(path: &Path) -> bool {
     let contents = path.join("Contents");
+    let is_executable = |code: std::fs::Metadata| code.is_file() && code.mode() & 0o111 != 0;
     path.extension().is_some_and(|extension| extension.eq_ignore_ascii_case("app"))
         && path.symlink_metadata().is_ok_and(|bundle| bundle.is_dir())
         && contents
             .join("Info.plist")
             .symlink_metadata()
             .is_ok_and(|info| info.is_file() && info.len() > 0)
-        && contents.join("MacOS").symlink_metadata().is_ok_and(|code| code.is_dir())
+        && path.file_stem().is_some_and(|name| {
+            contents.join("MacOS").join(name).symlink_metadata().is_ok_and(is_executable)
+        })
 }
 
 /// The name of the link means nothing; it must lead to `applications`.
@@ -127,10 +131,15 @@ mod tests {
 
     use super::*;
 
-    /// A bundle as an app has it: an Info.plist with something in it and a folder for code.
+    /// A bundle as an app has it: an Info.plist with something in it and an executable named
+    /// after the bundle.
     fn app(bundle: &Path) {
-        std::fs::create_dir_all(bundle.join("Contents/MacOS")).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        let code = bundle.join("Contents/MacOS").join(bundle.file_stem().unwrap());
+        std::fs::create_dir_all(code.parent().unwrap()).unwrap();
         std::fs::write(bundle.join("Contents/Info.plist"), "<plist/>").unwrap();
+        std::fs::write(&code, "").unwrap();
+        std::fs::set_permissions(&code, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
 
     /// A folder with an app, a link to `applications` and a read-me, and its displayed items.
@@ -204,11 +213,22 @@ mod tests {
         let images = BTreeSet::from([root.clone()]);
         app(&root.join("Real.app"));
         std::fs::create_dir(root.join("Empty.app")).unwrap();
-        // An empty Info.plist, or no folder for code: not an app.
-        std::fs::create_dir_all(root.join("Blank.app/Contents/MacOS")).unwrap();
+        // An empty Info.plist, no executable, one that cannot run or one of another name: none
+        // of these is taken for an app.
+        app(&root.join("Blank.app"));
         std::fs::write(root.join("Blank.app/Contents/Info.plist"), "").unwrap();
-        std::fs::create_dir_all(root.join("Codeless.app/Contents")).unwrap();
-        std::fs::write(root.join("Codeless.app/Contents/Info.plist"), "<plist/>").unwrap();
+        app(&root.join("Codeless.app"));
+        std::fs::remove_file(root.join("Codeless.app/Contents/MacOS/Codeless")).unwrap();
+        app(&root.join("Plain.app"));
+        std::fs::write(root.join("Plain.app/Contents/MacOS/Plain"), "").unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let plain = std::fs::Permissions::from_mode(0o644);
+            std::fs::set_permissions(root.join("Plain.app/Contents/MacOS/Plain"), plain).unwrap();
+        }
+        app(&root.join("Renamed.app"));
+        let renamed = root.join("Renamed.app/Contents/MacOS");
+        std::fs::rename(renamed.join("Renamed"), renamed.join("Other")).unwrap();
         std::fs::write(root.join("File.app"), "").unwrap();
         symlink("Real.app", root.join("Link.app")).unwrap();
         std::fs::create_dir(root.join("Applications")).unwrap();
@@ -229,6 +249,8 @@ mod tests {
             "Empty.app",
             "Blank.app",
             "Codeless.app",
+            "Plain.app",
+            "Renamed.app",
             "File.app",
             "Link.app",
             "Missing.app",
