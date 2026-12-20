@@ -461,7 +461,7 @@ mod tests {
             window.offer(&rules, RuleScope::Similar, false).unwrap().rules
         });
         let mut document = crate::common::config::ConfigDocument::parse(
-            "# mine\n[virtual_workspaces]\napp_rules = [\n  # keep\n  \
+            "# mine\n[settings]\n[keys]\n[virtual_workspaces]\napp_rules = [\n  # keep\n  \
              { app_id = \"com.example.Other\", floating = true },\n]\n",
         )
         .unwrap();

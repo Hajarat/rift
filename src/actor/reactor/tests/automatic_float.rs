@@ -251,7 +251,6 @@ fn a_finder_window_floats_only_while_it_shows_an_installer() {
 fn an_ordinary_finder_window_tiles_and_stays_so_while_it_is_looked_at() {
     let (mut apps, mut reactor, window, checks) = opened_in_finder(None);
     assert!(tiles(&mut reactor, window));
-    let asked = checks.try_iter().last().unwrap();
     // An image was mounted since, so a new look at the window says that it might be one.
     let mut info = finder(Some(AutomaticFloat::CheckingInstaller));
     info.sys_id = reactor.windows.window(window).unwrap().info.sys_id;
@@ -262,6 +261,9 @@ fn an_ordinary_finder_window_tiles_and_stays_so_while_it_is_looked_at() {
     apps.simulate_until_quiet(&mut reactor);
     assert!(tiles(&mut reactor, window));
 
+    reactor.handle_event(Event::FinderViewChanged(window));
+    let asked = checks.try_iter().last().unwrap();
+    assert_eq!(asked.server, server);
     // Answers about a window that is gone, or whose id names another one now.
     let gone = Check {
         window: WindowId::new(2, 9),
@@ -277,9 +279,7 @@ fn an_ordinary_finder_window_tiles_and_stays_so_while_it_is_looked_at() {
         reactor.handle_event(Event::InstallerChecked(stale, true));
         assert!(tiles(&mut reactor, window));
     }
-    let last = checks.try_iter().last().unwrap_or(asked);
-    assert_eq!(last.server, server);
-    reactor.handle_event(Event::InstallerChecked(last, true));
+    reactor.handle_event(Event::InstallerChecked(asked, true));
     assert!(!tiles(&mut reactor, window));
 }
 
@@ -356,6 +356,8 @@ fn the_overview_floats_a_window_of_a_hidden_workspace_where_it_was_drawn() {
     let mut there = rule(None);
     there.workspace = Some(WorkspaceSelector::Index(1));
     let (mut apps, mut reactor, window) = opened(&rules(vec![there]), utility(None));
+    reactor.handle_test_layout_command(LayoutCommand::SwitchToWorkspace(0));
+    apps.simulate_until_quiet(&mut reactor);
     let store = &reactor.windows;
     let workspace = store.workspace_for_window(window).unwrap();
     assert_ne!(store.workspace_for_window(editor()), Some(workspace));
@@ -393,5 +395,28 @@ fn an_answer_about_the_folder_before_never_floats_a_finder_window() {
         reactor.handle_event(Event::InstallerChecked(check, shown));
         apps.simulate_until_quiet(&mut reactor);
         assert!(tiles(&mut reactor, window));
+    }
+}
+
+#[test]
+fn an_overview_drag_within_a_workspace_moves_the_floating_window_itself() {
+    let evidence = Some(AutomaticFloat::FixedSize);
+    let (mut apps, mut reactor, window) = opened(&rules(vec![]), utility(evidence));
+    let workspace = reactor.windows.workspace_for_window(window).unwrap();
+    let frame = CGRect::new(CGPoint::new(610., 420.), SIZE);
+    for moved in [true, false] {
+        let (reply, answer) = std::sync::mpsc::sync_channel(1);
+        let intent = OverviewDrop {
+            window,
+            workspace,
+            target: None,
+            frame: Some(frame),
+        };
+        reactor.handle_event(Event::OverviewDrop { intent, reply });
+        // The same place again is no change.
+        assert_eq!(answer.recv(), Ok(moved));
+        apps.simulate_until_quiet(&mut reactor);
+        assert_eq!(apps.windows[&window].frame, frame);
+        assert!(!tiles(&mut reactor, window) && tiles(&mut reactor, editor()));
     }
 }

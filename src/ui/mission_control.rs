@@ -5181,7 +5181,7 @@ mod tests {
             ("a pan began", &|session| {
                 let point = preview_point(session, target);
                 session.input(Input::BeginPan(point));
-                session.input(Input::EndPan(point));
+                session.input(Input::EndPan(CGPoint::new(point.x + 20., point.y)));
             }),
         ];
         for (reason, cancel) in cancels {
