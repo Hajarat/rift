@@ -524,6 +524,8 @@ fn a_rule_saved_for_one_window_leaves_the_others_to_their_rules() {
     let saved = ConfigDocument::parse(&document.to_string()).unwrap();
     let after = saved.source().unwrap().virtual_workspaces.app_rules;
     assert_eq!(after[..2], before[..]);
+    // The new rule takes no other rule's workspace or focus.
+    assert_eq!((after[2].workspace.as_ref(), after[2].focus), (None, false));
 
     let (settings, private, journal) =
         (WindowId::new(2, 1), WindowId::new(2, 2), WindowId::new(2, 3));
@@ -561,6 +563,8 @@ fn a_rule_saved_for_one_window_leaves_the_others_to_their_rules() {
         );
         let floats = reactor.layout_manager.layout_engine.is_window_floating(settings);
         assert_eq!(floats, saved, "{when}");
+        // Focus stays where it was.
+        assert_eq!(reactor.main_window(), Some(settings), "{when}");
     };
     let (mut apps, mut reactor) = open(before);
     check(&mut reactor, false, "before saving");
