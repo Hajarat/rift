@@ -1209,7 +1209,7 @@ impl Input {
         {
             self.overview_hotkey.set(None);
             self.send_overview(super::mission_control::Event::Input(
-                super::mission_control::Input::Activate,
+                super::mission_control::Input::HotkeyReleased,
             ));
         }
     }
@@ -2465,7 +2465,7 @@ mod tests {
                                     .try_recv()
                                     .expect("released overview hotkey must activate its selection")
                                     .1,
-                                OverviewEvent::Input(OverviewInput::Activate)
+                                OverviewEvent::Input(OverviewInput::HotkeyReleased)
                             ));
                         }
                         assert!(overview_rx.try_recv().is_err());

@@ -176,7 +176,7 @@ impl std::ops::Deref for ReactorHandle {
     fn deref(&self) -> &Self::Target { &self.queries }
 }
 
-use crate::model::server::RuntimeWindowData;
+use crate::model::server::{PlacementReason, RuntimeWindowData};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SpaceEventKind {
@@ -209,6 +209,14 @@ pub enum Event {
     OverviewDrop {
         intent: OverviewDrop,
         reply: std::sync::mpsc::SyncSender<bool>,
+    },
+    /// Float (true) or tile one window by hand, or leave it to its app rules again.
+    #[serde(skip)]
+    OverviewFloat {
+        window: WindowId,
+        floating: Option<bool>,
+        /// Where a window floats that never did before.
+        frame: CGRect,
     },
     #[serde(skip)]
     SpaceStateChanged(ForwardedSpaceState),
@@ -2437,6 +2445,10 @@ impl Reactor {
                 }
                 return Ok(());
             }
+            Event::OverviewFloat { window, floating, frame } => {
+                self.choose_floating(changes, window, floating, frame);
+                return Ok(());
+            }
             Event::MouseUp(button) => {
                 self.reconcile_mouse_up(changes, button);
                 return Ok(());
@@ -3375,10 +3387,32 @@ impl Reactor {
         let externally_managed = self.windows.is_claimed(window_id);
         let app = self.apps.get(&window_id.pid)?;
 
+        let engine = &self.layout_manager.layout_engine;
+        let is_floating = engine.is_window_floating(window_id);
+        let reason = if externally_managed {
+            PlacementReason::External
+        } else if let Some(workspace) = self.windows.workspace_for_window(window_id) {
+            if engine.workspaces()[workspace].floating {
+                PlacementReason::Workspace
+            } else if engine.chosen_by_hand(window_id) == Some(is_floating) {
+                PlacementReason::ByHand
+            } else if window_state.rule_floats == Some(is_floating) {
+                PlacementReason::Rule
+            } else if is_floating && let Some(evidence) = window_state.automatic_float() {
+                PlacementReason::Evidence(evidence)
+            } else {
+                PlacementReason::Other
+            }
+        } else {
+            PlacementReason::Unmanaged
+        };
+
         Some(RuntimeWindowData {
+            reason,
+            opened_size: window_state.info.frame.size,
             layout_frame: None,
             id: window_id,
-            is_floating: self.layout_manager.layout_engine.is_window_floating(window_id),
+            is_floating,
             externally_managed,
             is_focused: self.main_window() == Some(window_id),
             layout_position: None,

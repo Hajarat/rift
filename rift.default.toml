@@ -227,7 +227,7 @@ vertical = 8
 # horizontal = 8
 # vertical = 8
 # Enabling requires restarting Rift. Disabling on reload releases Overview resources.
-# Reload closes an open Overview; previews are optional and never request permission.
+# Changing these settings closes an open Overview; previews are optional and never request permission.
 [settings.ui.mission_control]
 # Activate the selected window/workspace after releasing the opening hotkey and all modifiers.
 # Leave false to keep Overview open until a click or Enter.
@@ -417,7 +417,10 @@ workspace_names = [
 # Rule options:
 #   - workspace (integer, 0-based): target workspace index. If omitted or invalid, uses the active workspace.
 #     Alternatively, `workspace` may be a workspace name string to target by name.
-#   - floating (boolean): whether matched windows should float by default.
+#   - floating (boolean): true floats matched windows, false tiles them. If omitted, Rift decides:
+#     windows that cannot be resized, settings and progress windows that say so, and app
+#     installers in Finder float at their own size; other windows tile. A window floated or
+#     tiled by hand stays so. Right-click a window in Overview to save such a rule.
 #   - position ({ x, y }): initial normalized position for floating windows. Values range from
 #     0.0 (top/left) to 1.0 (bottom/right); the window remains freely movable afterward.
 #   - size ({ w, h }): dimensions in logical points. Numbers resize once. Comparison strings

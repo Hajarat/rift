@@ -2,6 +2,7 @@
 //! Previews sit in a grid per workspace, apart from the desktop frames they stand for.
 //! The camera projects the grid; opening and closing fly windows between the two.
 mod preview_grid;
+mod window_menu;
 
 use std::ops::ControlFlow;
 use std::sync::Arc;
@@ -32,10 +33,14 @@ use objc2_quartz_core::{
 use crate::actor::app::WindowId;
 use crate::actor::mission_control::{Event, Input, Sender};
 use crate::actor::reactor::{OverviewDrop, OverviewTarget, ReactorHandle};
-use crate::common::config::MissionControlSettings;
-use crate::model::server::{RuntimeDisplayData, RuntimeWindowData, RuntimeWorkspaceData};
+use crate::common::config::{AppWorkspaceRule, MissionControlSettings};
+use crate::model::server::{
+    PlacementReason, RuntimeDisplayData, RuntimeWindowData, RuntimeWorkspaceData,
+};
 use crate::sys::geometry::IsWithin;
 use crate::sys::screen::{NSScreenExt, ScreenInfo};
+use crate::ui::mission_control::window_menu::WindowMenu;
+pub(crate) use crate::ui::mission_control::window_menu::{RuleChoice, WindowChoice};
 
 const MIN_ZOOM: f64 = 0.02;
 const MAX_ZOOM: f64 = 2.0;
@@ -470,6 +475,7 @@ fn same_workspace_scene(
                 && a.app_name == b.app_name
                 && window_caption(a) == window_caption(b)
                 && a.is_floating == b.is_floating
+                && a.reason == b.reason
                 && a.layout_position == b.layout_position
                 && a.layout_frame.unwrap_or(a.info.frame) == b.layout_frame.unwrap_or(b.info.frame)
                 && a.info.is_minimized == b.info.is_minimized
@@ -2091,6 +2097,11 @@ fn floating_drop_frame(
         .then(|| preview_grid::carry_frame(window.desktop, from.display_frame, to.display_frame))
 }
 
+/// A pointer that moved this little from where its button went down has clicked.
+fn is_still(start: CGPoint, point: CGPoint) -> bool {
+    (point.x - start.x).hypot(point.y - start.y) < 4.
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum Target {
     Toolbar(usize),
@@ -2112,6 +2123,12 @@ pub struct OverviewSession {
     /// does nothing, whatever lies under the pointer.
     press: Option<Target>,
     drop: Option<OverviewDrop>,
+    /// The preview the right button went down on. A pan forgets it.
+    menu_press: Option<WindowId>,
+    menu: Option<WindowMenu>,
+    choice: Option<WindowChoice>,
+    notice: Option<Retained<CALayer>>,
+    rules: Vec<AppWorkspaceRule>,
     phase: Phase,
     exit: Option<ExitScene>,
     reveal: Option<Instant>,
@@ -2201,6 +2218,11 @@ impl OverviewSession {
             pressed: None,
             press: None,
             drop: None,
+            menu_press: None,
+            menu: None,
+            choice: None,
+            notice: None,
+            rules: Vec::new(),
             phase: Phase::Waiting(Instant::now()),
             exit: None,
             reveal: None,
@@ -2245,6 +2267,132 @@ impl OverviewSession {
     pub(crate) fn is_empty(&self) -> bool { self.displays.is_empty() }
 
     pub(crate) fn take_drop(&mut self) -> Option<OverviewDrop> { self.drop.take() }
+
+    pub(crate) fn take_choice(&mut self) -> Option<WindowChoice> { self.choice.take() }
+
+    /// The saved app rules, which the window menu explains and adds to.
+    pub(crate) fn set_rules(&mut self, rules: Vec<AppWorkspaceRule>) {
+        self.rules = rules;
+        let _tx = LayerTransaction::disabled().flush_on_commit();
+        self.renew_menu();
+    }
+
+    /// Show what came of saving a rule, until the next key or click.
+    pub(crate) fn notify(&mut self, message: &str) {
+        let _tx = LayerTransaction::disabled().flush_on_commit();
+        self.dismiss_notice();
+        if let Some(d) = self.displays.get(self.active)
+            && !matches!(self.phase, Phase::Exiting { .. })
+        {
+            let notice = window_menu::notice(message, d.bounds.size, d.scale);
+            d.root.addSublayer(&notice);
+            self.notice = Some(notice);
+        }
+    }
+
+    fn dismiss_notice(&mut self) {
+        if let Some(notice) = self.notice.take() {
+            notice.removeFromSuperlayer();
+        }
+    }
+
+    fn open_menu(&mut self, window: WindowId, display: usize, at: CGPoint) {
+        self.close_menu();
+        let d = &self.displays[display];
+        let Some(w) = d.windows.iter().find(|w| w.data.id == window) else {
+            return;
+        };
+        let menu = WindowMenu::new(
+            &w.data,
+            w.desktop,
+            &self.rules,
+            d.info.id.as_u32(),
+            at,
+            (d.bounds.size, d.safe_top, d.scale),
+        );
+        d.root.addSublayer(&menu.root);
+        self.menu = Some(menu);
+    }
+
+    fn close_menu(&mut self) {
+        self.menu_press = None;
+        if let Some(menu) = self.menu.take() {
+            menu.root.removeFromSuperlayer();
+        }
+    }
+
+    /// Show the window as it is now, or close the menu of one that left its display.
+    fn renew_menu(&mut self) {
+        let Some(menu) = &self.menu else {
+            return;
+        };
+        let (window, at, highlighted) = (menu.window, menu.at(), menu.highlighted());
+        let display = menu.display;
+        self.close_menu();
+        if let Some(index) = self.displays.iter().position(|d| d.info.id.as_u32() == display) {
+            self.open_menu(window, index, at);
+        }
+        if let Some(menu) = &mut self.menu {
+            menu.highlight(highlighted);
+        }
+    }
+
+    /// An open menu takes the input meant for it. False leaves the input to the scene.
+    fn menu_input(&mut self, input: &Input) -> bool {
+        let Some(menu) = &mut self.menu else {
+            return false;
+        };
+        let Some(d) = self.displays.iter().find(|d| d.info.id.as_u32() == menu.display) else {
+            return false;
+        };
+        let mut choose = false;
+        match *input {
+            Input::Move(point) | Input::PointerDrag(point) | Input::Pan(point) => {
+                menu.highlight(menu.row_at(d.local(point)));
+            }
+            Input::PointerDown(point) | Input::BeginPan(point) => {
+                if !menu.contains(d.local(point)) {
+                    self.close_menu();
+                    // The left button only closes the menu; the right one goes on to the
+                    // preview it is on.
+                    self.press = None;
+                    return matches!(input, Input::PointerDown(_));
+                }
+                menu.highlight(menu.row_at(d.local(point)));
+            }
+            Input::PointerUp(point) | Input::EndPan(point) | Input::Click(point) => {
+                let row = menu.row_at(d.local(point));
+                if row.is_none() && matches!(input, Input::Click(_)) {
+                    choose = !menu.contains(d.local(point));
+                }
+                menu.highlight(row);
+                choose |= menu.highlighted().is_some();
+            }
+            Input::Activate => choose = menu.highlighted().is_some(),
+            Input::Up => menu.step(-1),
+            Input::Down => menu.step(1),
+            Input::Cycle(forward) => menu.step(if forward { 1 } else { -1 }),
+            Input::WorkspaceSteps(steps) | Input::WindowSteps(steps) => menu.step(steps),
+            Input::Dismiss => {
+                self.close_menu();
+            }
+            // A trackpad moves a little under two fingers that press.
+            Input::Left
+            | Input::Right
+            | Input::Scroll { .. }
+            | Input::Zoom { .. }
+            | Input::Magnify { .. } => {}
+            _ => {
+                self.close_menu();
+                return false;
+            }
+        }
+        if choose {
+            self.choice = self.menu.as_ref().and_then(WindowMenu::choice);
+            self.close_menu();
+        }
+        true
+    }
 
     pub(crate) fn start_previews(
         &mut self,
@@ -2585,6 +2733,7 @@ impl OverviewSession {
         {
             self.selection.window = None;
         }
+        self.renew_menu();
     }
 
     pub(crate) fn needs_handoff(&self) -> bool {
@@ -2657,6 +2806,8 @@ impl OverviewSession {
             return action.or(Some(OverviewAction::Dismiss));
         }
         let dismiss = dismiss || action.is_none();
+        self.close_menu();
+        self.dismiss_notice();
         self.reveal = None;
         self.pressed = None;
         self.press = None;
@@ -2950,6 +3101,12 @@ impl OverviewSession {
         if self.displays.is_empty() {
             return Some(OverviewAction::Dismiss);
         }
+        let input = match input {
+            // Someone reading a menu has not finished with the overview.
+            Input::HotkeyReleased if self.menu.is_some() => return None,
+            Input::HotkeyReleased => Input::Activate,
+            input => input,
+        };
         if matches!(
             input,
             Input::ZoomStep(_) | Input::FitWorkspace | Input::FitAllWorkspaces
@@ -2998,6 +3155,23 @@ impl OverviewSession {
         }
         for d in &mut self.displays {
             d.sample(Instant::now());
+        }
+        if self.menu.is_some() || self.notice.is_some() {
+            let _tx = LayerTransaction::disabled().flush_on_commit();
+            if !matches!(
+                input,
+                Input::Move(_)
+                    | Input::Pan(_)
+                    | Input::EndPan(_)
+                    | Input::PointerDrag(_)
+                    | Input::PointerUp(_)
+                    | Input::Scroll { .. }
+            ) {
+                self.dismiss_notice();
+            }
+            if self.menu_input(&input) {
+                return None;
+            }
         }
         let transaction = LayerTransaction::disabled();
         let _tx = if matches!(
@@ -3190,18 +3364,39 @@ impl OverviewSession {
             }
             Input::BeginPan(point) => {
                 self.cancel_press();
+                self.menu_press = None;
                 if let Some(i) = self.displays.iter().position(|d| contains(d.bounds, point)) {
                     self.activate_display(i);
+                    if let Target::Window(id) = self.displays[i].target_at(point) {
+                        self.menu_press = Some(id);
+                    }
                 }
                 self.pressed = Some((point, self.displays[self.active].camera));
                 self.show_cursor(Cursor::ClosedHand);
             }
             Input::EndPan(point) => {
                 self.show_cursor(Cursor::Arrow);
+                let still = self.pressed.is_some_and(|(start, _)| is_still(start, point));
+                if let Some(window) = self.menu_press.take().filter(|_| still) {
+                    self.pressed = None;
+                    let d = &self.displays[self.active];
+                    let at = d.local(point);
+                    if let Some(w) = d.windows.iter().find(|w| w.data.id == window) {
+                        self.change_selection(Selection {
+                            workspace: w.workspace_index,
+                            window: Some(window),
+                        });
+                        self.open_menu(window, self.active, at);
+                    }
+                }
                 self.pan_to(point);
                 self.pressed = None;
             }
+            Input::Pan(point)
+                if self.menu_press.is_some()
+                    && self.pressed.is_some_and(|(start, _)| is_still(start, point)) => {}
             Input::Pan(point) | Input::PointerDrag(point) => {
+                self.menu_press = None;
                 if let Some(drag) = &mut self.drag {
                     drag.point = point;
                     drag.pending = true;
@@ -3220,10 +3415,7 @@ impl OverviewSession {
                 }
                 self.show_cursor(Cursor::Arrow);
                 self.pan_to(point);
-                let panned = self
-                    .pressed
-                    .take()
-                    .is_some_and(|(start, _)| (point.x - start.x).hypot(point.y - start.y) >= 4.);
+                let panned = self.pressed.take().is_some_and(|(start, _)| !is_still(start, point));
                 if let Some(drag) = self.drag.take().filter(|d| d.moved) {
                     self.drop = self.drop_target(&drag, point).map(|(intent, _)| intent);
                     if self.drop.is_some() {
@@ -3422,7 +3614,7 @@ impl OverviewSession {
             return;
         };
         drag.pending = false;
-        if !drag.moved && (point.x - drag.start.x).hypot(point.y - drag.start.y) < 4. {
+        if !drag.moved && is_still(drag.start, point) {
             self.drag = Some(drag);
             return;
         }
@@ -3580,11 +3772,31 @@ impl OverviewSession {
         let Some(w) = source.windows.iter().find(|w| w.data.id == drag.window) else {
             return None;
         };
-        // A grid place says nothing about where a floating window should sit on screen.
-        if w.data.is_floating && w.workspace == ws.workspace_id {
+        // Rift does not place such a window, so it could not land.
+        if matches!(
+            w.data.reason,
+            PlacementReason::Unmanaged | PlacementReason::External
+        ) {
             return None;
         }
         let region = d.region(ws.workspace_id)?;
+        if w.data.is_floating && w.workspace == ws.workspace_id {
+            if destination != drag.display {
+                return None;
+            }
+            let moved = CGPoint::new(world.x - drag.anchor.x, world.y - drag.anchor.y);
+            let (frame, marker) =
+                preview_grid::reposition(w.desktop, moved, region.band, ws.display_frame);
+            return Some((
+                OverviewDrop {
+                    window: drag.window,
+                    workspace: ws.workspace_id,
+                    target: None,
+                    frame: Some(frame),
+                },
+                d.camera.frame(marker),
+            ));
+        }
         let target = crate::actor::drag::hit_test_projected(&region.drops, drag.window, world);
         let action = target.map(|t| (t.window, t.action));
         let marker = target.map_or(region.band, |t| {
@@ -4332,6 +4544,8 @@ mod tests {
 
     fn window(pid: i32, idx: u32, frame: CGRect, floating: bool) -> RuntimeWindowData {
         RuntimeWindowData {
+            reason: crate::model::server::PlacementReason::Other,
+            opened_size: frame.size,
             layout_frame: None,
             id: WindowId::new(pid, idx),
             is_floating: floating,
@@ -4640,14 +4854,6 @@ mod tests {
                 refreshed(&mut session, &catalog);
             }
             let start = preview_point(&session, id);
-            // Empty space of its own workspace means nothing to a floating window.
-            let d = &session.displays[0];
-            let band = d.camera.frame(d.region(workspace_id(3)).unwrap().band);
-            session.input(Input::PointerDown(start));
-            session.input(Input::PointerDrag(CGPoint::new(start.x + 30., start.y)));
-            session.input(Input::PointerUp(CGPoint::new(start.x + 30., band.mid().y)));
-            assert!(session.take_drop().is_none());
-
             let d = &session.displays[1];
             let target = d.camera.project(d.region(workspace_id(5)).unwrap().band.mid());
             let target = CGPoint::new(target.x + SIDE.origin.x, target.y + SIDE.origin.y);
@@ -4659,6 +4865,42 @@ mod tests {
             assert_eq!(drop.target, None);
             // Same offset from the display's corner, same size: not the preview's size.
             assert_eq!(drop.frame, Some(rect(-1880., -160., 500., 300.)));
+        }
+    }
+
+    #[test]
+    fn overview_drag_within_its_workspace_moves_a_floating_window_on_the_desktop() {
+        let catalog = catalog();
+        // Cards of different places in the grid move their windows alike.
+        for idx in [1, 2, 14] {
+            let id = WindowId::new(900_003, idx);
+            let before = catalog[2].windows[idx as usize - 1].info.frame;
+            let mut session = opened(&catalog);
+            let start = preview_point(&session, id);
+            let d = &session.displays[0];
+            let band = d.camera.frame(d.region(workspace_id(3)).unwrap().band);
+            // A tenth of the workspace's width is a tenth of the display's.
+            let end = CGPoint::new(start.x + band.size.width / 10., start.y);
+            let drag = |session: &mut OverviewSession, end| {
+                session.input(Input::PointerDown(start));
+                session.input(Input::PointerDrag(end));
+            };
+            drag(&mut session, end);
+            session.input(Input::Dismiss);
+            session.input(Input::PointerUp(end));
+            assert!(session.take_drop().is_none(), "Escape keeps the window in place");
+            drag(&mut session, end);
+            session.input(Input::PointerUp(end));
+            let drop = session.take_drop().unwrap();
+            assert_eq!((drop.window, drop.workspace), (id, workspace_id(3)));
+            assert_eq!(drop.target, None);
+            let frame = drop.frame.unwrap();
+            assert_eq!(frame.size, before.size);
+            assert!(
+                (frame.origin.x - before.origin.x - 144.).abs() < 0.01,
+                "{frame:?}"
+            );
+            assert!((frame.origin.y - before.origin.y).abs() < 0.01, "{frame:?}");
         }
     }
 
@@ -4695,6 +4937,229 @@ mod tests {
             refreshed(&mut session, &catalog);
             assert_eq!(shown(&session), caption);
         }
+    }
+
+    fn right_click(session: &mut OverviewSession, window: WindowId) {
+        let point = preview_point(session, window);
+        assert!(session.input(Input::BeginPan(point)).is_none());
+        // A hand is never quite still.
+        let moved = CGPoint::new(point.x + 1., point.y - 1.);
+        assert!(session.input(Input::Pan(moved)).is_none());
+        assert!(session.input(Input::EndPan(moved)).is_none());
+    }
+
+    /// A catalog whose first window is a utility of an app with an identifier.
+    fn menu_catalog() -> (Vec<RuntimeWorkspaceData>, WindowId, WindowId) {
+        let mut catalog = catalog();
+        for window in catalog.iter_mut().flat_map(|ws| &mut ws.windows) {
+            window.info.bundle_id = Some(format!("com.example.App{}", window.id.pid));
+        }
+        // A window of a workspace that is not shown.
+        let hidden = &mut catalog[2].windows[3];
+        hidden.info.automatic_float = Some(crate::sys::app::AutomaticFloat::FixedSize);
+        hidden.reason = PlacementReason::Evidence(crate::sys::app::AutomaticFloat::FixedSize);
+        let (hidden, shown) = (hidden.id, catalog[0].windows[1].id);
+        (catalog, hidden, shown)
+    }
+
+    /// The pointer position of a menu row.
+    fn row_point(session: &OverviewSession, row: usize) -> CGPoint {
+        let menu = session.menu.as_ref().expect("an open menu");
+        let d = session.displays.iter().find(|d| d.info.id.as_u32() == menu.display).unwrap();
+        let local = menu.middle_of(row);
+        CGPoint::new(local.x + d.bounds.origin.x, local.y + d.bounds.origin.y)
+    }
+
+    #[test]
+    fn overview_right_click_offers_choices_about_exactly_that_window() {
+        let (catalog, hidden, shown) = menu_catalog();
+        let mut session = opened(&catalog);
+        right_click(&mut session, hidden);
+        let menu = session.menu.as_ref().unwrap();
+        assert_eq!(menu.window, hidden);
+        assert_eq!(session.selection.window, Some(hidden));
+        let size = "App 900003: windows that open at 500 × 300";
+        assert_eq!(menu.labels(), [
+            ("Tile this window", "Only this window, until it closes", true),
+            ("Always float windows like this", size, true),
+            ("Always tile windows like this", size, true),
+            ("Always float this application", "App 900003: all windows", true),
+        ]);
+        assert!(session.take_choice().is_none());
+        let tile = row_point(&session, 0);
+        let action = click(&mut session, tile);
+        assert!(action.is_none() && session.menu.is_none());
+        let desktop = catalog[2].windows[3].info.frame;
+        assert_eq!(
+            session.take_choice(),
+            Some(WindowChoice::Once {
+                window: hidden,
+                floating: false,
+                frame: desktop
+            })
+        );
+
+        // By keyboard, past the rows that offer nothing for a window like any other.
+        right_click(&mut session, shown);
+        let offered: Vec<_> =
+            session.menu.as_ref().unwrap().labels().iter().map(|row| row.2).collect();
+        assert_eq!(offered, [true, false, false, true]);
+        session.input(Input::Down);
+        session.input(Input::WorkspaceSteps(1));
+        assert!(session.input(Input::Activate).is_none());
+        let Some(WindowChoice::Always(choice)) = session.take_choice() else {
+            panic!("a rule was chosen");
+        };
+        assert_eq!((choice.window, choice.floating), (shown, true));
+        assert_eq!(choice.covers, "App 900001: all windows");
+        assert!(matches!(session.phase, Phase::Overview));
+        assert!(session.take_drop().is_none());
+    }
+
+    #[test]
+    fn overview_menu_closes_without_a_choice_and_keeps_the_overview_open() {
+        let (catalog, hidden, shown) = menu_catalog();
+        let mut closed = catalog.clone();
+        closed[2].windows.remove(3);
+        let closes: [(&str, &dyn Fn(&mut OverviewSession)); 4] = [
+            ("Escape", &|session| {
+                assert!(session.input(Input::Dismiss).is_none())
+            }),
+            ("a click beside it", &|session| {
+                let menu = session.menu.as_ref().unwrap().root.frame();
+                let beside = CGPoint::new(menu.origin.x - 4., menu.origin.y);
+                assert!(click(session, beside).is_none());
+            }),
+            ("the window closed", &|session| refreshed(session, &closed)),
+            ("a drag with the right button", &|session| {
+                let camera = session.displays[0].camera;
+                let menu = session.menu.as_ref().unwrap().root.frame();
+                let beside = CGPoint::new(menu.origin.x - 4., menu.origin.y);
+                session.input(Input::BeginPan(beside));
+                let end = CGPoint::new(beside.x - 60., beside.y);
+                session.input(Input::Pan(end));
+                session.input(Input::EndPan(end));
+                assert_ne!(session.displays[0].camera, camera, "it still pans");
+            }),
+        ];
+        for (reason, close) in closes {
+            let mut session = opened(&catalog);
+            right_click(&mut session, hidden);
+            assert!(session.menu.is_some(), "{reason}");
+            close(&mut session);
+            assert!(session.menu.is_none(), "{reason}");
+            assert!(session.take_choice().is_none(), "{reason}");
+            assert!(matches!(session.phase, Phase::Overview), "{reason}");
+        }
+        // What does not close it: the shortcut let go, a trackpad under two fingers, a row
+        // without a choice and news about another window.
+        let mut session = opened(&catalog);
+        right_click(&mut session, shown);
+        let point = row_point(&session, 1);
+        assert!(session.input(Input::HotkeyReleased).is_none());
+        let delta = CGPoint::new(0., -3.);
+        assert!(session.input(Input::Scroll { point, delta }).is_none());
+        assert!(click(&mut session, point).is_none());
+        refreshed(&mut session, &closed);
+        assert_eq!(session.menu.as_ref().unwrap().window, shown);
+        assert!(session.take_choice().is_none());
+        // Opening a window leaves no menu behind.
+        session.input(Input::Dismiss);
+        assert!(matches!(
+            session.input(Input::HotkeyReleased),
+            Some(OverviewAction::Activate { .. })
+        ));
+    }
+
+    #[test]
+    fn overview_menu_says_why_a_window_floats_or_tiles() {
+        use crate::sys::app::AutomaticFloat;
+        let (mut catalog, hidden, _) = menu_catalog();
+        let rules = vec![AppWorkspaceRule {
+            app_id: Some("com.example.app900003".into()),
+            floating: Some(true),
+            ..Default::default()
+        }];
+        let mut session = opened(&catalog);
+        session.set_rules(rules.clone());
+        right_click(&mut session, hidden);
+        for (reason, floating, says, free) in [
+            (
+                PlacementReason::ByHand,
+                true,
+                "Floats because you floated it.",
+                true,
+            ),
+            (
+                PlacementReason::ByHand,
+                false,
+                "Tiles because you tiled it.",
+                true,
+            ),
+            (
+                PlacementReason::Rule,
+                true,
+                "Floats because of a saved rule. App 900003: all windows.",
+                true,
+            ),
+            // The rule that tiled it is gone or names another title now.
+            (
+                PlacementReason::Rule,
+                false,
+                "Tiles because of a saved rule.",
+                true,
+            ),
+            (
+                PlacementReason::Evidence(AutomaticFloat::Installer),
+                true,
+                "Floats because it shows an app installer.",
+                true,
+            ),
+            (PlacementReason::Other, false, "Tiles like other windows.", true),
+            (
+                PlacementReason::Workspace,
+                true,
+                "Floats because its workspace floats every window.",
+                false,
+            ),
+            (
+                PlacementReason::Unmanaged,
+                false,
+                "Rift leaves this window alone: it stays on top or on every Space.",
+                false,
+            ),
+        ] {
+            let window = &mut catalog[2].windows[3];
+            (window.reason, window.is_floating) = (reason, floating);
+            assert_eq!(window_menu::explain(window, &rules), says);
+            // The open menu follows the window.
+            refreshed(&mut session, &catalog);
+            let rows = session.menu.as_ref().unwrap().labels();
+            assert_eq!(rows[0].2, free, "{says}");
+            assert_eq!(rows[3].2, reason != PlacementReason::Unmanaged, "{says}");
+            assert_eq!(
+                rows[3].0,
+                if rows[3].2 {
+                    "✓ Always float this application"
+                } else {
+                    "Always float this application"
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn overview_does_not_offer_to_drop_a_window_that_rift_leaves_alone() {
+        let mut catalog = catalog();
+        let window = &mut catalog[0].windows[1];
+        window.reason = PlacementReason::Unmanaged;
+        let id = window.id;
+        let mut session = opened(&catalog);
+        session.input(Input::PointerDown(preview_point(&session, id)));
+        let end = preview_point(&session, catalog[2].windows[0].id);
+        session.input(Input::PointerDrag(end));
+        assert!(session.input(Input::PointerUp(end)).is_none());
+        assert!(session.take_drop().is_none() && session.drag.is_none());
     }
 
     #[test]

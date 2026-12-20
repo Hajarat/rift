@@ -484,11 +484,12 @@ impl WmController {
             }
             ConfigUpdated(new_cfg) => {
                 if let Some(tx) = &self.mission_control_tx {
-                    tx.send(mission_control::Event::Configure(
-                        new_cfg.settings.ui.mission_control.clone(),
-                        new_cfg.virtual_workspaces.mode
+                    tx.send(mission_control::Event::Configure {
+                        settings: new_cfg.settings.ui.mission_control.clone(),
+                        shared: new_cfg.virtual_workspaces.mode
                             == crate::common::config::WorkspaceMode::Global,
-                    ));
+                        rules: new_cfg.virtual_workspaces.app_rules.clone(),
+                    });
                 }
                 if !new_cfg.settings.ui.mission_control.enabled {
                     self.mission_control_tx.take();

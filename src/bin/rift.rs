@@ -410,9 +410,11 @@ Control), then choose Restart."
         MissionControlActor::new(
             config.settings.ui.mission_control.clone(),
             config.virtual_workspaces.mode == rift_wm::common::config::WorkspaceMode::Global,
+            config.virtual_workspaces.app_rules.clone(),
             rx,
             tx,
             reactor.clone(),
+            config_tx.clone(),
             mtm,
             input_tx.clone(),
             stack_line_tx.clone(),

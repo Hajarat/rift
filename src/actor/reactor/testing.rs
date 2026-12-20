@@ -277,6 +277,8 @@ impl Reactor {
     ) {
         self.windows.insert_window(wid, super::WindowState {
             native_transient: false,
+            rule_floats: None,
+            installer_questions: 0,
             info: WindowInfo {
                 has_native_tabs: false,
                 is_standard: true,

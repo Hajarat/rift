@@ -115,6 +115,52 @@ pub(super) fn carry_frame(frame: CGRect, from: CGRect, to: CGRect) -> CGRect {
     )
 }
 
+/// A floating window dragged by `moved` across its workspace's `band`, which stands for the
+/// whole `display`: its frame on the display, and that frame drawn in the band. It stays on the
+/// display, or no further off it than it was.
+pub(super) fn reposition(
+    frame: CGRect,
+    moved: CGPoint,
+    band: CGRect,
+    display: CGRect,
+) -> (CGRect, CGRect) {
+    let scale = CGSize::new(
+        display.size.width / band.size.width,
+        display.size.height / band.size.height,
+    );
+    let axis = |origin: f64, moved: f64, size: f64, from: f64, room: f64| {
+        let (first, last) = (from, from + (room - size).max(0.));
+        (origin + moved).clamp(first.min(origin), last.max(origin))
+    };
+    let frame = CGRect::new(
+        CGPoint::new(
+            axis(
+                frame.origin.x,
+                moved.x * scale.width,
+                frame.size.width,
+                display.origin.x,
+                display.size.width,
+            ),
+            axis(
+                frame.origin.y,
+                moved.y * scale.height,
+                frame.size.height,
+                display.origin.y,
+                display.size.height,
+            ),
+        ),
+        frame.size,
+    );
+    let drawn = CGRect::new(
+        CGPoint::new(
+            band.origin.x + (frame.origin.x - display.origin.x) / scale.width,
+            band.origin.y + (frame.origin.y - display.origin.y) / scale.height,
+        ),
+        CGSize::new(frame.size.width / scale.width, frame.size.height / scale.height),
+    );
+    (frame, drawn)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -239,5 +285,29 @@ mod tests {
         assert_eq!(carry_frame(corner, left, main).origin, CGPoint::new(940., 500.));
         let huge = CGRect::new(CGPoint::new(-1900., 60.), CGSize::new(1900., 1000.));
         assert_eq!(carry_frame(huge, left, main).origin, main.origin);
+    }
+
+    #[test]
+    fn a_floating_window_moves_as_far_on_its_display_as_its_preview_in_the_band() {
+        let display = CGRect::new(CGPoint::new(-1000., 100.), CGSize::new(1000., 800.));
+        let band = CGRect::new(CGPoint::new(50., 2000.), CGSize::new(500., 200.));
+        let size = CGSize::new(300., 200.);
+        let window = |x, y| CGRect::new(CGPoint::new(x, y), size);
+        for (from, moved, to) in [
+            (window(-900., 200.), (0., 0.), window(-900., 200.)),
+            (window(-900., 200.), (100., 50.), window(-700., 400.)),
+            // The edges of the display hold it.
+            (window(-900., 200.), (900., 900.), window(-300., 700.)),
+            (window(-900., 200.), (-900., -900.), window(-1000., 100.)),
+            // One partly off the display already may stay so, or come back.
+            (window(-100., 200.), (0., 0.), window(-100., 200.)),
+            (window(-100., 200.), (-150., 0.), window(-400., 200.)),
+        ] {
+            let (frame, drawn) = reposition(from, CGPoint::new(moved.0, moved.1), band, display);
+            assert_eq!(frame, to);
+            assert_eq!(drawn.size, CGSize::new(150., 50.));
+            assert_eq!(drawn.origin.x, 50. + (to.origin.x + 1000.) / 2.);
+            assert_eq!(drawn.origin.y, 2000. + (to.origin.y - 100.) / 4.);
+        }
     }
 }

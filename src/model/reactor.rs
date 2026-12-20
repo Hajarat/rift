@@ -81,6 +81,10 @@ pub(crate) struct WindowState {
     pub(crate) manage_override: Option<bool>,
     /// Whether the Finder window was last found to show an installer.
     pub(crate) shows_installer: Option<bool>,
+    /// How often that was asked. Only the answer to the last question holds.
+    pub(crate) installer_questions: u32,
+    /// Whether an app rule last said to float or tile the window.
+    pub(crate) rule_floats: Option<bool>,
 }
 
 impl From<WindowInfo> for WindowState {
@@ -92,6 +96,8 @@ impl From<WindowInfo> for WindowState {
             native_transient: false,
             manage_override: None,
             shows_installer: None,
+            installer_questions: 0,
+            rule_floats: None,
         }
     }
 }

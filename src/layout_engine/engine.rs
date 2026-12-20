@@ -2706,6 +2706,63 @@ impl LayoutEngine {
         EventResponse::default()
     }
 
+    fn tile_by_hand(&mut self, workspace: VirtualWorkspaceId, window: WindowId) {
+        let space = self.workspaces[workspace].space;
+        if let Some(layout) = self.workspaces.active_layout(space, workspace) {
+            self.workspaces[workspace]
+                .layout_system
+                .update(WindowChange::Add(layout, window, None));
+            debug!(?window, ?workspace, "Re-added floating window to tiling tree");
+        }
+        self.floating.tile_by_hand(window);
+    }
+
+    /// Float or tile one window by hand, on a shown or a hidden workspace. One that never
+    /// floated there floats at `frame`. None where the window's workspace decides for it, else
+    /// the space to arrange.
+    pub(crate) fn choose_floating(
+        &mut self,
+        window_store: &mut WindowStore,
+        window: WindowId,
+        floating: bool,
+        frame: CGRect,
+    ) -> Option<SpaceId> {
+        let workspace = window_store.workspace_for_window(window)?;
+        if self.workspaces[workspace].floating {
+            return None;
+        }
+        self.forget_native_layout_for_workspace(workspace);
+        if !floating {
+            if self.floating.is_floating(window) {
+                self.tile_by_hand(workspace, window);
+                if self.floating.last_focus() == Some(window) {
+                    self.floating.set_last_focus(None);
+                }
+            } else {
+                self.floating.set_tiled_by_hand(window, true);
+            }
+        } else {
+            if !self.floating.is_floating(window) {
+                window_store.clear_floating_display_geometry(window);
+                self.workspaces[workspace].layout_system.update(WindowChange::Remove(window));
+                if self.floating_positions.get(workspace, window).is_none() {
+                    self.floating_positions.store(workspace, window, frame);
+                }
+            }
+            self.floating.add_floating_by_hand(window);
+        }
+        Some(self.workspaces[workspace].space)
+    }
+
+    /// Leave one window to the app rules and its own evidence again.
+    pub(crate) fn forget_hand_choice(&mut self, window: WindowId) {
+        self.floating.forget_hand_choice(window);
+    }
+
+    pub(crate) fn chosen_by_hand(&self, window: WindowId) -> Option<bool> {
+        self.floating.chosen_by_hand(window)
+    }
+
     pub fn handle_command(
         &mut self,
         window_store: &mut WindowStore,
@@ -2810,16 +2867,7 @@ impl LayoutEngine {
             }
             let window_space = self.workspaces[ws_id].space;
             if is_floating {
-                if let Some(layout) = self.workspaces.active_layout(window_space, ws_id) {
-                    self.workspaces[ws_id]
-                        .layout_system
-                        .update(WindowChange::Add(layout, wid, None));
-                    debug!(
-                        "Re-added floating window {:?} to tiling tree in workspace {:?}",
-                        wid, ws_id
-                    );
-                }
-                self.floating.tile_by_hand(wid);
+                self.tile_by_hand(ws_id, wid);
                 self.floating.set_last_focus(None);
                 self.record_focus(window_store, wid);
             } else {
@@ -3996,6 +4044,9 @@ impl LayoutEngine {
         let automatic = window_store.window(window_id).and_then(|w| w.automatic_float());
         let rule_says = decision.as_ref().and_then(|decision| decision.floating);
         let floating = rule_says.unwrap_or(automatic.is_some());
+        if let Some(window) = window_store.window_mut(window_id) {
+            window.rule_floats = rule_says;
+        }
         let workspace_context = workspace_context.into();
         let space = workspace_context.space;
         let observation =
@@ -7673,6 +7724,8 @@ mod hidden_floating_workspace_tests {
             is_manageable: true,
             manage_override: None,
             shows_installer: None,
+            rule_floats: None,
+            installer_questions: 0,
         }
     }
 

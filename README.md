@@ -1,4 +1,4 @@
-<!-- Modified in the Hajarat/rift fork, December 2026: three layouts (bsp, master_stack, scrolling) and a workspace floating flag. -->
+<!-- Modified in the Hajarat/rift fork, December 2026: three layouts (bsp, master_stack, scrolling) and a workspace floating flag, utility windows that float by themselves, and the overview. -->
 <div align="center">
 
 # rift
@@ -32,7 +32,8 @@
 - floating workspaces: one flag floats every window of a workspace, and turning it off tiles them again
 - menubar icon that opens a menu for switching workspaces, changing layouts, and accessing quick rift controls <details> <summary><sup>click to see the menu bar icon</sup></summary><img src="assets/menu_menu.png" alt="Rift menu bar icon" /></details>
 - save and restore layouts from the menu bar or CLI, with reusable layouts listed from a configurable folder <details> <summary><sup>click to see the menu</sup></summary><img src="assets/menu_layouts.png" alt="Rift menu for restoring layouts" /></details>
-- niri-style mission control for viewing workspaces and dragging windows between them <details><summary><sup>click to see mission control</sup></summary><img src="assets/mission_control_demo.gif" alt="Rift Mission Control view" /></details>
+- utility windows float by themselves at their own size on a tiled workspace: windows that cannot be resized, settings and progress windows that say so, and app installers in Finder
+- a mission control overview with a preview of every window of every workspace, for switching and for dragging windows around; right-click a preview to see why that window floats or tiles, change it, or save a rule <details><summary><sup>click to see mission control</sup></summary><img src="assets/mission_control_demo.gif" alt="Rift Mission Control view" /></details>
 - focus follows the mouse with auto raise
 <!-- - drag windows over one another to swap positions -->
 - does **not** require disabling SIP

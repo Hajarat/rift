@@ -261,6 +261,12 @@ impl AppRuleEngine {
         })
     }
 
+    /// The index and specificity of the rule that decides about a window.
+    pub(crate) fn winner(&self, context: WindowRuleContext<'_>) -> Option<(usize, usize)> {
+        let rule = self.matching_rule(context, || context.window_tags)?;
+        Some((rule.index, rule.specificity))
+    }
+
     fn matching_rule(
         &self,
         mut context: WindowRuleContext<'_>,

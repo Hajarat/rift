@@ -159,6 +159,11 @@ impl FloatingManager {
         }
     }
 
+    pub(crate) fn forget_hand_choice(&mut self, window_id: WindowId) {
+        self.by_hand.remove(&window_id);
+        self.hand_tiled.remove(&window_id);
+    }
+
     /// Neither a rule nor the window's own evidence floats it any more.
     pub(crate) fn drop_rule_reason(&mut self, window_id: WindowId) {
         self.by_rule.remove(&window_id);

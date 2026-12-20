@@ -4,10 +4,10 @@ use objc2_core_foundation::CGPoint;
 use objc2_core_graphics::{CGEventFlags, CGPreflightScreenCaptureAccess};
 use objc2_foundation::MainThreadMarker;
 
-use crate::actor::{self, reactor};
-use crate::common::config::MissionControlSettings;
+use crate::actor::{self, config, reactor};
+use crate::common::config::{AppWorkspaceRule, MissionControlSettings};
 use crate::ui::mission_control::{
-    DesktopBackgrounds, OverviewAction, OverviewSession, PreviewCache,
+    DesktopBackgrounds, OverviewAction, OverviewSession, PreviewCache, RuleChoice, WindowChoice,
 };
 
 #[derive(Debug)]
@@ -28,7 +28,13 @@ pub enum Event {
     DropFinished(super::app::WindowId, bool),
     ActivationTarget(reactor::OverviewTarget),
     FocusOutcome(std::time::Instant, bool),
-    Configure(MissionControlSettings, bool),
+    Configure {
+        settings: MissionControlSettings,
+        shared: bool,
+        rules: Vec<AppWorkspaceRule>,
+    },
+    /// What came of saving an app rule, in words for the user.
+    RuleSaved(String),
     Input(Input),
 }
 
@@ -45,6 +51,8 @@ pub enum Input {
     Up,
     Down,
     Activate,
+    /// The shortcut that opened the overview was let go: open the selection.
+    HotkeyReleased,
     ZoomStep(i8),
     FitWorkspace,
     FitAllWorkspaces,
@@ -59,9 +67,18 @@ pub enum Input {
     BeginPan(CGPoint),
     Pan(CGPoint),
     EndPan(CGPoint),
-    Scroll { point: CGPoint, delta: CGPoint },
-    Zoom { point: CGPoint, delta: CGPoint },
-    Magnify { point: CGPoint, factor: f64 },
+    Scroll {
+        point: CGPoint,
+        delta: CGPoint,
+    },
+    Zoom {
+        point: CGPoint,
+        delta: CGPoint,
+    },
+    Magnify {
+        point: CGPoint,
+        factor: f64,
+    },
 }
 
 impl Input {
@@ -132,6 +149,34 @@ impl Input {
             _ => return None,
         })
     }
+}
+
+/// Save an app rule the way Settings does. Returns whether it decides about the window it was
+/// chosen for. Waits for the config file, so never call it from an actor.
+fn save_rule(config: &config::Sender, choice: &RuleChoice) -> Result<bool, String> {
+    let ask = |event: &dyn Fn(_) -> config::Event| {
+        let (response, rx) = std::sync::mpsc::sync_channel(1);
+        config.send(event(response));
+        rx.recv().unwrap_or_else(|_| Err("Rift is closing.".into()))
+    };
+    let snapshot: config::SourceSnapshot = ask(&config::Event::QuerySource)?;
+    let mut source = snapshot.source;
+    let offer = choice
+        .facts
+        .offer(
+            &source.virtual_workspaces.app_rules,
+            choice.scope,
+            choice.floating,
+        )
+        .filter(|offer| offer.covers == choice.covers)
+        .ok_or("The app rules changed in the meantime.")?;
+    source.virtual_workspaces.app_rules = offer.rules;
+    ask(&|response| config::Event::ApplySource {
+        expected_revision: snapshot.revision,
+        source: Box::new(source.clone()),
+        response,
+    })?;
+    Ok(offer.decides)
 }
 
 /// Collapse queued motion without crossing clicks, direction changes, or display targets.
@@ -215,11 +260,13 @@ pub fn channel_if_enabled(settings: &MissionControlSettings) -> Option<(Sender, 
 pub struct MissionControlActor {
     settings: MissionControlSettings,
     shared: bool,
+    rules: Vec<AppWorkspaceRule>,
     rx: Receiver,
     tx: Sender,
     cache: Option<PreviewCache>,
     backgrounds: DesktopBackgrounds,
     reactor: reactor::ReactorHandle,
+    config: config::Sender,
     session: Option<OverviewSession>,
     generation: u64,
     refresh_pending: bool,
@@ -233,9 +280,11 @@ impl MissionControlActor {
     pub fn new(
         mut settings: MissionControlSettings,
         shared: bool,
+        rules: Vec<AppWorkspaceRule>,
         rx: Receiver,
         tx: Sender,
         reactor: reactor::ReactorHandle,
+        config: config::Sender,
         mtm: MainThreadMarker,
         input_tx: super::input::Sender,
         stack_line_tx: super::stack_line::Sender,
@@ -250,11 +299,13 @@ impl MissionControlActor {
         Self {
             settings,
             shared,
+            rules,
             rx,
             tx,
             cache: None,
             backgrounds,
             reactor,
+            config,
             session: None,
             generation: 0,
             refresh_pending: false,
@@ -334,6 +385,7 @@ impl MissionControlActor {
             &mut self.backgrounds,
         );
         if let Some(session) = &mut self.session {
+            session.set_rules(self.rules.clone());
             session.start_previews(previews, self.tx.clone(), self.cache.as_mut());
         }
         self.input_tx.send(super::input::Request::SetMissionControlActive(
@@ -351,7 +403,12 @@ impl MissionControlActor {
     fn handle(&mut self, event: Event) {
         if !matches!(
             event,
-            Event::PumpPreviews | Event::Snapshot { .. } | Event::Input(Input::Move(_))
+            Event::PumpPreviews
+                | Event::Snapshot { .. }
+                | Event::Input(Input::Move(_))
+                // Rules and their scope can name windows by title.
+                | Event::Configure { .. }
+                | Event::RuleSaved(_)
         ) {
             tracing::debug!(?event, "Overview event");
         }
@@ -449,16 +506,29 @@ impl MissionControlActor {
             Event::RefreshCurrentWorkspace => {
                 self.request_refresh(None);
             }
-            Event::Configure(mut settings, shared) => {
+            Event::Configure { mut settings, shared, rules } => {
+                if let Some(session) = &mut self.session {
+                    session.set_rules(rules.clone());
+                }
+                self.rules = rules;
+                settings.keys = None;
+                // Saving a rule from the overview must leave it open.
+                if settings == self.settings && shared == self.shared {
+                    return;
+                }
                 self.close();
                 if !settings.enabled || !settings.window_previews {
                     self.cache = None;
                 }
-                settings.keys = None;
                 self.settings = settings;
                 self.shared = shared;
             }
 
+            Event::RuleSaved(message) => {
+                if let Some(session) = &mut self.session {
+                    session.notify(&message);
+                }
+            }
             Event::Input(input) => {
                 let action = self.session.as_mut().and_then(|session| session.input(input));
                 if let Some(intent) = self.session.as_mut().and_then(OverviewSession::take_drop) {
@@ -471,6 +541,17 @@ impl MissionControlActor {
                         let changed = rx.recv().unwrap_or(false);
                         tx.send(Event::DropFinished(window, changed));
                     });
+                }
+                match self.session.as_mut().and_then(OverviewSession::take_choice) {
+                    Some(WindowChoice::Once { window, floating, frame }) => {
+                        self.reactor.send(reactor::Event::OverviewFloat {
+                            window,
+                            floating: Some(floating),
+                            frame,
+                        });
+                    }
+                    Some(WindowChoice::Always(choice)) => self.save(*choice),
+                    None => {}
                 }
                 if matches!(action, Some(OverviewAction::Dismiss)) {
                     self.close();
@@ -491,6 +572,28 @@ impl MissionControlActor {
                 }
             }
         }
+    }
+
+    fn save(&self, choice: RuleChoice) {
+        let (config, reactor, tx) = (self.config.clone(), self.reactor.sender(), self.tx.clone());
+        std::thread::spawn(move || {
+            let message = match save_rule(&config, &choice) {
+                Ok(decides) => {
+                    if decides {
+                        // The window follows its new rule, whatever was chosen for it before.
+                        reactor.send(reactor::Event::OverviewFloat {
+                            window: choice.window,
+                            floating: None,
+                            frame: objc2_core_foundation::CGRect::ZERO,
+                        });
+                    }
+                    let verb = if choice.floating { "float" } else { "tile" };
+                    format!("Saved to always {verb}. {}.", choice.covers)
+                }
+                Err(error) => format!("Nothing was saved. {error}"),
+            };
+            tx.send(Event::RuleSaved(message));
+        });
     }
 
     fn request_refresh(&mut self, moved: Option<super::app::WindowId>) {
@@ -514,6 +617,82 @@ mod tests {
             toml::from_str("enabled = true\nwindow_previews = false").unwrap();
         assert!(channel_if_enabled(&settings).is_some());
         assert!(!settings.window_previews);
+    }
+
+    #[test]
+    fn a_rule_saved_from_the_overview_changes_nothing_else_in_the_config() {
+        use crate::actor::config::{ConfigActor, Event as ConfigEvent};
+        use crate::common::config::Config;
+        use crate::model::app_rule_offer::{RuleFacts, RuleScope};
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("config.toml");
+        let text = "# mine\n[settings]\nanimate = false # quiet\n[keys]\n\
+                    [virtual_workspaces]\napp_rules = [\n  # mail\n  \
+                    { app_id = \"com.example.mail\", workspace = 2 },\n]\n";
+        std::fs::write(&path, text).unwrap();
+        let (reactor_tx, _updates) = actor::channel();
+        let (events, _changes) = actor::channel();
+        let config =
+            ConfigActor::spawn_with_path(Config::default(), reactor_tx, events, path.clone());
+        let choice = |floating| RuleChoice {
+            window: crate::actor::app::WindowId::new(1, 1),
+            facts: RuleFacts {
+                app_id: "com.example.Editor".into(),
+                app_name: "Editor".into(),
+                title: "Settings".into(),
+                ax_role: None,
+                ax_subrole: None,
+                window_tags: None,
+                opened_size: objc2_core_foundation::CGSize::new(500., 400.),
+                has_fixed_size: false,
+            },
+            scope: RuleScope::Similar,
+            floating,
+            covers: "Editor: windows titled “Settings”".into(),
+        };
+        let rules = || {
+            let (response, rx) = std::sync::mpsc::sync_channel(1);
+            config.send(ConfigEvent::QuerySource(response));
+            rx.recv().unwrap().unwrap().source.virtual_workspaces.app_rules
+        };
+        for floating in [true, true, false] {
+            assert_eq!(save_rule(&config, &choice(floating)), Ok(true));
+            let saved = std::fs::read_to_string(&path).unwrap();
+            for kept in [
+                "# mine",
+                "animate = false # quiet",
+                "# mail",
+                "workspace = 2",
+            ] {
+                assert!(saved.contains(kept), "{saved}");
+            }
+            assert_eq!(rules().len(), 2, "{saved}");
+            assert_eq!(rules()[1].floating, Some(floating));
+        }
+
+        // The menu showed another scope than the rule would have now.
+        let mut other = choice(true);
+        other.covers = "Editor: all windows".into();
+        let before = std::fs::read_to_string(&path).unwrap();
+        assert!(save_rule(&config, &other).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+
+        // Someone else edited the file: it stays, and the next try adds to it.
+        let edited = before.replace("# mine", "# mine too");
+        std::fs::write(&path, &edited).unwrap();
+        assert!(save_rule(&config, &choice(true)).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), edited);
+        assert_eq!(save_rule(&config, &choice(true)), Ok(true));
+        assert!(std::fs::read_to_string(&path).unwrap().contains("# mine too"));
+
+        // The file cannot be written: nothing changes, and it works again afterwards.
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert!(save_rule(&config, &choice(false)).is_err());
+        assert_eq!(rules()[1].floating, Some(true));
+        std::fs::remove_dir(&path).unwrap();
+        assert_eq!(save_rule(&config, &choice(false)), Ok(true));
+        assert_eq!(rules()[1].floating, Some(false));
     }
 
     #[test]

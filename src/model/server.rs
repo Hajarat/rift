@@ -1,4 +1,4 @@
-// Modified in the Hajarat/rift fork, December 2026: three layouts (bsp, master_stack, scrolling) and a workspace floating flag.
+// Modified in the Hajarat/rift fork, December 2026: three layouts (bsp, master_stack, scrolling) and a workspace floating flag, and why a window floats or tiles.
 use rift_protocol as protocol;
 use serde::de::Deserializer;
 use serde::ser::Serializer;
@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use serde_with::serde_as;
 
 use crate::actor::app::WindowId;
-use crate::sys::app::WindowInfo;
+use crate::sys::app::{AutomaticFloat, WindowInfo};
 use crate::sys::geometry::CGRectDef;
 use crate::sys::screen::{ScreenId, ScreenInfo, SpaceId};
 use crate::sys::window_server::WindowServerId;
@@ -33,8 +33,27 @@ pub struct RuntimeWorkspaceData {
     pub windows: Vec<RuntimeWindowData>,
 }
 
+/// Why a window floats or tiles, as the overview explains it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlacementReason {
+    /// Another app places the window.
+    External,
+    /// Rift leaves the window alone.
+    Unmanaged,
+    /// Its workspace floats every window.
+    Workspace,
+    ByHand,
+    Rule,
+    Evidence(AutomaticFloat),
+    /// Nothing says otherwise: a tile, or a floating window restored without a reason.
+    Other,
+}
+
 #[derive(Debug, Clone)]
 pub struct RuntimeWindowData {
+    pub(crate) reason: PlacementReason,
+    /// The size the window opened with, which app rules compare.
+    pub(crate) opened_size: objc2_core_foundation::CGSize,
     /// Unparked layout geometry for presentation; info.frame keeps its existing native semantics.
     pub layout_frame: Option<objc2_core_foundation::CGRect>,
     pub id: WindowId,
@@ -212,6 +231,8 @@ impl<'de> Deserialize<'de> for RuntimeWindowData {
         };
 
         Ok(RuntimeWindowData {
+            reason: PlacementReason::Other,
+            opened_size: info.frame.size,
             layout_frame: None,
             id: helper.id,
             is_floating: helper.is_floating,
@@ -330,6 +351,8 @@ mod tests {
             automatic_float: None,
         };
         let data = RuntimeWindowData {
+            reason: PlacementReason::Other,
+            opened_size: info.frame.size,
             layout_frame: None,
             id: WindowId::new(123, 7),
             is_floating: true,

@@ -1,4 +1,5 @@
 // Modified in the Hajarat/rift fork, December 2026: note the first windows of a starting app.
+use objc2_core_foundation::CGRect;
 use tracing::{debug, warn};
 
 use super::{Changes, Presentation, Reactor, RefocusState, utils};
@@ -283,17 +284,18 @@ impl Reactor {
 
     /// A Finder window is new or may show another folder: ask whether it is an installer.
     pub(super) fn check_installer(&mut self, changes: &mut Changes, wid: WindowId) {
-        let Some(server) = self
+        let Some((window, server)) = self
             .windows
-            .window(wid)
-            .map(|window| &window.info)
-            .filter(|info| info.is_standard && info.is_root)
-            .filter(|info| info.bundle_id.as_deref() == Some(finder_installer::FINDER))
-            .and_then(|info| info.sys_id)
+            .window_mut(wid)
+            .filter(|window| window.info.is_standard && window.info.is_root)
+            .filter(|window| window.info.bundle_id.as_deref() == Some(finder_installer::FINDER))
+            .and_then(|window| window.info.sys_id.map(|server| (window, server)))
         else {
             return;
         };
-        let check = Check { window: wid, server };
+        window.installer_questions += 1;
+        let question = window.installer_questions;
+        let check = Check { window: wid, server, question };
         let asked = self.channels.installer_tx.as_ref().is_some_and(|tx| tx.send(check).is_ok());
         if !asked {
             self.installer_checked(changes, check, false);
@@ -301,11 +303,13 @@ impl Reactor {
     }
 
     pub(super) fn installer_checked(&mut self, changes: &mut Changes, check: Check, shown: bool) {
-        // The window may have closed meanwhile, and its id may name another one.
+        // The window may have closed meanwhile, its id may name another one, and it may have
+        // been asked about again because it went to another folder.
         let Some(window) = self
             .windows
             .window_mut(check.window)
             .filter(|window| window.info.sys_id == Some(check.server))
+            .filter(|window| window.installer_questions == check.question)
         else {
             return;
         };
@@ -324,6 +328,30 @@ impl Reactor {
             let info = app.info.clone();
             self.process_windows_for_app_rules(changes, [wid], info, false);
         }
+    }
+
+    /// Float or tile one window because the user says so. None leaves it to the app rules and
+    /// its own evidence again.
+    pub(super) fn choose_floating(
+        &mut self,
+        changes: &mut Changes,
+        wid: WindowId,
+        floating: Option<bool>,
+        frame: CGRect,
+    ) {
+        if !self.windows.is_admitted(wid) || self.is_dragging_window(wid) {
+            return;
+        }
+        let engine = &mut self.layout_manager.layout_engine;
+        if let Some(floating) = floating {
+            if let Some(space) = engine.choose_floating(&mut self.windows, wid, floating, frame) {
+                changes.arrange(Some(space), Presentation::Animated).layout_changed = true;
+            }
+        } else {
+            engine.forget_hand_choice(wid);
+            self.reapply_automatic_float(changes, wid);
+        }
+        changes.overview_changed = true;
     }
 
     pub(super) fn observe_window_minimization(

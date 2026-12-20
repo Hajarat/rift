@@ -66,6 +66,8 @@ fn live_state(window: WindowId) -> WindowState {
         is_manageable: true,
         manage_override: None,
         shows_installer: None,
+        rule_floats: None,
+        installer_questions: 0,
     }
 }
 

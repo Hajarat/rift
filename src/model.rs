@@ -1,3 +1,5 @@
+// Modified in the Hajarat/rift fork, December 2026: the rules offered for a window.
+pub(crate) mod app_rule_offer;
 pub mod app_rules;
 pub mod floating_position_store;
 pub mod hidden_window_placement;
