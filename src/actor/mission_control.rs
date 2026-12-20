@@ -173,7 +173,7 @@ fn save_rule(config: &config::Sender, choice: &RuleChoice) -> Result<(), String>
         .filter(|offer| offer.covers == choice.covers)
         .ok_or("The app rules changed in the meantime.")?;
     source.virtual_workspaces.app_rules = offer.rules;
-    let _saved: config::SourceSnapshot = ask(&|response| config::Event::ApplySource {
+    ask(&|response| config::Event::ApplySource {
         expected_revision: snapshot.revision,
         source: Box::new(source.clone()),
         response,

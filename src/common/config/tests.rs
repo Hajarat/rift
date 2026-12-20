@@ -2715,4 +2715,70 @@ fn app_rules_edited_or_added_keep_their_comments_in_both_spellings() {
         2,
         "{tables}"
     );
+    // A narrower rule goes before the one it narrows, and both spellings keep every comment.
+    let insert = |text: &str| {
+        let mut document = ConfigDocument::parse(text).unwrap();
+        document
+            .update(|source| {
+                let rules = &mut source.virtual_workspaces.app_rules;
+                rules[1].floating = Some(true);
+                rules.insert(1, AppWorkspaceRule {
+                    app_id: Some("org.example.Editor".into()),
+                    title_regex: Some("^Settings$".into()),
+                    floating: Some(true),
+                    ..Default::default()
+                });
+            })
+            .unwrap();
+        let saved = document.to_string();
+        let rules = ConfigDocument::parse(&saved).unwrap().source().unwrap();
+        let rules = rules.virtual_workspaces.app_rules;
+        let read: Vec<_> = rules
+            .iter()
+            .map(|rule| {
+                (
+                    rule.app_id.as_deref(),
+                    rule.title_regex.as_deref(),
+                    rule.floating,
+                )
+            })
+            .collect();
+        assert_eq!(
+            read,
+            [
+                (Some("org.example.Notes"), None, None),
+                (Some("org.example.Editor"), Some("^Settings$"), Some(true)),
+                (Some("org.example.Editor"), Some(".*"), Some(true)),
+            ],
+            "{saved}"
+        );
+        saved
+    };
+    let inline = insert(
+        "[settings]\n[keys]\n[virtual_workspaces]\napp_rules = [\n  # notes first\n  \
+         { app_id = \"org.example.Notes\", workspace = 2 },\n  # every editor window\n  \
+         { app_id = \"org.example.Editor\", title_regex = \".*\", workspace = 1 },\n  \
+         # end of rules\n]\n",
+    );
+    for kept in ["# notes first", "# every editor window", "# end of rules"] {
+        assert!(inline.contains(kept), "{inline}");
+    }
+    let tables = insert(
+        "[settings]\n[keys]\n[virtual_workspaces]\n[[virtual_workspaces.app_rules]]\n\
+         app_id = 'org.example.Notes' # notes first\nworkspace = 2\n\n\
+         [[virtual_workspaces.app_rules]]\n# every editor window\n\
+         app_id = 'org.example.Editor'\ntitle_regex = '.*'\nworkspace = 1\n",
+    );
+    for kept in [
+        "# notes first",
+        "# every editor window",
+        "app_id = 'org.example.Editor'",
+    ] {
+        assert!(tables.contains(kept), "{tables}");
+    }
+    assert_eq!(
+        tables.matches("[[virtual_workspaces.app_rules]]").count(),
+        3,
+        "{tables}"
+    );
 }

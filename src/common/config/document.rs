@@ -288,13 +288,17 @@ fn patch(
             && let Some(tables) = table.get_mut(actual).and_then(Item::as_array_of_tables_mut)
             && let (Some(olds), Some(news)) =
                 (before.get(key).and_then(toml::Value::as_array), new.as_array())
-            && let Some(pairs) = edited_or_added(olds, news)
+            && let Some(sources) = edited_or_added(olds, news)
             && tables.len() == olds.len()
         {
-            for (index, (old, new)) in pairs.into_iter().enumerate() {
-                match (old, tables.get_mut(index)) {
-                    (Some(old), Some(text)) => edit_table(text, old, new)?,
-                    _ => {
+            let mut texts: Vec<_> = std::mem::take(tables).into_iter().map(Some).collect();
+            for (source, new) in sources {
+                match source.and_then(|old| Some((olds[old].as_table()?, texts[old].take()?))) {
+                    Some((old, mut text)) => {
+                        edit_table(&mut text, old, new)?;
+                        tables.push(text);
+                    }
+                    None => {
                         let rule = toml::Value::Table(new.clone());
                         let value = rule.serialize(toml_edit::ser::ValueSerializer::new())?;
                         let toml_edit::Value::InlineTable(rule) = value else {
@@ -406,11 +410,12 @@ fn patch(
                         written,
                     )?;
                     *element = toml_edit::Value::InlineTable(updated);
-                } else if let Some((Some(old), new)) = edits.as_ref().and_then(|e| e.get(index))
-                    && let Some(text) = old_array.and_then(|array| array.get(index))
+                } else if let Some(&(Some(old_index), _)) =
+                    edits.as_ref().and_then(|e| e.get(index))
+                    && let Some(text) = old_array.and_then(|array| array.get(old_index))
+                    && let Some(old) = old_values.and_then(|values| values.get(old_index))
                 {
-                    let (old, new) = (toml::Value::Table((*old).clone()), (*new).clone());
-                    *element = edit_value(text, &old, &toml::Value::Table(new))?;
+                    *element = edit_value(text, old, &new_values[index])?;
                 } else if matches!(
                     key.as_str(),
                     "workspace_names" | "app_rules" | "workspace_rules"
@@ -423,14 +428,11 @@ fn patch(
             {
                 // An app rule list keeps what closes it, such as a comment, when that ends the
                 // line; without a trailing comma the line break sits on the last rule instead.
-                let closes_line = |old: &toml_edit::Array| {
-                    key == "workspace_rules"
-                        || old.trailing().as_str().is_some_and(|text| text.contains('\n'))
-                };
                 if let Some(old) = old_array.filter(|old| {
-                    matches!(key.as_str(), "workspace_rules" | "app_rules")
-                        && !old.is_empty()
-                        && closes_line(old)
+                    !old.is_empty()
+                        && (key == "workspace_rules"
+                            || key == "app_rules"
+                                && old.trailing().as_str().is_some_and(|text| text.contains('\n')))
                 }) {
                     array.set_trailing(old.trailing().clone());
                     array.set_trailing_comma(old.trailing_comma());
@@ -499,27 +501,58 @@ fn edit_value(
     Ok(edited)
 }
 
-type Rule = toml::map::Map<String, toml::Value>;
-
-/// `news` as `olds` edited in place, and with rules added after them: each new rule with the old
-/// one in its place, if any. None where a rule moved or went.
+/// `news` as `olds` edited in place, with rules added among them: for each new rule, the old one
+/// in its place, if any. The old rules keep their order, as many as can stay unchanged do, and an
+/// edited rule pairs with the new rule that shares most of its parts. None where a rule went, or
+/// where one changed but still stands elsewhere (it moved).
 fn edited_or_added<'a>(
-    olds: &'a [toml::Value],
+    olds: &[toml::Value],
     news: &'a [toml::Value],
-) -> Option<Vec<(Option<&'a Rule>, &'a Rule)>> {
+) -> Option<Vec<(Option<usize>, &'a toml::map::Map<String, toml::Value>)>> {
+    let tables: Vec<_> = news.iter().map(toml::Value::as_table).collect::<Option<_>>()?;
     if news.len() < olds.len() {
         return None;
     }
-    let pairs = news.iter().enumerate().map(|(index, new)| {
-        let new = new.as_table()?;
-        let Some(old) = olds.get(index) else {
-            return Some((None, new));
-        };
-        // A rule that changed but still stands elsewhere has moved.
-        let moved = old.as_table() != Some(new) && news.contains(old);
-        (!moved).then_some((Some(old.as_table()?), new))
-    });
-    pairs.collect()
+    let likeness = |old: &toml::Value, new: &toml::Value| {
+        let shared = old.as_table().map_or(0, |old| {
+            old.iter().filter(|(key, value)| new.get(key.as_str()) == Some(value)).count()
+        });
+        (usize::from(old == new), shared)
+    };
+    let sum = |(a, b): (usize, usize), (c, d): (usize, usize)| (a + c, b + d);
+    // best[i][j]: the old rules from i on paired with the new ones from j on, as (rules left
+    // unchanged, parts shared), most first.
+    let mut best = vec![vec![(0, 0); news.len() + 1]; olds.len() + 1];
+    for i in (0..olds.len()).rev() {
+        for j in (0..news.len()).rev() {
+            let paired = sum(likeness(&olds[i], &news[j]), best[i + 1][j + 1]);
+            let added = if news.len() - j > olds.len() - i {
+                best[i][j + 1]
+            } else {
+                (0, 0)
+            };
+            best[i][j] = paired.max(added);
+        }
+    }
+    let mut sources = Vec::with_capacity(news.len());
+    let mut i = 0;
+    for j in 0..news.len() {
+        // An old rule takes this place unless leaving it for a later one pairs better.
+        let room = news.len() - j > olds.len() - i;
+        let paired = i < olds.len()
+            && (!room || sum(likeness(&olds[i], &news[j]), best[i + 1][j + 1]) >= best[i][j + 1]);
+        if paired {
+            // A rule that changed but still stands elsewhere has moved.
+            if olds[i] != news[j] && news.contains(&olds[i]) {
+                return None;
+            }
+            sources.push((Some(i), tables[j]));
+            i += 1;
+        } else {
+            sources.push((None, tables[j]));
+        }
+    }
+    Some(sources)
 }
 
 /// `table`, which read as `before`, edited to read as `after`, part by part (`edit_value`).

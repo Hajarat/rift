@@ -1,4 +1,4 @@
-// Modified in the Hajarat/rift fork, December 2026: three layouts (bsp, master_stack, scrolling) and a workspace floating flag.
+// Modified in the Hajarat/rift fork, December 2026: three layouts (bsp, master_stack, scrolling) and a workspace floating flag; the overview asks which rule wins a window and how specific a rule is.
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use regex::{Regex, RegexBuilder};
 use tracing::warn;
@@ -309,6 +309,7 @@ impl CompiledRule {
     fn matches_title(&self) -> bool { self.title_regex.is_some() || self.title_substring.is_some() }
 
     fn new(index: usize, rule: AppWorkspaceRule) -> Option<Self> {
+        let specificity = specificity(&rule);
         let AppWorkspaceRule {
             app_id,
             workspace,
@@ -344,20 +345,6 @@ impl CompiledRule {
         };
         let size = size.unwrap_or_default();
         let dimensions = size.comparisons();
-        let specificity = [
-            app_id.is_some(),
-            app_name.is_some(),
-            title_regex.is_some(),
-            title_substring.is_some(),
-            ax_role.is_some(),
-            ax_subrole.is_some(),
-            window_tags.is_some(),
-            dimensions[0].is_some(),
-            dimensions[1].is_some(),
-        ]
-        .into_iter()
-        .filter(|present| *present)
-        .count();
         if specificity == 0 {
             warn!(index, "Ignoring app rule without a matcher");
             return None;
@@ -415,6 +402,26 @@ impl CompiledRule {
 }
 
 fn nonempty(value: Option<String>) -> Option<String> { value.filter(|value| !value.is_empty()) }
+
+/// How many conditions a rule has: the rule with most wins a window, the earlier one on a tie.
+pub(crate) fn specificity(rule: &AppWorkspaceRule) -> usize {
+    let text = |value: &Option<String>| value.as_deref().is_some_and(|value| !value.is_empty());
+    let [w, h] = rule.size.unwrap_or_default().comparisons();
+    [
+        text(&rule.app_id),
+        text(&rule.app_name),
+        text(&rule.title_regex),
+        text(&rule.title_substring),
+        text(&rule.ax_role),
+        text(&rule.ax_subrole),
+        rule.window_tags.is_some(),
+        w.is_some(),
+        h.is_some(),
+    ]
+    .into_iter()
+    .filter(|present| *present)
+    .count()
+}
 
 #[cfg(test)]
 mod tests {

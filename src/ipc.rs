@@ -587,10 +587,7 @@ fn public_config(config: &crate::common::config::Config) -> serde_json::Result<s
         .and_then(|v| v.as_array_mut())
     {
         for rule in rules.iter_mut().filter_map(|rule| rule.as_object_mut()) {
-            let floating = rule.entry("floating").or_insert(serde_json::Value::Null);
-            if floating.is_null() {
-                *floating = false.into();
-            }
+            rule.entry("floating").or_insert(false.into());
         }
     }
     Ok(value)

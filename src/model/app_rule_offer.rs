@@ -5,7 +5,7 @@ use objc2_core_foundation::CGSize;
 use crate::common::config::{
     AppRuleDimensions, AppWorkspaceRule, DimensionComparison, DimensionOperator, RuleDimension,
 };
-use crate::model::app_rules::{AppRuleEngine, WindowRuleContext};
+use crate::model::app_rules::{AppRuleEngine, WindowRuleContext, specificity};
 use crate::sys::axuielement::{AX_STANDARD_WINDOW_SUBROLE, AX_WINDOW_ROLE};
 
 /// What rules can tell about one window.
@@ -69,9 +69,10 @@ impl RuleFacts {
         (rules[index].floating == Some(floating)).then(|| self.describe(&conditions(&rules[index])))
     }
 
-    /// A rule that floats or tiles the windows of `scope`. None where no condition tells such
-    /// windows from the rest of the app, for a rule must not cover more than it says, and where
-    /// the rule would take windows from another rule that covers them now.
+    /// A rule that floats or tiles the windows of `scope`. `NothingSetsApart` where no condition
+    /// tells such windows from the rest of the app, for a rule must not cover more than it says,
+    /// and `OverridesAnother` where the rule would take windows from another rule that covers
+    /// them now.
     pub(crate) fn offer(
         &self,
         rules: &[AppWorkspaceRule],
@@ -95,7 +96,7 @@ impl RuleFacts {
         let at = replaces
             .filter(|&(_, specificity)| specificity >= strength)
             .map_or(rules.len(), |(index, _)| index);
-        if same.is_none() && self.overrides(rules, &wanted, at) {
+        if same.is_none() && self.overrides(rules, &wanted, strength, at) {
             return Err(NoOffer::OverridesAnother);
         }
         let mut rules = rules.to_vec();
@@ -143,13 +144,19 @@ impl RuleFacts {
         self.winner(std::slice::from_ref(rule)).map(|(_, specificity)| specificity)
     }
 
-    /// A new rule of `wanted`, saved at `at`, would decide for windows that another rule
-    /// decides now. A rule that covers this window already lost to the one `wanted` narrows.
-    fn overrides(&self, rules: &[AppWorkspaceRule], wanted: &AppWorkspaceRule, at: usize) -> bool {
-        let strength = self.covered_by(wanted).unwrap_or_default();
+    /// A new rule of `wanted`, as specific as `strength` and saved at `at`, would decide for
+    /// windows that another rule decides now. A rule that covers this window already lost to
+    /// the one `wanted` narrows.
+    fn overrides(
+        &self,
+        rules: &[AppWorkspaceRule],
+        wanted: &AppWorkspaceRule,
+        strength: usize,
+        at: usize,
+    ) -> bool {
         rules.iter().map(conditions).enumerate().any(|(index, other)| {
-            let weaker =
-                specificity(&other) < strength || (specificity(&other) == strength && index >= at);
+            let other_strength = specificity(&other);
+            let weaker = other_strength < strength || (other_strength == strength && index >= at);
             self.covered_by(&other).is_none() && weaker && !self.apart(wanted, &other)
         })
     }
@@ -259,7 +266,7 @@ impl RuleFacts {
         let kind = |value: &str| value.trim_start_matches("AX").to_owned();
         let mut parts = Vec::new();
         if let Some(pattern) = &rule.title_regex {
-            parts.push(if *pattern == format!("^{}$", regex::escape(&self.title)) {
+            parts.push(if *pattern == exactly(&self.title) {
                 format!("titled “{}”", self.title)
             } else {
                 format!("with a title matching “{pattern}”")
@@ -301,26 +308,6 @@ fn is_special_subrole(subrole: &str) -> bool { subrole != AX_STANDARD_WINDOW_SUB
 
 /// A title pattern that matches only `title`.
 fn exactly(title: &str) -> String { format!("^{}$", regex::escape(title)) }
-
-/// How many conditions a rule has, which is how the app rule engine ranks rules.
-fn specificity(rule: &AppWorkspaceRule) -> usize {
-    let named = conditions(rule);
-    let [w, h] = named.size.unwrap_or_default().comparisons();
-    [
-        named.app_id.is_some(),
-        named.app_name.is_some(),
-        named.title_regex.is_some(),
-        named.title_substring.is_some(),
-        named.ax_role.is_some(),
-        named.ax_subrole.is_some(),
-        named.window_tags.is_some(),
-        w.is_some(),
-        h.is_some(),
-    ]
-    .into_iter()
-    .filter(|present| *present)
-    .count()
-}
 
 /// The conditions tell some windows of an app from others.
 fn sets_apart(rule: &AppWorkspaceRule) -> bool {

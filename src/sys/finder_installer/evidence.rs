@@ -127,14 +127,13 @@ fn unescape(text: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use std::os::unix::fs::symlink;
+    use std::os::unix::fs::{PermissionsExt, symlink};
 
     use super::*;
 
     /// A bundle as an app has it: an Info.plist with something in it and an executable named
     /// after the bundle.
     fn app(bundle: &Path) {
-        use std::os::unix::fs::PermissionsExt;
         let code = bundle.join("Contents/MacOS").join(bundle.file_stem().unwrap());
         std::fs::create_dir_all(code.parent().unwrap()).unwrap();
         std::fs::write(bundle.join("Contents/Info.plist"), "<plist/>").unwrap();
@@ -220,12 +219,8 @@ mod tests {
         app(&root.join("Codeless.app"));
         std::fs::remove_file(root.join("Codeless.app/Contents/MacOS/Codeless")).unwrap();
         app(&root.join("Plain.app"));
-        std::fs::write(root.join("Plain.app/Contents/MacOS/Plain"), "").unwrap();
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let plain = std::fs::Permissions::from_mode(0o644);
-            std::fs::set_permissions(root.join("Plain.app/Contents/MacOS/Plain"), plain).unwrap();
-        }
+        let plain = std::fs::Permissions::from_mode(0o644);
+        std::fs::set_permissions(root.join("Plain.app/Contents/MacOS/Plain"), plain).unwrap();
         app(&root.join("Renamed.app"));
         let renamed = root.join("Renamed.app/Contents/MacOS");
         std::fs::rename(renamed.join("Renamed"), renamed.join("Other")).unwrap();
