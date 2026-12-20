@@ -195,14 +195,9 @@ fn main() {
 
     unsafe { SLSWindowManagementBridgeSetDelegate(std::ptr::null_mut()) };
 
-    if !ensure_accessibility_permission() {
-        start_failed(
-            mtm,
-            format!(
-                "{PRODUCT_NAME} does not have the Accessibility permission. Enable it in System \
-Settings > Privacy & Security > Accessibility, then choose Restart."
-            ),
-        );
+    if !ensure_accessibility_permission(mtm) {
+        crash_guard::clean_shutdown();
+        process::exit(0);
     }
     init_window_sub_level_server_port();
 
