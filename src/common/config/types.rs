@@ -161,8 +161,9 @@ pub struct AppWorkspaceRule {
     #[setting(custom)]
     pub workspace: Option<WorkspaceSelector>,
     /// `true` floats matching windows and `false` tiles them. When omitted, a window that is
-    /// clearly a utility floats and any other tiles.
-    #[serde(default)]
+    /// clearly a utility floats and any other tiles. Left out when omitted, never null, so
+    /// that a reader that expects a boolean takes it as false.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[setting(custom)]
     pub floating: Option<bool>,
     /// Initial normalized position for a floating window. `(0, 0)` is the top-left

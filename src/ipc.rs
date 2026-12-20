@@ -578,14 +578,16 @@ fn send_error_response(header: &mut mach_msg_header_t, message: &str) {
 }
 
 /// The config as clients have always read it: an app rule's `floating` is a boolean, `false`
-/// also where the file leaves it out and Rift decides by the window.
+/// also where the file leaves it out and Rift decides by the window. The settings source
+/// leaves the value out instead, which a reader that expects a boolean also takes as false.
 fn public_config(config: &crate::common::config::Config) -> serde_json::Result<serde_json::Value> {
     let mut value = serde_json::to_value(config)?;
     if let Some(rules) = value
         .pointer_mut("/virtual_workspaces/app_rules")
         .and_then(|v| v.as_array_mut())
     {
-        for floating in rules.iter_mut().filter_map(|rule| rule.get_mut("floating")) {
+        for rule in rules.iter_mut().filter_map(|rule| rule.as_object_mut()) {
+            let floating = rule.entry("floating").or_insert(serde_json::Value::Null);
             if floating.is_null() {
                 *floating = false.into();
             }
@@ -618,17 +620,33 @@ fn the_config_response_keeps_a_boolean_floating() {
     let wire: Vec<_> =
         rules.as_array().unwrap().iter().map(|rule| rule["floating"].clone()).collect();
     assert_eq!(wire, [false, false, true]);
-    // The settings source keeps an omitted value omitted.
-    let source = serde_json::to_value(&config.virtual_workspaces).unwrap();
-    let back: crate::common::config::VirtualWorkspaceSettings =
-        serde_json::from_value(source).unwrap();
-    assert_eq!(
-        floating(&crate::common::config::Config {
-            virtual_workspaces: back,
-            ..config
-        }),
-        [None, Some(false), Some(true)]
-    );
+
+    // The settings source, as Settings reads it: an omitted value stays out of the reply, so a
+    // reader that expects a boolean, as before automatic floating, takes it as false.
+    let document = crate::common::config::ConfigDocument::parse(text).unwrap();
+    let snapshot = config_actor::SourceSnapshot {
+        revision: 1,
+        source: document.source().unwrap(),
+    };
+    let bytes = ConfigRequestHandler::snapshot(Ok(Ok(snapshot)));
+    let reply = bytes.strip_suffix(&[0]).unwrap();
+    let response: serde_json::Value = serde_json::from_slice(reply).unwrap();
+    let rules = &response["data"]["source"]["virtual_workspaces"]["app_rules"];
+    assert_eq!(rules[0].get("floating"), None);
+    #[derive(serde::Deserialize)]
+    struct Older {
+        #[serde(default)]
+        floating: bool,
+    }
+    let older: Vec<Older> = serde_json::from_value(rules.clone()).unwrap();
+    assert_eq!(older.iter().map(|rule| rule.floating).collect::<Vec<_>>(), [
+        false, false, true
+    ]);
+    let typed: rift_protocol::RiftResponse<config_actor::SourceSnapshot> =
+        serde_json::from_slice(reply).unwrap();
+    let source = typed.into_result().unwrap().source;
+    let read = source.virtual_workspaces.app_rules.iter().map(|rule| rule.floating);
+    assert_eq!(read.collect::<Vec<_>>(), [None, Some(false), Some(true)]);
 }
 
 fn encode_success<T: Serialize>(data: T) -> Vec<u8> {
