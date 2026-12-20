@@ -9,7 +9,7 @@ use super::{color, contains, layer, pill, rect, text, window_name};
 use crate::actor::app::WindowId;
 use crate::common::PRODUCT_NAME;
 use crate::common::config::AppWorkspaceRule;
-use crate::model::app_rule_offer::{RuleFacts, RuleScope};
+use crate::model::app_rule_offer::{NoOffer, RuleFacts, RuleScope};
 use crate::model::server::{PlacementReason, RuntimeWindowData};
 use crate::sys::app::AutomaticFloat;
 use crate::sys::window_server::window_tags;
@@ -41,6 +41,8 @@ pub(crate) struct RuleChoice {
     pub(crate) floating: bool,
     /// The scope the user was shown. A rule that would cover anything else is not saved.
     pub(crate) covers: String,
+    /// Whether the window floats (true) or tiles by hand, which a rule does not change.
+    pub(crate) by_hand: Option<bool>,
 }
 
 pub(super) struct Row {
@@ -149,7 +151,7 @@ fn rows(window: &RuntimeWindowData, desktop: CGRect, rules: &[AppWorkspaceRule])
         let offer = facts.as_ref().map(|facts| facts.offer(rules, scope, floating));
         rows.push(match (offer, &facts) {
             _ if !managed => row(label, &unplaced, None),
-            (Some(Some(offer)), Some(facts)) => {
+            (Some(Ok(offer)), Some(facts)) => {
                 let saved = if offer.rules == rules { "✓ " } else { "" };
                 let choice = RuleChoice {
                     window: window.id,
@@ -157,6 +159,8 @@ fn rows(window: &RuntimeWindowData, desktop: CGRect, rules: &[AppWorkspaceRule])
                     scope,
                     floating,
                     covers: offer.covers.clone(),
+                    by_hand: (window.reason == PlacementReason::ByHand)
+                        .then_some(window.is_floating),
                 };
                 row(
                     &format!("{saved}{label}"),
@@ -164,7 +168,16 @@ fn rows(window: &RuntimeWindowData, desktop: CGRect, rules: &[AppWorkspaceRule])
                     Some(WindowChoice::Always(Box::new(choice))),
                 )
             }
-            (Some(None), Some(facts)) => row(
+            (Some(Err(NoOffer::OverridesAnother)), Some(facts)) => row(
+                label,
+                &format!(
+                    "Such a rule would also take windows from another {} rule. Change the \
+                     rules in Settings",
+                    facts.app_name
+                ),
+                None,
+            ),
+            (Some(Err(NoOffer::NothingSetsApart)), Some(facts)) => row(
                 label,
                 &format!(
                     "A rule tells windows apart by a settings title, a fixed size or a window \

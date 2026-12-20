@@ -313,11 +313,14 @@ impl Reactor {
         else {
             return;
         };
-        let floated_itself = window.automatic_float().is_some();
+        let before = window.automatic_float();
         window.shows_installer = Some(shown);
-        if window.automatic_float().is_some() != floated_itself {
+        let after = window.automatic_float();
+        if after.is_some() != before.is_some() {
             self.reapply_automatic_float(changes, check.window);
         }
+        // Checking becomes installer without a move: the overview's reason and caption change.
+        changes.overview_changed |= after != before;
     }
 
     /// Float or tile a window already in a workspace after its evidence changed.
@@ -330,26 +333,20 @@ impl Reactor {
         }
     }
 
-    /// Float or tile one window because the user says so. None leaves it to the app rules and
-    /// its own evidence again.
+    /// Float or tile one window because the user says so, over rules and its own evidence.
     pub(super) fn choose_floating(
         &mut self,
         changes: &mut Changes,
         wid: WindowId,
-        floating: Option<bool>,
+        floating: bool,
         frame: CGRect,
     ) {
         if !self.windows.is_admitted(wid) || self.is_dragging_window(wid) {
             return;
         }
         let engine = &mut self.layout_manager.layout_engine;
-        if let Some(floating) = floating {
-            if let Some(space) = engine.choose_floating(&mut self.windows, wid, floating, frame) {
-                changes.arrange(Some(space), Presentation::Animated).layout_changed = true;
-            }
-        } else {
-            engine.forget_hand_choice(wid);
-            self.reapply_automatic_float(changes, wid);
+        if let Some(space) = engine.choose_floating(&mut self.windows, wid, floating, frame) {
+            changes.arrange(Some(space), Presentation::Animated).layout_changed = true;
         }
         changes.overview_changed = true;
     }

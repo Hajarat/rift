@@ -62,10 +62,12 @@ fn covered(setup: Setup) -> (Apps, Reactor, VirtualWorkspaceId) {
     );
     if let Setup::SwitchedToFloating = setup {
         reactor.handle_test_layout_command(LayoutCommand::ToggleWorkspaceFloating);
+        apps.simulate_until_quiet(&mut reactor);
     }
     make_active_app(&mut apps, &mut reactor, 3, vec![info(31, BEHIND)], Some(front()));
     if let Setup::FloatingOverTiles = setup {
         reactor.handle_test_layout_command(LayoutCommand::ToggleWindowFloating);
+        apps.simulate_until_quiet(&mut reactor);
     }
     // Rift's own full-display mode for a floating window.
     reactor.handle_test_layout_command(LayoutCommand::ToggleFullscreen);

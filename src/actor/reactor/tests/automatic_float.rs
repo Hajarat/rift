@@ -303,7 +303,7 @@ fn a_choice_made_by_hand_outlasts_what_a_finder_window_shows() {
     }
 }
 
-fn choose(reactor: &mut Reactor, window: WindowId, floating: Option<bool>) {
+fn choose(reactor: &mut Reactor, window: WindowId, floating: bool) {
     let frame = CGRect::new(CGPoint::new(50., 60.), CGSize::new(400., 300.));
     reactor.handle_event(Event::OverviewFloat { window, floating, frame });
 }
@@ -320,34 +320,45 @@ fn the_overview_floats_and_tiles_one_window_and_says_why() {
     assert_eq!(reason(&reactor, editor()), PlacementReason::Other);
     for floating in [false, true, false] {
         // Another window has focus; the choice is about the window it names.
-        choose(&mut reactor, window, Some(floating));
+        choose(&mut reactor, window, floating);
         apps.simulate_until_quiet(&mut reactor);
         assert_eq!(tiles(&mut reactor, window), !floating);
         assert_eq!(reason(&reactor, window), PlacementReason::ByHand);
         assert!(tiles(&mut reactor, editor()));
     }
-    reload(&mut reactor, vec![rule(Some(true))]);
-    assert!(tiles(&mut reactor, window));
-    assert_eq!(reason(&reactor, window), PlacementReason::ByHand);
-    choose(&mut reactor, window, None);
-    assert!(!tiles(&mut reactor, window));
-    assert_eq!(reason(&reactor, window), PlacementReason::Rule);
-    reload(&mut reactor, vec![]);
-    assert!(!tiles(&mut reactor, window));
-    assert_eq!(reason(&reactor, window), PlacementReason::Evidence(evidence));
+    // A saved rule, saved again unchanged and then removed, leaves this window as chosen and
+    // decides for the app's other windows.
+    let other = WindowId::new(2, 2);
+    for (app_rules, other_tiles) in [
+        (vec![rule(Some(true))], false),
+        (vec![rule(Some(true))], false),
+        (vec![], true),
+    ] {
+        reload(&mut reactor, app_rules);
+        if reactor.window_data(other).is_none() {
+            let mut info = utility(None);
+            info.sys_id = Some(WindowServerId::new(20_002));
+            reactor.handle_event(Event::WindowCreated(other, info, None, None));
+            apps.simulate_until_quiet(&mut reactor);
+        }
+        assert!(tiles(&mut reactor, window));
+        assert_eq!(reason(&reactor, window), PlacementReason::ByHand);
+        assert_eq!(tiles(&mut reactor, other), other_tiles);
+    }
+    assert_eq!(reason(&reactor, other), PlacementReason::Other);
 
     // Choosing what is already so still protects the window from a later rule.
-    choose(&mut reactor, window, Some(true));
+    choose(&mut reactor, window, true);
     reload(&mut reactor, vec![rule(Some(false))]);
     assert!(!tiles(&mut reactor, window));
     assert_eq!(reason(&reactor, window), PlacementReason::ByHand);
 
     reactor.handle_test_layout_command(LayoutCommand::ToggleWorkspaceFloating);
-    choose(&mut reactor, window, Some(false));
+    choose(&mut reactor, window, false);
     assert!(reactor.layout_manager.layout_engine.is_window_floating(window));
     assert_eq!(reason(&reactor, window), PlacementReason::Workspace);
     // A window that closed in the meantime changes nothing.
-    choose(&mut reactor, WindowId::new(2, 9), Some(true));
+    choose(&mut reactor, WindowId::new(2, 9), true);
     assert!(reactor.window_data(WindowId::new(2, 9)).is_none());
 }
 
@@ -363,7 +374,7 @@ fn the_overview_floats_a_window_of_a_hidden_workspace_where_it_was_drawn() {
     assert_ne!(store.workspace_for_window(editor()), Some(workspace));
     let engine = &reactor.layout_manager.layout_engine;
     assert_ne!(engine.workspaces().active_workspace(space()), Some(workspace));
-    choose(&mut reactor, window, Some(true));
+    choose(&mut reactor, window, true);
     apps.simulate_until_quiet(&mut reactor);
     let engine = &reactor.layout_manager.layout_engine;
     assert!(engine.is_window_floating(window));
@@ -372,7 +383,7 @@ fn the_overview_floats_a_window_of_a_hidden_workspace_where_it_was_drawn() {
         engine.get_floating_position(workspace, window),
         Some(CGRect::new(CGPoint::new(50., 60.), CGSize::new(400., 300.)))
     );
-    choose(&mut reactor, window, Some(false));
+    choose(&mut reactor, window, false);
     reactor.handle_test_layout_command(LayoutCommand::SwitchToWorkspace(1));
     apps.simulate_until_quiet(&mut reactor);
     assert!(tiles(&mut reactor, window));
@@ -433,4 +444,39 @@ fn a_finder_window_that_is_no_installer_keeps_its_other_evidence() {
         assert!(!tiles(&mut reactor, window), "{evidence:?}");
         assert_eq!(reason(&reactor, window), PlacementReason::Evidence(evidence));
     }
+}
+
+#[test]
+fn the_overview_hears_when_a_checked_window_turns_out_an_installer() {
+    let (mut apps, mut reactor, window, checks) =
+        opened_in_finder(Some(AutomaticFloat::CheckingInstaller));
+    reactor.config.settings.ui.mission_control.enabled = true;
+    let (wm_tx, mut wm_rx) = actor::channel();
+    reactor.channels.wm_sender = Some(wm_tx);
+    let mut told = || {
+        std::iter::from_fn(|| wm_rx.try_recv().ok())
+            .filter(|(_, event)| matches!(event, WmEvent::OverviewChanged))
+            .count()
+    };
+    let first = checks.try_iter().last().unwrap();
+    // Asked again meanwhile: the answer about the first look changes nothing.
+    reactor.handle_event(Event::FinderViewChanged(window));
+    apps.simulate_until_quiet(&mut reactor);
+    let second = checks.try_iter().last().unwrap();
+    told();
+    reactor.handle_event(Event::InstallerChecked(first, true));
+    assert_eq!(told(), 0);
+    assert_eq!(
+        reason(&reactor, window),
+        PlacementReason::Evidence(AutomaticFloat::CheckingInstaller)
+    );
+
+    // It floats either way, so only the reason changes, and the overview is told.
+    reactor.handle_event(Event::InstallerChecked(second, true));
+    assert_eq!(told(), 1);
+    assert!(!tiles(&mut reactor, window));
+    assert_eq!(
+        reason(&reactor, window),
+        PlacementReason::Evidence(AutomaticFloat::Installer)
+    );
 }

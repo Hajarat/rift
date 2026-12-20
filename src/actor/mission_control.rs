@@ -151,9 +151,9 @@ impl Input {
     }
 }
 
-/// Save an app rule the way Settings does. Returns whether it decides about the window it was
-/// chosen for. Waits for the config file, so never call it from an actor.
-fn save_rule(config: &config::Sender, choice: &RuleChoice) -> Result<bool, String> {
+/// Save an app rule the way Settings does. Waits for the config file, so never call it from an
+/// actor.
+fn save_rule(config: &config::Sender, choice: &RuleChoice) -> Result<(), String> {
     let ask = |event: &dyn Fn(_) -> config::Event| {
         let (response, rx) = std::sync::mpsc::sync_channel(1);
         config.send(event(response));
@@ -169,15 +169,16 @@ fn save_rule(config: &config::Sender, choice: &RuleChoice) -> Result<bool, Strin
             choice.scope,
             choice.floating,
         )
+        .ok()
         .filter(|offer| offer.covers == choice.covers)
         .ok_or("The app rules changed in the meantime.")?;
     source.virtual_workspaces.app_rules = offer.rules;
-    ask(&|response| config::Event::ApplySource {
+    let _saved: config::SourceSnapshot = ask(&|response| config::Event::ApplySource {
         expected_revision: snapshot.revision,
         source: Box::new(source.clone()),
         response,
     })?;
-    Ok(offer.decides)
+    Ok(())
 }
 
 /// Collapse queued motion without crossing clicks, direction changes, or display targets.
@@ -547,7 +548,7 @@ impl MissionControlActor {
                     Some(WindowChoice::Once { window, floating, frame }) => {
                         self.reactor.send(reactor::Event::OverviewFloat {
                             window,
-                            floating: Some(floating),
+                            floating,
                             frame,
                         });
                     }
@@ -576,20 +577,18 @@ impl MissionControlActor {
     }
 
     fn save(&self, choice: RuleChoice) {
-        let (config, reactor, tx) = (self.config.clone(), self.reactor.sender(), self.tx.clone());
+        let (config, tx) = (self.config.clone(), self.tx.clone());
         std::thread::spawn(move || {
             let message = match save_rule(&config, &choice) {
-                Ok(decides) => {
-                    if decides {
-                        // The window follows its new rule, whatever was chosen for it before.
-                        reactor.send(reactor::Event::OverviewFloat {
-                            window: choice.window,
-                            floating: None,
-                            frame: objc2_core_foundation::CGRect::ZERO,
-                        });
-                    }
+                Ok(()) => {
                     let verb = if choice.floating { "float" } else { "tile" };
-                    format!("Saved to always {verb}. {}.", choice.covers)
+                    // A choice made by hand for this one window outlasts the rule.
+                    let kept = match choice.by_hand {
+                        Some(true) if !choice.floating => " This window stays floating, by hand.",
+                        Some(false) if choice.floating => " This window stays tiled, by hand.",
+                        _ => "",
+                    };
+                    format!("Saved to always {verb}. {}.{kept}", choice.covers)
                 }
                 Err(error) => format!("Nothing was saved. {error}"),
             };
@@ -650,6 +649,7 @@ mod tests {
             scope: RuleScope::Similar,
             floating,
             covers: "Editor: windows titled “Settings”".into(),
+            by_hand: None,
         };
         let rules = || {
             let (response, rx) = std::sync::mpsc::sync_channel(1);
@@ -657,7 +657,7 @@ mod tests {
             rx.recv().unwrap().unwrap().source.virtual_workspaces.app_rules
         };
         for floating in [true, true, false] {
-            assert_eq!(save_rule(&config, &choice(floating)), Ok(true));
+            assert_eq!(save_rule(&config, &choice(floating)), Ok(()));
             let saved = std::fs::read_to_string(&path).unwrap();
             for kept in [
                 "# mine",
@@ -683,7 +683,7 @@ mod tests {
         std::fs::write(&path, &edited).unwrap();
         assert!(save_rule(&config, &choice(true)).is_err());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), edited);
-        assert_eq!(save_rule(&config, &choice(true)), Ok(true));
+        assert_eq!(save_rule(&config, &choice(true)), Ok(()));
         assert!(std::fs::read_to_string(&path).unwrap().contains("# mine too"));
 
         // The file cannot be written: nothing changes, and it works again afterwards.
@@ -692,7 +692,7 @@ mod tests {
         assert!(save_rule(&config, &choice(false)).is_err());
         assert_eq!(rules()[1].floating, Some(true));
         std::fs::remove_dir(&path).unwrap();
-        assert_eq!(save_rule(&config, &choice(false)), Ok(true));
+        assert_eq!(save_rule(&config, &choice(false)), Ok(()));
         assert_eq!(rules()[1].floating, Some(false));
     }
 

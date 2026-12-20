@@ -2746,11 +2746,6 @@ impl LayoutEngine {
         Some(self.workspaces[workspace].space)
     }
 
-    /// Leave one window to the app rules and its own evidence again.
-    pub(crate) fn forget_hand_choice(&mut self, window: WindowId) {
-        self.floating.forget_hand_choice(window);
-    }
-
     pub(crate) fn chosen_by_hand(&self, window: WindowId) -> Option<bool> {
         self.floating.chosen_by_hand(window)
     }

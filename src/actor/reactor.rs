@@ -210,11 +210,11 @@ pub enum Event {
         intent: OverviewDrop,
         reply: std::sync::mpsc::SyncSender<bool>,
     },
-    /// Float (true) or tile one window by hand, or leave it to its app rules again.
+    /// Float (true) or tile one window by hand. The choice lasts as long as the window.
     #[serde(skip)]
     OverviewFloat {
         window: WindowId,
-        floating: Option<bool>,
+        floating: bool,
         /// Where a window floats that never did before.
         frame: CGRect,
     },

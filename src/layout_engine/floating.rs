@@ -159,11 +159,6 @@ impl FloatingManager {
         }
     }
 
-    pub(crate) fn forget_hand_choice(&mut self, window_id: WindowId) {
-        self.by_hand.remove(&window_id);
-        self.hand_tiled.remove(&window_id);
-    }
-
     /// The window floats, `by_rule` if an app rule or its own evidence says so now.
     pub(crate) fn add_floating_for(&mut self, window_id: WindowId, by_rule: bool) {
         self.add_floating(window_id);
