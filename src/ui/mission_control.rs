@@ -3,6 +3,7 @@
 //! The camera projects the grid; opening and closing fly windows between the two.
 mod preview_grid;
 
+use std::ops::ControlFlow;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -633,6 +634,15 @@ impl SceneWindow {
 
     fn detach(&self) { self.shadow.removeFromSuperlayer(); }
 
+    fn set_data(&mut self, data: RuntimeWindowData) {
+        if let Some(card) = &self.card
+            && window_caption(&self.data) != window_caption(&data)
+        {
+            set_text(&card.title, window_caption(&data));
+        }
+        self.data = data;
+    }
+
     /// The world frame drawn at `now`, on the way or settled.
     fn shown(&self, now: Instant) -> CGRect {
         self.flight
@@ -1077,7 +1087,7 @@ impl DisplayOverview {
                     let mut w = old.remove(i);
                     w.set_world(world);
                     w.desktop = desktop;
-                    w.data = data.clone();
+                    w.set_data(data.clone());
                     w.workspace = ws.workspace_id;
                     w.workspace_index = ws.index;
                     self.windows.push(w);
@@ -1612,13 +1622,27 @@ impl DisplayOverview {
             .map(|(index, _)| index)
     }
 
-    fn empty_workspace_at(&self, p: CGPoint) -> Option<usize> {
+    /// What a click at `p` is for, by identity, so a new layout cannot change its meaning.
+    fn target_at(&self, p: CGPoint) -> Target {
+        let local = self.local(p);
+        if let Some(item) = self.toolbar_item_at(local) {
+            Target::Toolbar(item)
+        } else if let Some(id) = self.workspace_label_at(local) {
+            Target::Label(id)
+        } else if let Some(index) = self.hit(p) {
+            Target::Window(self.windows[index].data.id)
+        } else {
+            Target::Ground(self.empty_workspace_at(p))
+        }
+    }
+
+    fn empty_workspace_at(&self, p: CGPoint) -> Option<crate::model::VirtualWorkspaceId> {
         let world = self.camera.unproject(self.local(p));
         let region = self
             .regions
             .iter()
             .find(|r| !r.placeholder.isHidden() && contains(r.placeholder.frame(), world))?;
-        self.workspaces.iter().position(|ws| ws.workspace_id == region.id)
+        Some(region.id)
     }
 
     /// Capture sizes that let the next opening start sharp: each window's largest size
@@ -2066,13 +2090,26 @@ fn floating_drop_frame(
         .then(|| preview_grid::carry_frame(window.desktop, from.display_frame, to.display_frame))
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Target {
+    Toolbar(usize),
+    Label(crate::model::VirtualWorkspaceId),
+    Window(WindowId),
+    /// Beside every preview, perhaps on the placeholder of an empty workspace.
+    Ground(Option<crate::model::VirtualWorkspaceId>),
+}
+
 pub struct OverviewSession {
     displays: Vec<DisplayOverview>,
     active: usize,
     selection: Selection,
     drag: Option<Drag>,
     pending_drop: Option<(Drag, Option<cgs::compositor::preview::PreviewSurfaceFrame>)>,
+    /// Where a pan began, and the camera it began from.
     pressed: Option<(CGPoint, Camera)>,
+    /// What the button went down on. None once the press is called off: its release then
+    /// does nothing, whatever lies under the pointer.
+    press: Option<Target>,
     drop: Option<OverviewDrop>,
     phase: Phase,
     exit: Option<ExitScene>,
@@ -2086,9 +2123,15 @@ pub struct OverviewSession {
     wake: Option<crate::actor::mission_control::Sender>,
     previews: bool,
 }
+
+enum Cursor {
+    Arrow,
+    ClosedHand,
+}
+
 impl Drop for OverviewSession {
     fn drop(&mut self) {
-        NSCursor::arrowCursor().set();
+        self.show_cursor(Cursor::Arrow);
         let _tx = LayerTransaction::disabled().flush_on_commit();
         for d in &self.displays {
             release_layer_tree(&d.root);
@@ -2155,6 +2198,7 @@ impl OverviewSession {
             drag: None,
             pending_drop: None,
             pressed: None,
+            press: None,
             drop: None,
             phase: Phase::Waiting(Instant::now()),
             exit: None,
@@ -2172,6 +2216,18 @@ impl OverviewSession {
                 0.
             },
         })
+    }
+
+    /// The pointer belongs to the overview only while it is on screen.
+    fn show_cursor(&self, cursor: Cursor) {
+        if self.displays.iter().all(|d| d.host.is_none()) {
+            return;
+        }
+        match cursor {
+            Cursor::Arrow => NSCursor::arrowCursor(),
+            Cursor::ClosedHand => NSCursor::closedHandCursor(),
+        }
+        .set();
     }
 
     pub(crate) fn input_bounds(&self) -> Vec<CGRect> {
@@ -2387,10 +2443,7 @@ impl OverviewSession {
             })
         });
         if !same_displays {
-            self.pressed = None;
-            if let Some(drag) = self.drag.take() {
-                self.end_drag(drag, true);
-            }
+            self.cancel_press();
             if let Some((drag, _)) = self.pending_drop.take() {
                 self.end_drag(drag, true);
             }
@@ -2492,9 +2545,8 @@ impl OverviewSession {
         if self.drag.as_ref().is_some_and(|drag| {
             !self.displays[drag.display].windows.iter().any(|w| w.data.id == drag.window)
                 || self.displays.iter().any(|d| d.workspaces.is_empty())
-        }) && let Some(drag) = self.drag.take()
-        {
-            self.end_drag(drag, true);
+        }) {
+            self.cancel_press();
         }
         if let Some((id, Some(frame))) = completed {
             for d in &mut self.displays {
@@ -2606,6 +2658,7 @@ impl OverviewSession {
         let dismiss = dismiss || action.is_none();
         self.reveal = None;
         self.pressed = None;
+        self.press = None;
         let window = if dismiss { None } else { self.selection.window };
         for (index, d) in self.displays.iter_mut().enumerate() {
             // Dismiss restores desktop focus; activation preserves the chosen preview.
@@ -2961,8 +3014,8 @@ impl OverviewSession {
             transaction.flush_on_commit()
         };
         if matches!(input, Input::Dismiss) {
-            if let Some(drag) = self.drag.take() {
-                self.end_drag(drag, true);
+            if self.drag.is_some() {
+                self.cancel_press();
                 return None;
             }
             return self.activate(true);
@@ -2971,10 +3024,7 @@ impl OverviewSession {
             input,
             Input::Zoom { .. } | Input::Magnify { .. } | Input::Scroll { .. }
         ) {
-            self.pressed = None;
-            if let Some(drag) = self.drag.take() {
-                self.end_drag(drag, true);
-            }
+            self.cancel_press();
         }
         if matches!(input, Input::Activate) {
             return self.activate(false);
@@ -3078,6 +3128,7 @@ impl OverviewSession {
                 }
             }
             Input::PointerDown(point) => {
+                self.press = None;
                 if self.pending_drop.is_some() {
                     return None;
                 }
@@ -3085,9 +3136,9 @@ impl OverviewSession {
                 if let Some(i) = self.displays.iter().position(|d| contains(d.bounds, point)) {
                     self.activate_display(i);
                     let d = &self.displays[i];
-                    if d.toolbar_item_at(d.local(point)).is_some()
-                        || d.workspace_label_at(d.local(point)).is_some()
-                    {
+                    let target = d.target_at(point);
+                    self.press = Some(target);
+                    if matches!(target, Target::Toolbar(_) | Target::Label(_)) {
                         return None;
                     }
                     if let Some(j) = d.hit(point) {
@@ -3132,22 +3183,20 @@ impl OverviewSession {
                         });
                     } else {
                         self.pressed = Some((point, d.camera));
-                        NSCursor::closedHandCursor().set();
+                        self.show_cursor(Cursor::ClosedHand);
                     }
                 }
             }
             Input::BeginPan(point) => {
-                if let Some(drag) = self.drag.take() {
-                    self.end_drag(drag, true);
-                }
+                self.cancel_press();
                 if let Some(i) = self.displays.iter().position(|d| contains(d.bounds, point)) {
                     self.activate_display(i);
                 }
                 self.pressed = Some((point, self.displays[self.active].camera));
-                NSCursor::closedHandCursor().set();
+                self.show_cursor(Cursor::ClosedHand);
             }
             Input::EndPan(point) => {
-                NSCursor::arrowCursor().set();
+                self.show_cursor(Cursor::Arrow);
                 self.pan_to(point);
                 self.pressed = None;
             }
@@ -3163,22 +3212,18 @@ impl OverviewSession {
                     self.pan_to(point);
                 }
             }
-            Input::PointerUp(point) | Input::Click(point) => {
+            Input::PointerUp(point) => {
+                let press = self.press.take()?;
                 if self.drag.as_ref().is_some_and(|drag| drag.pending) {
                     self.move_drag(point);
                 }
-                NSCursor::arrowCursor().set();
-                if let Some((start, _)) = self.pressed {
-                    self.pan_to(point);
-                    self.pressed = None;
-                    let d = &self.displays[self.active];
-                    if (point.x - start.x).hypot(point.y - start.y) < 4.
-                        && let Some(index) = d.empty_workspace_at(point)
-                    {
-                        self.select_workspace(index);
-                        return self.activate(false);
-                    }
-                } else if let Some(drag) = self.drag.take().filter(|d| d.moved) {
+                self.show_cursor(Cursor::Arrow);
+                self.pan_to(point);
+                let panned = self
+                    .pressed
+                    .take()
+                    .is_some_and(|(start, _)| (point.x - start.x).hypot(point.y - start.y) >= 4.);
+                if let Some(drag) = self.drag.take().filter(|d| d.moved) {
                     self.drop = self.drop_target(&drag, point).map(|(intent, _)| intent);
                     if self.drop.is_some() {
                         let frame = self.displays[drag.display]
@@ -3196,29 +3241,19 @@ impl OverviewSession {
                     } else {
                         self.end_drag(drag, true);
                     }
-                } else {
-                    let d = &mut self.displays[self.active];
-                    let p = d.local(point);
-                    if let Some(item) = d.toolbar_item_at(p) {
-                        let action = match item {
-                            0 => Input::ZoomStep(-1),
-                            1 => Input::ZoomStep(0),
-                            2 => Input::ZoomStep(1),
-                            3 => Input::FitWorkspace,
-                            4 => Input::FitAllWorkspaces,
-                            5 => return self.activate(false),
-                            _ => return self.activate(true),
-                        };
-                        self.camera_command(&action, false);
-                    } else if let Some(index) = d
-                        .workspace_label_at(p)
-                        .and_then(|id| d.workspaces.iter().position(|w| w.workspace_id == id))
-                    {
-                        self.select_workspace(index);
-                    } else if let Some(i) = d.hit(point) {
-                        self.select(i);
-                        return self.activate(false);
-                    }
+                } else if (matches!(press, Target::Window(_))
+                    || self.displays[self.active].target_at(point) == press)
+                    && !panned
+                    && let ControlFlow::Break(action) = self.click(press)
+                {
+                    return action;
+                }
+            }
+            Input::Click(point) => {
+                self.cancel_press();
+                let target = self.displays[self.active].target_at(point);
+                if let ControlFlow::Break(action) = self.click(target) {
+                    return action;
                 }
             }
             Input::SwitchWorkspace(ref selector) | Input::MoveToWorkspace(ref selector, _) => {
@@ -3405,7 +3440,7 @@ impl OverviewSession {
             drag.original.size.height * zoom,
         );
         if !drag.moved || destination != drag.destination {
-            NSCursor::closedHandCursor().set();
+            self.show_cursor(Cursor::ClosedHand);
             drag.canvas = None;
             drag.overlay.setFrame(CGRect::new(CGPoint::ZERO, d.bounds.size));
             d.root.addSublayer(&drag.overlay);
@@ -3455,8 +3490,55 @@ impl OverviewSession {
         self.drag = Some(drag);
     }
 
+    /// Act on a click. Breaks with the outcome when that leaves the overview.
+    fn click(&mut self, target: Target) -> ControlFlow<Option<OverviewAction>> {
+        let d = &self.displays[self.active];
+        let workspace = |id| d.workspaces.iter().position(|ws| ws.workspace_id == id);
+        match target {
+            Target::Toolbar(item) => {
+                let action = match item {
+                    0 => Input::ZoomStep(-1),
+                    1 => Input::ZoomStep(0),
+                    2 => Input::ZoomStep(1),
+                    3 => Input::FitWorkspace,
+                    4 => Input::FitAllWorkspaces,
+                    5 => return ControlFlow::Break(self.activate(false)),
+                    _ => return ControlFlow::Break(self.activate(true)),
+                };
+                self.camera_command(&action, false);
+            }
+            Target::Label(id) => {
+                if let Some(index) = workspace(id) {
+                    self.select_workspace(index);
+                }
+            }
+            Target::Window(id) => {
+                if let Some(index) = d.windows.iter().position(|w| w.data.id == id) {
+                    self.select(index);
+                    return ControlFlow::Break(self.activate(false));
+                }
+            }
+            Target::Ground(id) => {
+                if let Some(index) = id.and_then(workspace) {
+                    self.select_workspace(index);
+                    return ControlFlow::Break(self.activate(false));
+                }
+            }
+        }
+        ControlFlow::Continue(())
+    }
+
+    /// Call off the button press in progress.
+    fn cancel_press(&mut self) {
+        self.press = None;
+        self.pressed = None;
+        if let Some(drag) = self.drag.take() {
+            self.end_drag(drag, true);
+        }
+    }
+
     fn end_drag(&mut self, mut drag: Drag, _cancel: bool) {
-        NSCursor::arrowCursor().set();
+        self.show_cursor(Cursor::Arrow);
         drag.indicator.removeFromSuperlayer();
         drag.overlay.removeFromSuperlayer();
         drag.canvas = None;
@@ -4590,6 +4672,96 @@ mod tests {
         let drop = session.take_drop().unwrap();
         assert_eq!(drop.target.map(|(window, _)| window), Some(target));
         assert_eq!(drop.frame, None);
+    }
+
+    #[test]
+    fn overview_card_follows_a_title_change() {
+        let mut catalog = catalog();
+        let shown = |session: &OverviewSession| {
+            let card = session.displays[0].windows.iter().find(|w| w.data.id.pid == 900_002);
+            let text = card.unwrap().card.as_ref().unwrap().title.string().unwrap();
+            text.downcast::<objc2_foundation::NSString>().unwrap().to_string()
+        };
+        let target = &mut catalog[0].windows[2];
+        target.info.sys_id = None;
+        target.app_name = Some("Editor".into());
+        target.info.title = "First document".into();
+        let mut session = opened(&catalog);
+        assert_eq!(shown(&session), "First document");
+        for (title, caption) in [("Second document", "Second document"), ("", "Editor")] {
+            catalog[0].windows[2].info.title = title.into();
+            refreshed(&mut session, &catalog);
+            assert_eq!(shown(&session), caption);
+        }
+    }
+
+    #[test]
+    fn overview_ignores_the_release_of_a_canceled_press() {
+        let catalog = catalog();
+        let (source, target) = (catalog[0].windows[1].id, catalog[2].windows[0].id);
+        let mut closed = catalog.clone();
+        closed[0].windows.remove(1);
+        let cancels: [(&str, &dyn Fn(&mut OverviewSession)); 4] = [
+            ("the window closed", &|session| refreshed(session, &closed)),
+            ("Escape", &|session| {
+                assert!(session.input(Input::Dismiss).is_none())
+            }),
+            ("zooming", &|session| {
+                let point = preview_point(session, target);
+                let delta = CGPoint::ZERO;
+                session.input(Input::Zoom { point, delta });
+            }),
+            ("a pan began", &|session| {
+                let point = preview_point(session, target);
+                session.input(Input::BeginPan(point));
+                session.input(Input::EndPan(point));
+            }),
+        ];
+        for (reason, cancel) in cancels {
+            let mut session = opened(&catalog);
+            session.input(Input::PointerDown(preview_point(&session, source)));
+            session.input(Input::PointerDrag(preview_point(&session, target)));
+            cancel(&mut session);
+            assert!(session.drag.is_none(), "{reason}");
+            let end = preview_point(&session, target);
+            assert!(session.input(Input::PointerUp(end)).is_none(), "{reason}");
+            assert!(session.take_drop().is_none(), "{reason}");
+            assert!(matches!(session.phase, Phase::Overview), "{reason}");
+            // The next press and a whole click still open what they point at.
+            let opens = |action: Option<OverviewAction>| {
+                matches!(action, Some(OverviewAction::Activate { selection, .. })
+                    if selection.window == Some(target))
+            };
+            assert!(opens(click(&mut session, end)), "{reason}");
+            let mut session = opened(&catalog);
+            let point = preview_point(&session, target);
+            assert!(opens(session.input(Input::Click(point))), "{reason}");
+        }
+    }
+
+    #[test]
+    fn overview_release_belongs_to_what_was_pressed() {
+        let mut catalog = catalog();
+        let mut session = opened(&catalog);
+        let pressed = catalog[0].windows[0].id;
+        let point = preview_point(&session, pressed);
+        session.input(Input::PointerDown(point));
+        catalog[0].windows.swap(0, 1);
+        refreshed(&mut session, &catalog);
+        assert_ne!(preview_point(&session, pressed), point);
+        assert!(matches!(
+            session.input(Input::PointerUp(point)),
+            Some(OverviewAction::Activate { selection, .. }) if selection.window == Some(pressed)
+        ));
+        // A press beside the previews does not open the one it is released over.
+        let mut session = opened(&catalog);
+        let d = &session.displays[0];
+        let label = d.regions[1].label.frame().mid();
+        let label = CGPoint::new(label.x + d.bounds.origin.x, label.y + d.bounds.origin.y);
+        session.input(Input::PointerDown(label));
+        let preview = preview_point(&session, pressed);
+        assert!(session.input(Input::PointerUp(preview)).is_none());
+        assert!(matches!(session.phase, Phase::Overview));
     }
 
     #[test]
