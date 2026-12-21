@@ -302,7 +302,8 @@ fn patch(
                 && let Some(olds) = before.get(key).and_then(toml::Value::as_array)
                 && tables.len() == olds.len()
             {
-                patch_app_rules_tables(tables, olds, news)?;
+                let rest = patch_app_rules_tables(tables, olds, news)?;
+                orphans.follow(table, actual, rest);
                 continue;
             }
             let olds = before
@@ -336,10 +337,21 @@ fn patch(
                 .map(|rules| {
                     rules
                         .iter()
-                        .map(|rule| {
+                        .enumerate()
+                        .map(|(index, rule)| {
+                            // Written inline, a rule's notes go on the lines before it; the lines
+                            // above the first header stay above the array (`first_header_notes`).
+                            let mut notes = String::new();
+                            collect_table_comments(&mut notes, rule);
+                            if index == 0 {
+                                notes.replace_range(..first_header_notes(rule).len(), "");
+                            }
+                            let prefix = notes.lines().fold("\n\t".to_owned(), |prefix, note| {
+                                format!("{prefix}{note}\n\t")
+                            });
                             let mut rule =
                                 toml_edit::Value::InlineTable(rule.clone().into_inline_table());
-                            rule.decor_mut().set_prefix("\n\t");
+                            rule.decor_mut().set_prefix(prefix);
                             rule
                         })
                         .collect()
@@ -448,12 +460,11 @@ fn patch(
                 }
             }
         }
-        // Rules written inline lose their headers: the lines above and beside each header (a
-        // section's closing notes among them) stay above the array.
-        let mut headers = String::new();
-        for rule in table.get(actual).and_then(Item::as_array_of_tables).into_iter().flatten() {
-            collect_decor_comments(&mut headers, rule.decor());
-        }
+        // Rules written inline lose their headers; the lines above the first stay above the array.
+        let headers = (table.get(actual).and_then(Item::as_array_of_tables))
+            .and_then(|rules| rules.get(0))
+            .map(first_header_notes)
+            .unwrap_or_default();
         if let Some(old) = table.get(actual).and_then(Item::as_value) {
             *value.decor_mut() = old.decor().clone();
         } else {
@@ -506,14 +517,17 @@ fn edit_value(
 
 /// Patches `[[virtual_workspaces.app_rules]]` in place across edits, insertions, removals and
 /// reorders, keeping each surviving table's comments and preserving monotonic section positions.
+/// Removing the first rule keeps the lines above its header (`first_header_notes`) for the rule
+/// now first, or returns them when none is left.
 fn patch_app_rules_tables(
     tables: &mut toml_edit::ArrayOfTables,
     olds: &[toml::Value],
     news: &[toml::Value],
-) -> anyhow::Result<()> {
+) -> anyhow::Result<String> {
+    let lead = tables.get(0).map(first_header_notes).unwrap_or_default();
     if news.is_empty() {
         tables.clear();
-        return Ok(());
+        return Ok(lead);
     }
     let Some(new_tables): Option<Vec<_>> = news.iter().map(toml::Value::as_table).collect() else {
         anyhow::bail!("An app rule is not a table");
@@ -579,10 +593,26 @@ fn patch_app_rules_tables(
             }
         }
     }
+    let first_kept = built.iter().any(|(source, _)| *source == Some(0));
     for (_, tbl) in built {
         tables.push(tbl);
     }
-    Ok(())
+    if !first_kept && let Some(first) = tables.get_mut(0) {
+        let prefix = first.decor().prefix().and_then(toml_edit::RawString::as_str).unwrap_or("");
+        let prefix = format!("{lead}{prefix}");
+        first.decor_mut().set_prefix(prefix);
+    }
+    Ok(String::new())
+}
+
+/// The comments on the lines above the first header of an array of tables. They close the
+/// section printed before it as much as they open the rule, so they outlive the rule's removal.
+fn first_header_notes(rule: &Table) -> String {
+    let mut notes = String::new();
+    if let Some(prefix) = rule.decor().prefix().and_then(toml_edit::RawString::as_str) {
+        collect_raw_comments(&mut notes, prefix);
+    }
+    notes
 }
 
 /// Keeps nested subtables (e.g. `[virtual_workspaces.app_rules.position]`) attached to their

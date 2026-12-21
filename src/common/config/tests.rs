@@ -4100,8 +4100,14 @@ fn consecutive_settings_saves_keep_notes_whether_or_not_the_file_is_reread() {
             deleted.virtual_workspaces.app_rules.clear();
             let mut reset = deleted.clone();
             reset.virtual_workspaces.default_workspace = 0;
-            // Removing the rule and resetting the default in two saves, then in one.
-            for steps in [vec![deleted, reset.clone()], vec![reset.clone()]] {
+            let mut reset_first = start.clone();
+            reset_first.virtual_workspaces.default_workspace = 0;
+            // Removing the rule and resetting the default in two saves, in one, and resetting
+            // first: the note then sits above the rule's header, which the removal must keep.
+            for steps in [vec![deleted, reset.clone()], vec![reset.clone()], vec![
+                reset_first,
+                reset.clone(),
+            ]] {
                 let mut texts = Vec::new();
                 for reread in [false, true] {
                     std::fs::write(&path, &input).unwrap();
@@ -4314,33 +4320,49 @@ fn seeded_settings_saves_write_the_same_text_kept_or_reread() {
 #[test]
 fn workspace_rules_written_inline_keep_the_notes_above_and_beside_their_headers() {
     // After the R6 sequence the default's note sits above the first workspace rule's header;
-    // editing that rule writes the rules inline and must keep it.
+    // editing a rule writes the rules inline. The lines above the first header stay above the
+    // array; each rule's own notes go on the lines before it.
     let input = "[settings]\n[keys]\n[virtual_workspaces]\n# default for windows with no rule\n\
                  default_workspace = 1\n[[virtual_workspaces.app_rules]]\n\
                  app_id = 'org.example.Editor'\nfloating = true\n# rules end\n\
-                 [[virtual_workspaces.workspace_rules]] # first rule\nworkspace = 1\nlayout = 'bsp'\n";
-    let mut doc = ConfigDocument::parse(input).unwrap();
-    doc.update(|s| s.virtual_workspaces.app_rules.clear()).unwrap();
-    doc.update(|s| s.virtual_workspaces.default_workspace = 0).unwrap();
-    doc.update(|s| s.virtual_workspaces.workspace_rules[0].floating = Some(true))
-        .unwrap();
-    let text = doc.to_string();
-    for note in [
-        "# default for windows with no rule",
-        "# rules end",
-        "# first rule",
-    ] {
-        assert_eq!(text.matches(note).count(), 1, "{note}:\n{text}");
-        assert!(text.find("[virtual_workspaces]").unwrap() < text.find(note).unwrap());
-        assert!(
-            text.find(note).unwrap() < text.find("workspace_rules").unwrap(),
-            "{text}"
-        );
+                 [[virtual_workspaces.workspace_rules]] # first rule\nworkspace = 1\n\
+                 layout = 'bsp' # keep layout\n\n# second lead\n\
+                 [[virtual_workspaces.workspace_rules]]\nworkspace = 2\nlayout = 'scrolling' # wide\n";
+    for nl in ["\n", "\r\n"] {
+        let mut doc = ConfigDocument::parse(&input.replace('\n', nl)).unwrap();
+        doc.update(|s| s.virtual_workspaces.app_rules.clear()).unwrap();
+        doc.update(|s| s.virtual_workspaces.default_workspace = 0).unwrap();
+        doc.update(|s| s.virtual_workspaces.workspace_rules[0].floating = Some(true))
+            .unwrap();
+        let text = doc.to_string();
+        let at = |needle: &str| text.find(needle).unwrap_or_else(|| panic!("{needle}:\n{text}"));
+        let notes = [
+            "# default for windows with no rule",
+            "# rules end",
+            "# first rule",
+            "# keep layout",
+            "# second lead",
+            "# wide",
+        ];
+        for note in notes {
+            assert_eq!(text.matches(note).count(), 1, "{note}:\n{text}");
+        }
+        assert!(at("[virtual_workspaces]") < at(notes[0]) && at(notes[1]) < at("workspace_rules"));
+        assert!(at("workspace_rules") < at(notes[2]) && at(notes[3]) < at("workspace = 1"));
+        assert!(at("workspace = 1") < at(notes[4]) && at(notes[5]) < at("workspace = 2"));
+        let source = ConfigDocument::parse(&text).unwrap().source().unwrap();
+        assert_eq!(source.virtual_workspaces.workspace_rules[0].floating, Some(true));
+        assert_eq!(source.virtual_workspaces.workspace_rules.len(), 2);
+        assert_eq!(source.virtual_workspaces.default_workspace, 0);
+        assert!(source.virtual_workspaces.app_rules.is_empty());
+        // Edited again inline, every note stays with its rule.
+        doc.update(|s| s.virtual_workspaces.workspace_rules[1].floating = Some(true))
+            .unwrap();
+        let again = doc.to_string();
+        for note in notes {
+            assert_eq!(again.matches(note).count(), 1, "{note}:\n{again}");
+        }
+        doc.update(|_| {}).unwrap();
+        assert_eq!(doc.to_string(), again);
     }
-    let source = ConfigDocument::parse(&text).unwrap().source().unwrap();
-    assert_eq!(source.virtual_workspaces.workspace_rules[0].floating, Some(true));
-    assert_eq!(source.virtual_workspaces.default_workspace, 0);
-    assert!(source.virtual_workspaces.app_rules.is_empty());
-    doc.update(|_| {}).unwrap();
-    assert_eq!(doc.to_string(), text);
 }
