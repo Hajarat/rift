@@ -2928,15 +2928,18 @@ fn tiling_preserves_multiline_and_dotted_position_notes_in_both_spellings() {
             Some(false),
         ),
         (
-            "table_position_without_prior_floating",
+            "table_subtable_and_size_kept",
             "[settings]\n[keys]\n[virtual_workspaces]\n\
              [[virtual_workspaces.app_rules]]\n\
              app_id = \"org.example.Editor\"\n\
+             floating = true # floats\n\
              # where\n\
-             position = {\n\
-               x = 0.5, # horizontal\n\
-               y = 0.5  # vertical\n\
-             } # pos end\n",
+             [virtual_workspaces.app_rules.position] # pos header\n\
+             x = 0.5 # horizontal\n\
+             y = 0.5 # vertical\n\
+             [virtual_workspaces.app_rules.size] # size header\n\
+             w = 640 # wide\n\
+             h = 480 # high\n",
             Some(false),
         ),
         (
@@ -2964,10 +2967,10 @@ fn tiling_preserves_multiline_and_dotted_position_notes_in_both_spellings() {
             Some(false),
         ),
         (
-            "inline_rule_position_without_prior_floating",
+            "inline_rule_floating_first_trailing_comma_position",
             "[settings]\n[keys]\n[virtual_workspaces]\n\
              app_rules = [\n\
-               { app_id = \"org.example.Editor\", position = { # pos open\n\
+               { floating = true, app_id = \"org.example.Editor\", position = { # pos open\n\
                  x = 0.5, # horizontal\n\
                  y = 0.5, # vertical\n\
                  # pos close\n\
