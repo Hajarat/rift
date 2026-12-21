@@ -3286,3 +3286,138 @@ fn app_rules_removal_reorder_and_transitions_preserve_comments_in_both_spellings
         assert!(inter_swap.contains(note), "missing {note}:\n{inter_swap}");
     }
 }
+
+#[test]
+fn removing_the_only_app_rule_keeps_the_opening_comment_terminated_on_disk() {
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("config.toml");
+    let link = dir.path().join("link.toml");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    for nl in ["\n", "\r\n"] {
+        for end in ["]", ",]", "  ]", ",  ]", "  ,  ]"] {
+            let input = format!(
+                "[settings]\n[keys]\n[virtual_workspaces]\napp_rules = [ # placement defaults\n  \
+                 {{app_id=\"com.example.Mail\"}}{end} # outside\n"
+            )
+            .replace('\n', nl);
+            std::fs::write(&target, &input).unwrap();
+            let mut doc = ConfigDocument::read(&link).unwrap();
+            let mut expected = doc.source().unwrap();
+            expected.virtual_workspaces.app_rules.clear();
+            doc.update(|source| source.virtual_workspaces.app_rules.clear()).unwrap();
+
+            // A regular file cannot act as the parent directory for a save.
+            assert!(doc.save(&target.join("child")).is_err());
+            assert_eq!(std::fs::read_to_string(&target).unwrap(), input);
+            doc.save(&link).unwrap();
+            assert!(link.is_symlink());
+            let saved = std::fs::read_to_string(&target).unwrap();
+            assert_eq!(saved.matches("# placement defaults").count(), 1);
+            assert!(saved.lines().any(|line| line == "app_rules = [ # placement defaults"));
+            assert!(saved.lines().any(|line| line.trim() == "] # outside"));
+            let again = ConfigDocument::read(&link).unwrap();
+            assert!(again.source().unwrap() == expected, "{saved}");
+            again.save(&link).unwrap();
+            assert_eq!(std::fs::read_to_string(&target).unwrap(), saved);
+        }
+    }
+}
+
+#[test]
+fn app_rule_edits_round_trip_across_changing_neighbors() {
+    // Replay the same operations across reparses, including transitions through no rules.
+    fn trace(input: String, seed: &mut u64, remove_first: bool) {
+        let mut doc = ConfigDocument::parse(&input).unwrap();
+        let mut expected = doc.source().unwrap();
+        for step in 0..32 {
+            *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let rules = &mut expected.virtual_workspaces.app_rules;
+            let index = step % rules.len().max(1);
+            let action = if remove_first && step == 0 {
+                1
+            } else {
+                (*seed >> 32) % 4
+            };
+            match action {
+                _ if rules.is_empty() || action == 0 => rules.insert(index, AppWorkspaceRule {
+                    app_id: Some(format!("test.app{step}")),
+                    ..Default::default()
+                }),
+                1 => {
+                    rules.remove(index);
+                }
+                2 => rules.rotate_left(index),
+                _ => rules[index].floating = Some(!rules[index].floating.unwrap_or(false)),
+            }
+            doc.update(|source| source.virtual_workspaces.app_rules.clone_from(rules))
+                .unwrap_or_else(|e| panic!("step {step} of {input:?}: {e}"));
+            let text = doc.to_string();
+            doc = ConfigDocument::parse(&text).unwrap();
+            assert!(doc.source().unwrap() == expected, "step {step}:\n{text}");
+            doc.update(|_| {}).unwrap();
+            assert_eq!(doc.to_string(), text);
+            assert!(text.contains("default_workspace = 1 # anchor"), "{text}");
+            for note in ["# opening", "# closing", "# outside", "# anchor"] {
+                assert_eq!(text.matches(note).count(), input.matches(note).count(), "{text}");
+            }
+            if input.contains("# opening") {
+                assert!(text.contains("app_rules = [ # opening\n"), "{text}");
+            }
+            if let Some(end) = text.find("# closing") {
+                assert!(!text[end..].contains("app_id"), "{text}");
+            }
+            if input.contains("# outside") {
+                assert!(text.contains("] # outside"), "{text}");
+            }
+            let mail_note = input.contains("# first") && text.contains("com.test.Mail");
+            assert_eq!(text.matches("# first").count(), usize::from(mail_note), "{text}");
+            if mail_note {
+                assert!(
+                    text.lines().any(|l| l.contains("com.test.Mail") && l.ends_with("# first")),
+                    "{text}"
+                );
+            }
+        }
+    }
+
+    for separators in [&[""][..], &[",", ", # first\n", ",\n", " # first\n,\n"][..]] {
+        let mut seed = 120426;
+        for start in ["", " # opening\n", "\n"] {
+            for end in [
+                "]",
+                ",]",
+                "\n]",
+                ",\n]",
+                "\n # closing\n]",
+                ",\n # closing\n]",
+            ] {
+                for &sep in separators {
+                    let second = if sep.is_empty() {
+                        ""
+                    } else {
+                        "{app_id='org.example.Editor'}"
+                    };
+                    for nl in ["\n", "\r\n"] {
+                        let input = format!(
+                            "[settings]\n[keys]\n[virtual_workspaces]\napp_rules = [{start}\
+                             {{app_id='com.test.Mail'}}{sep}{second}{end} # outside\n\
+                             default_workspace = 1 # anchor\n"
+                        );
+                        trace(input.replace('\n', nl), &mut seed, sep.is_empty());
+                    }
+                }
+            }
+        }
+    }
+
+    for second in [
+        "",
+        "[[virtual_workspaces.app_rules]]\napp_id='org.example.Editor'\n",
+    ] {
+        let input = format!(
+            "[settings]\n[keys]\n[virtual_workspaces]\ndefault_workspace = 1 # anchor\n\
+             [[virtual_workspaces.app_rules]]\napp_id='com.test.Mail' # first\n{second}"
+        );
+        trace(input, &mut 120426, second.is_empty());
+    }
+}

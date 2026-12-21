@@ -573,282 +573,130 @@ fn set_table_tree_position(table: &mut Table, pos: isize) {
     }
 }
 
-/// Patches an inline `app_rules = [ ... ]` array by decomposing `toml_edit`'s boundary trivia into
-/// opening, per-element (leading / pre-comma / post-comma), and closing slots before reassembly.
+/// A comment on the delimiter's line belongs to the token on the left. Later lines
+/// belong to the next rule or closing bracket. Both neighbors can move independently,
+/// so each keeps the shared line break. Join it only once when they meet again.
+struct RuleGap<'a> {
+    same_line: &'a str,
+    leading: &'a str,
+}
+
+impl<'a> RuleGap<'a> {
+    fn split(text: &'a str) -> Self {
+        if let Some(end) = text.find('\n')
+            && text[..end].contains('#')
+        {
+            let start = text[..end].trim_end_matches('\r').len();
+            return Self {
+                same_line: &text[..=end],
+                leading: &text[start..],
+            };
+        }
+        Self { same_line: "", leading: text }
+    }
+
+    fn join(left: &str, right: &str) -> String {
+        let right = if left.ends_with('\n') {
+            right.strip_prefix("\r\n").or_else(|| right.strip_prefix('\n')).unwrap_or(right)
+        } else {
+            right
+        };
+        format!("{left}{right}")
+    }
+}
+
 fn patch_app_rules_array(
     old_array: Option<&toml_edit::Array>,
     olds: &[toml::Value],
     news: &[toml::Value],
 ) -> anyhow::Result<toml_edit::Array> {
-    let mut trivia = match old_array {
-        Some(old) => InlineArrayTrivia::from_array(old),
-        None => InlineArrayTrivia::empty(),
-    };
-    let sources = if trivia.elements.len() == olds.len() {
+    let empty = toml_edit::Array::new();
+    let old = old_array.unwrap_or(&empty);
+    let sources = if old.len() == olds.len() {
         pair_app_rules(olds, news)
     } else {
         vec![None; news.len()]
     };
-    let mut old_slots: Vec<_> =
-        std::mem::take(&mut trivia.elements).into_iter().map(Some).collect();
-    let mut new_slots = Vec::with_capacity(news.len());
-    for (source, new_val) in sources.into_iter().zip(news) {
-        if let Some(old_idx) = source
-            && let Some(mut slot) = old_slots.get_mut(old_idx).and_then(Option::take)
-        {
-            slot.value = edit_value(&slot.value, &olds[old_idx], new_val)?;
-            new_slots.push(slot);
-        } else {
-            let value = new_val.serialize(toml_edit::ser::ValueSerializer::new())?;
-            let (on_new_line, leading) = if trivia.multiline {
-                (true, "\t".to_string())
-            } else {
-                (false, " ".to_string())
-            };
-            new_slots.push(ElementSlot {
-                on_new_line,
-                leading,
-                value,
-                pre_comma_suffix: String::new(),
-                after_comma: String::new(),
-            });
-        }
+
+    // toml_edit stores a gap after a comma on the following value, or on the
+    // array for a trailing comma. Without a comma the last value owns the tail.
+    let mut tail = String::new();
+    if !old.trailing_comma()
+        && let Some(last) = old.iter().last()
+    {
+        tail.push_str(last.decor().suffix().and_then(|s| s.as_str()).unwrap_or(""));
     }
-    Ok(trivia.into_array(new_slots))
-}
-
-struct ElementSlot {
-    on_new_line: bool,
-    leading: String,
-    value: toml_edit::Value,
-    pre_comma_suffix: String,
-    after_comma: String,
-}
-
-struct InlineArrayTrivia {
-    nl: &'static str,
-    multiline: bool,
-    trailing_comma: bool,
-    opening: String,
-    closing: String,
-    closing_on_new_line: bool,
-    elements: Vec<ElementSlot>,
-}
-
-fn split_first_line(s: &str) -> (&str, Option<&str>) {
-    match s.split_once('\n') {
-        Some((line, rest)) => (line.strip_suffix('\r').unwrap_or(line), Some(rest)),
-        None => (s, None),
-    }
-}
-
-impl InlineArrayTrivia {
-    fn empty() -> Self {
-        Self {
-            nl: "\n",
-            multiline: true,
-            trailing_comma: false,
-            opening: String::new(),
-            closing: String::new(),
-            closing_on_new_line: false,
-            elements: Vec::new(),
-        }
-    }
-
-    fn from_array(old: &toml_edit::Array) -> Self {
-        let trailing = old.trailing().as_str().unwrap_or("");
-        let any_trivia = |needle: &str| {
-            trailing.contains(needle)
-                || old.iter().any(|v| {
-                    [v.decor().prefix(), v.decor().suffix()]
-                        .into_iter()
-                        .flatten()
-                        .any(|s| s.as_str().is_some_and(|s| s.contains(needle)))
-                })
+    tail.push_str(old.trailing().as_str().unwrap_or(""));
+    let gap = |i| {
+        let text = match old.get(i) {
+            Some(v) => v.decor().prefix().and_then(|s| s.as_str()).unwrap_or(""),
+            None => &tail,
         };
-        let nl = if any_trivia("\r\n") { "\r\n" } else { "\n" };
-        let trailing_comma = old.trailing_comma();
-        let multiline = old.is_empty() || any_trivia("\n");
-
-        if old.is_empty() {
-            let (opening, closing, closing_on_new_line) = match split_first_line(trailing) {
-                (line, Some(rest)) => (line.to_string(), rest.to_string(), true),
-                (line, None) => (String::new(), line.to_string(), false),
-            };
-            return Self {
-                nl,
-                multiline,
-                trailing_comma: false,
-                opening,
-                closing,
-                closing_on_new_line,
-                elements: Vec::new(),
-            };
-        }
-
-        let raw: Vec<_> = old
-            .iter()
-            .map(|v| {
-                let prefix = v.decor().prefix().and_then(|s| s.as_str()).unwrap_or("").to_string();
-                let suffix = v.decor().suffix().and_then(|s| s.as_str()).unwrap_or("").to_string();
-                let mut clean = v.clone();
-                clean.decor_mut().clear();
-                (prefix, suffix, clean)
-            })
-            .collect();
-        let n = raw.len();
-        let mut elements = Vec::with_capacity(n);
-        let (opening, first_on_new_line, first_leading) = match split_first_line(&raw[0].0) {
-            (line, Some(rest)) => (line.to_string(), true, rest.to_string()),
-            (line, None) => (String::new(), false, line.to_string()),
-        };
-
-        let mut next_on_new_line = first_on_new_line;
-        let mut next_leading = first_leading;
-        let mut closing = String::new();
-        let mut closing_on_new_line = false;
-
-        for (i, (_, suffix, value)) in raw.iter().enumerate() {
-            let on_new_line = next_on_new_line;
-            let leading = std::mem::take(&mut next_leading);
-            let (pre_comma_suffix, after_comma) = if i + 1 < n {
-                let (after, next_nl, next_lead) = match split_first_line(&raw[i + 1].0) {
-                    (line, Some(rest)) => (line.to_string(), true, rest.to_string()),
-                    (line, None) => (String::new(), false, line.to_string()),
-                };
-                next_on_new_line = next_nl;
-                next_leading = next_lead;
-                (suffix.clone(), after)
-            } else if trailing_comma {
-                let after = match split_first_line(trailing) {
-                    (line, Some(rest)) => {
-                        closing = rest.to_string();
-                        closing_on_new_line = true;
-                        line.to_string()
+        RuleGap::split(text)
+    };
+    let multiline = old.is_empty()
+        || tail.contains('\n')
+        || old.iter().any(|v| {
+            [v.decor().prefix(), v.decor().suffix()]
+                .into_iter()
+                .flatten()
+                .any(|s| s.as_str().is_some_and(|s| s.contains('\n')))
+        });
+    let indent = if multiline { "\n\t" } else { " " };
+    let mut array = toml_edit::Array::new();
+    let mut pending = gap(0).same_line;
+    for (index, (source, new)) in sources.into_iter().zip(news).enumerate() {
+        let (mut value, leading, mut suffix, mut after) =
+            match source.and_then(|i| old.get(i).map(|v| (i, v))) {
+                Some((i, original)) => {
+                    let value = edit_value(original, &olds[i], new)?;
+                    let comment = gap(i + 1).same_line;
+                    if i + 1 == old.len() && !old.trailing_comma() {
+                        (value, gap(i).leading, comment, "")
+                    } else {
+                        (
+                            value,
+                            gap(i).leading,
+                            original.decor().suffix().and_then(|s| s.as_str()).unwrap_or(""),
+                            comment,
+                        )
                     }
-                    (line, None) => {
-                        closing = line.to_string();
-                        closing_on_new_line = false;
-                        String::new()
-                    }
-                };
-                (suffix.clone(), after)
-            } else {
-                let tail = format!("{suffix}{trailing}");
-                let pre = match split_first_line(&tail) {
-                    (line, Some(rest)) => {
-                        closing = rest.to_string();
-                        closing_on_new_line = true;
-                        if line.contains('#') {
-                            format!("{line}{nl}")
-                        } else {
-                            String::new()
-                        }
-                    }
-                    (line, None) => {
-                        closing = String::new();
-                        closing_on_new_line = false;
-                        line.to_string()
-                    }
-                };
-                (pre, String::new())
-            };
-            elements.push(ElementSlot {
-                on_new_line,
-                leading,
-                value: value.clone(),
-                pre_comma_suffix,
-                after_comma,
-            });
-        }
-
-        Self {
-            nl,
-            multiline,
-            trailing_comma,
-            opening,
-            closing,
-            closing_on_new_line,
-            elements,
-        }
-    }
-
-    fn into_array(self, new_slots: Vec<ElementSlot>) -> toml_edit::Array {
-        let mut array = toml_edit::Array::new();
-        let nl = self.nl;
-        if new_slots.is_empty() {
-            array.set_trailing_comma(false);
-            if self.opening.contains('#') || self.closing.contains('#') {
-                if self.closing_on_new_line {
-                    array.set_trailing(format!("{}{nl}{}", self.opening, self.closing));
-                } else {
-                    array.set_trailing(format!("{}{}", self.opening, self.closing));
                 }
-            }
-            return array;
-        }
-
-        let last = new_slots.len() - 1;
-        let trailing_comma = self.trailing_comma || new_slots[last].after_comma.contains('#');
-        array.set_trailing_comma(trailing_comma);
-
-        let mut prev_after_comma = self.opening;
-        let mut final_suffix_ends_nl = false;
-        let mut final_after_comma = String::new();
-
-        for (index, mut slot) in new_slots.into_iter().enumerate() {
-            let prefix = if slot.on_new_line || !prev_after_comma.is_empty() {
-                format!("{prev_after_comma}{nl}{}", slot.leading)
-            } else if index > 0 && slot.leading.is_empty() {
-                " ".to_string()
-            } else {
-                slot.leading
+                None => (
+                    new.serialize(toml_edit::ser::ValueSerializer::new())?,
+                    indent,
+                    "",
+                    "",
+                ),
             };
-            slot.value.decor_mut().set_prefix(prefix);
-
-            let suffix = if index == last && !trailing_comma {
-                if slot.pre_comma_suffix.contains('\n')
-                    && slot.pre_comma_suffix.chars().all(char::is_whitespace)
-                {
-                    String::new()
-                } else if slot.pre_comma_suffix.contains('\n') {
-                    slot.pre_comma_suffix.trim_end_matches([' ', '\t']).to_string()
-                } else {
-                    slot.pre_comma_suffix
-                }
-            } else {
-                slot.pre_comma_suffix
-            };
-            if index == last {
-                final_suffix_ends_nl = suffix.ends_with('\n');
-                final_after_comma = slot.after_comma;
-            } else {
-                prev_after_comma = slot.after_comma;
-            }
-            slot.value.decor_mut().set_suffix(suffix);
-            array.push_formatted(slot.value);
-        }
-
-        let trailing = if trailing_comma {
-            if self.closing_on_new_line || !final_after_comma.is_empty() || self.multiline {
-                format!("{final_after_comma}{nl}{}", self.closing)
-            } else {
-                self.closing
-            }
-        } else if self.closing_on_new_line {
-            if final_suffix_ends_nl {
-                self.closing
-            } else {
-                format!("{nl}{}", self.closing)
-            }
-        } else if self.multiline && !final_suffix_ends_nl && self.closing.is_empty() {
-            nl.to_string()
+        let prefix = if index > 0 && pending.is_empty() && leading.is_empty() {
+            " ".to_owned()
         } else {
-            self.closing
+            RuleGap::join(pending, leading)
         };
-        array.set_trailing(trailing);
-        array
+        value.decor_mut().set_prefix(prefix);
+        if index + 1 == news.len() {
+            // A comment written after a comma moves with that comma. Otherwise
+            // the final suffix and closing bracket share the same gap.
+            if old.trailing_comma() || !after.is_empty() {
+                array.set_trailing_comma(true);
+            } else {
+                after = suffix;
+                suffix = "";
+            }
+        }
+        value.decor_mut().set_suffix(suffix);
+        array.push_formatted(value);
+        pending = after;
     }
+    let closing = gap(old.len()).leading;
+    let closing = if multiline && closing.is_empty() && !array.is_empty() {
+        "\n"
+    } else {
+        closing
+    };
+    array.set_trailing(RuleGap::join(pending, closing));
+    Ok(array)
 }
 
 /// Pairs each new app rule with at most one old rule across edits, insertions, removals and
