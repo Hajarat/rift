@@ -445,12 +445,25 @@ impl VirtualWorkspaceSettings {
             }
         }
 
+        issues.extend(AppWorkspaceRule::validate_list(
+            &self.app_rules,
+            Some(self.default_workspace_count),
+        ));
+        issues
+    }
+}
+
+impl AppWorkspaceRule {
+    /// Placement offers only inherit existing workspace selectors. The document validates
+    /// those against the actual workspace count when it is loaded and again before writing.
+    pub(crate) fn validate_list(rules: &[Self], workspace_count: Option<usize>) -> Vec<String> {
+        let mut issues = Vec::new();
         // Rules for different apps can share a title or AX role. A rule is only a duplicate
         // when it matches exactly the same windows as an earlier one, and since the earlier
         // rule wins a tie, the later one would never apply.
         let mut seen_matchers: crate::common::collections::HashMap<_, usize> = Default::default();
 
-        for (index, rule) in self.app_rules.iter().enumerate() {
+        for (index, rule) in rules.iter().enumerate() {
             let size = rule.size.unwrap_or_default();
             let comparisons = size.comparisons();
             let resize = size.resize();
@@ -496,14 +509,14 @@ impl VirtualWorkspaceSettings {
                 ));
             }
 
-            if let Some(ref workspace) = rule.workspace {
-                if let WorkspaceSelector::Index(idx) = workspace {
-                    if *idx >= self.default_workspace_count {
-                        issues.push(format!(
+            if let (Some(count), Some(WorkspaceSelector::Index(idx))) =
+                (workspace_count, &rule.workspace)
+            {
+                if *idx >= count {
+                    issues.push(format!(
                             "App rule {} references workspace {} but only {} workspaces will be created",
-                            index, idx, self.default_workspace_count
+                            index, idx, count
                         ));
-                    }
                 }
             }
 

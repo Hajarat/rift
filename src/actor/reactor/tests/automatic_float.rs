@@ -503,6 +503,11 @@ fn a_rule_saved_for_one_window_leaves_the_others_to_their_rules() {
             workspace: Some(WorkspaceSelector::Index(1)),
             ..by_title("Journal")
         },
+        AppWorkspaceRule {
+            title_regex: Some("(?-i:^SETTINGS$)".into()),
+            manage: Some(false),
+            ..Default::default()
+        },
     ];
     let size = CGSize::new(500., 400.);
     let facts = RuleFacts {
@@ -523,12 +528,13 @@ fn a_rule_saved_for_one_window_leaves_the_others_to_their_rules() {
         .unwrap();
     let saved = ConfigDocument::parse(&document.to_string()).unwrap();
     let after = saved.source().unwrap().virtual_workspaces.app_rules;
-    assert_eq!(after[..2], before[..]);
+    assert_eq!(after[..3], before[..]);
     // The new rule takes no other rule's workspace or focus.
-    assert_eq!((after[2].workspace.as_ref(), after[2].focus), (None, false));
+    assert_eq!((after[3].workspace.as_ref(), after[3].focus), (None, false));
 
     let (settings, private, journal) =
         (WindowId::new(2, 1), WindowId::new(2, 2), WindowId::new(2, 3));
+    let excluded = WindowId::new(2, 4);
     let open = |app_rules: Vec<AppWorkspaceRule>| {
         let settings = rules(app_rules);
         let mut reactor = test_reactor_with_workspace_settings(&settings);
@@ -544,6 +550,7 @@ fn a_rule_saved_for_one_window_leaves_the_others_to_their_rules() {
             window(1, "Settings"),
             window(2, "Private Notes"),
             window(3, "Journal"),
+            window(4, "SETTINGS"),
         ];
         make_active_app(&mut apps, &mut reactor, 2, windows, Some(WindowId::new(2, 1)));
         (apps, reactor)
@@ -551,11 +558,17 @@ fn a_rule_saved_for_one_window_leaves_the_others_to_their_rules() {
     let check = |reactor: &mut Reactor, saved: bool, when: &str| {
         let workspaces = reactor.test_workspace_ids(space());
         let listed = reactor.query_overview_workspaces(Some(space()));
+        for private in [private, excluded] {
+            assert!(
+                listed.iter().all(|ws| ws.windows.iter().all(|w| w.id != private)),
+                "{when}: an excluded window is in the overview"
+            );
+            assert_eq!(reactor.windows.workspace_for_window(private), None, "{when}");
+        }
         assert!(
-            listed.iter().all(|ws| ws.windows.iter().all(|w| w.id != private)),
-            "{when}: an excluded window is in the overview"
+            !reactor.layout_manager.layout_engine.is_window_floating(journal),
+            "{when}"
         );
-        assert_eq!(reactor.windows.workspace_for_window(private), None, "{when}");
         assert_eq!(
             reactor.windows.workspace_for_window(journal),
             Some(workspaces[1]),
@@ -571,6 +584,39 @@ fn a_rule_saved_for_one_window_leaves_the_others_to_their_rules() {
     reload(&mut reactor, after.clone());
     apps.simulate_until_quiet(&mut reactor);
     check(&mut reactor, true, "after saving");
+    reload(&mut reactor, after.clone());
+    apps.simulate_until_quiet(&mut reactor);
+    check(&mut reactor, true, "after reloading");
     let (_apps, mut reactor) = open(after);
     check(&mut reactor, true, "after a restart");
+}
+
+#[test]
+fn replacing_a_finder_identity_rechecks_it_or_settles_without_a_server() {
+    for shown in [false, true] {
+        let (_, mut reactor, window, checks) =
+            opened_in_finder(Some(AutomaticFloat::CheckingInstaller));
+        let old = checks.try_iter().last().unwrap();
+        reactor.handle_event(Event::InstallerChecked(old, shown));
+        let mut info = finder(Some(AutomaticFloat::CheckingInstaller));
+        info.sys_id = Some(WindowServerId::new(30_001));
+        reactor.commit_test(|reactor, changes| {
+            reactor.observe_ax_window(changes, window, info.clone());
+        });
+        let current = checks.try_iter().last().unwrap();
+        assert_eq!(Some(current.server), info.sys_id);
+        reactor.handle_event(Event::InstallerChecked(old, true));
+        assert_ne!(
+            reactor.windows.window(window).unwrap().automatic_float(),
+            Some(AutomaticFloat::Installer)
+        );
+        reactor.handle_event(Event::InstallerChecked(current, false));
+        assert_eq!(reactor.windows.window(window).unwrap().automatic_float(), None);
+        info.sys_id = None;
+        reactor.commit_test(|reactor, changes| {
+            reactor.observe_ax_window(changes, window, info);
+        });
+        assert!(checks.try_recv().is_err());
+        assert_eq!(reactor.windows.window(window).unwrap().automatic_float(), None);
+    }
 }

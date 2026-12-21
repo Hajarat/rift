@@ -32,7 +32,7 @@
 - floating workspaces: one flag floats every window of a workspace, and turning it off tiles them again
 - menubar icon that opens a menu for switching workspaces, changing layouts, and accessing quick rift controls <details> <summary><sup>click to see the menu bar icon</sup></summary><img src="assets/menu_menu.png" alt="Rift menu bar icon" /></details>
 - save and restore layouts from the menu bar or CLI, with reusable layouts listed from a configurable folder <details> <summary><sup>click to see the menu</sup></summary><img src="assets/menu_layouts.png" alt="Rift menu for restoring layouts" /></details>
-- utility windows float at their own size on a tiled workspace: fixed-size, settings and progress windows, and app installers in Finder
+- utility windows float at their own size on a tiled workspace: fixed-size, settings and progress windows, and independently confirmed app installers in Finder. Finder must expose the mounted disk image root as its window URL and show icons for a running app bundle there and a symlink to /Applications. Without that evidence, including for an unopened app, ordinary placement applies. Use **Float this window** in Overview to float it manually
 - a mission control overview with a preview of every window of every workspace, for switching and for dragging windows around; right-click a preview to float or tile that window, or save a rule <details><summary><sup>click to see mission control</sup></summary><img src="assets/mission_control_demo.gif" alt="Rift Mission Control view" /></details>
 - focus follows the mouse with auto raise
 <!-- - drag windows over one another to swap positions -->

@@ -2782,3 +2782,95 @@ fn app_rules_edited_or_added_keep_their_comments_in_both_spellings() {
         "{tables}"
     );
 }
+
+#[test]
+fn inserting_app_rules_keeps_line_comments_on_their_original_rules() {
+    for (body, index, keep) in [
+        ("\n # example only\n", 0, "# example only"),
+        (
+            "\n {app_id='com.test.Mail'}, # mail\n # end\n",
+            1,
+            "{app_id='com.test.Mail'}, # mail",
+        ),
+        (
+            "\n {app_id='com.test.Mail'} # mail\n # end\n",
+            1,
+            "{app_id='com.test.Mail'} # mail",
+        ),
+        (
+            "\n {app_id='com.test.Mail'}, # mail\n # notes\n {app_id='com.test.Notes'},\n",
+            1,
+            "{app_id='com.test.Mail'}, # mail",
+        ),
+        (
+            " # opening\n {app_id='com.test.Mail'},\n",
+            0,
+            "app_rules = [ # opening",
+        ),
+    ] {
+        let mut doc = ConfigDocument::parse(&format!(
+            "[settings]\n[keys]\n[virtual_workspaces]\napp_rules = [{body}] # closing\n"
+        ))
+        .unwrap();
+        doc.update(|source| {
+            source.virtual_workspaces.app_rules.insert(index, AppWorkspaceRule {
+                app_id: Some("com.test.New".into()),
+                floating: Some(true),
+                ..Default::default()
+            })
+        })
+        .unwrap();
+        let text = doc.to_string();
+        assert!(text.contains(keep) && text.contains("] # closing"), "{text}");
+        for note in ["# end", "# notes"] {
+            if body.contains(note) {
+                assert!(
+                    text.find("com.test.New").unwrap() < text.find(note).unwrap(),
+                    "{text}"
+                );
+            }
+        }
+        let mut again = ConfigDocument::parse(&text).unwrap();
+        again
+            .update(|source| source.virtual_workspaces.app_rules[index].floating = Some(true))
+            .unwrap();
+        assert_eq!(again.to_string(), text);
+    }
+}
+
+#[test]
+fn tiling_preserves_the_removed_positions_notes() {
+    for position in [
+        "position = { x=0.5, y=0.5 } # center",
+        "[virtual_workspaces.app_rules.position] # center\nx=0.5 # across\ny=0.5 # down",
+    ] {
+        let mut doc = ConfigDocument::parse(&format!("[settings]\n[keys]\n[virtual_workspaces]\n[[virtual_workspaces.app_rules]]\napp_id='org.example.Editor'\ntitle_regex='(?-i:^Settings$)'\nfloating = true # floats\n# placement\n{position}\n")).unwrap();
+        doc.update(|source| {
+            let rule = &mut source.virtual_workspaces.app_rules[0];
+            rule.floating = Some(false);
+            rule.position = None;
+        })
+        .unwrap();
+        let text = doc.to_string();
+        for note in [
+            "# placement",
+            "# center",
+            "# across",
+            "# down",
+            "floating = false # floats",
+        ] {
+            if position.contains(note)
+                || matches!(note, "# placement" | "floating = false # floats")
+            {
+                assert_eq!(text.matches(note).count(), 1, "{text}");
+            }
+        }
+        let rules = ConfigDocument::parse(&text)
+            .unwrap()
+            .source()
+            .unwrap()
+            .virtual_workspaces
+            .app_rules;
+        assert_eq!((rules[0].floating, rules[0].position), (Some(false), None));
+    }
+}

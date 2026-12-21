@@ -7712,7 +7712,7 @@ mod hidden_floating_workspace_tests {
             manage_override: None,
             shows_installer: None,
             rule_floats: None,
-            installer_questions: 0,
+            installer_check: None,
         }
     }
 

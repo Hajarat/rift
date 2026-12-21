@@ -81,8 +81,8 @@ pub(crate) struct WindowState {
     pub(crate) manage_override: Option<bool>,
     /// Whether the Finder window was last found to show an installer.
     pub(crate) shows_installer: Option<bool>,
-    /// How often that was asked. Only the answer to the last question holds.
-    pub(crate) installer_questions: u32,
+    /// Only a dispatched question can put the window into provisional placement.
+    pub(crate) installer_check: Option<crate::sys::finder_installer::Check>,
     /// Whether an app rule last said to float or tile the window.
     pub(crate) rule_floats: Option<bool>,
 }
@@ -96,7 +96,7 @@ impl From<WindowInfo> for WindowState {
             native_transient: false,
             manage_override: None,
             shows_installer: None,
-            installer_questions: 0,
+            installer_check: None,
             rule_floats: None,
         }
     }
@@ -107,7 +107,10 @@ impl WindowState {
     pub(crate) fn automatic_float(&self) -> Option<AutomaticFloat> {
         match (self.shows_installer, self.info.automatic_float) {
             (Some(true), _) => Some(AutomaticFloat::Installer),
-            (Some(false), Some(AutomaticFloat::CheckingInstaller)) => None,
+            (None, Some(AutomaticFloat::CheckingInstaller)) if self.installer_check.is_some() => {
+                Some(AutomaticFloat::CheckingInstaller)
+            }
+            (_, Some(AutomaticFloat::CheckingInstaller)) => None,
             (_, evidence) => evidence,
         }
     }

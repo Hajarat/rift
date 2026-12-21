@@ -37,8 +37,8 @@ const IMAGE_LIST_TIMEOUT: Duration = Duration::from_secs(3);
 pub struct Check {
     pub(crate) window: WindowId,
     pub(crate) server: WindowServerId,
-    /// Counts the questions about the window. Only the answer to the last one holds.
-    pub(crate) question: u32,
+    /// Distinguishes questions even across reused IDs. Only the answer to the last one holds.
+    pub(crate) question: u64,
 }
 
 pub(crate) type Sender = mpsc::Sender<Check>;
@@ -65,53 +65,85 @@ fn run(rx: &mpsc::Receiver<Check>, look: impl Fn(Check) -> bool, report: impl Fn
     }
 }
 
-/// Whether a new Finder folder window could show an installer. Cheap and never blocks.
+/// Initial AX observation on the app thread. Only a volume root needs provisional placement.
 pub(crate) fn is_possible(window: &AXUIElement) -> bool {
+    let Some(root) = folder_url(window) else { return false };
     let volumes = mounted_volumes();
-    !volumes.is_empty()
+    volumes.iter().any(|(_, mount)| *mount == root)
         && IMAGES
             .lock()
             .as_ref()
-            .is_none_or(|(known, images)| *known != volumes || !images.is_empty())
+            .is_none_or(|(known, images)| *known != volumes || images.contains(&root))
         && window.identifier().is_ok_and(|identifier| identifier == FOLDER_WINDOW)
 }
 
+fn folder_url(window: &AXUIElement) -> Option<PathBuf> {
+    let url = window.attribute("AXURL").ok()??.downcast::<CFURL>().ok()?;
+    local_path(&url)
+}
+
+fn local_path(url: &CFURL) -> Option<PathBuf> {
+    if url.scheme()?.to_string() != "file"
+        || url
+            .host_name()
+            .is_some_and(|host| !matches!(host.to_string().as_str(), "" | "localhost"))
+    {
+        return None;
+    }
+    url.to_file_path()
+}
+
+/// Ask the OS for positive application identity without opening files on a mounted volume.
+fn running_bundles() -> Vec<(PathBuf, PathBuf)> {
+    objc2::rc::autoreleasepool(|_| {
+        objc2_app_kit::NSWorkspace::sharedWorkspace()
+            .runningApplications()
+            .into_iter()
+            .filter(|app| !app.isTerminated() && app.bundleIdentifier().is_some())
+            .filter_map(|app| {
+                Some((
+                    app.bundleURL()?.to_file_path()?,
+                    app.executableURL()?.to_file_path()?,
+                ))
+            })
+            .collect()
+    })
+}
+
+fn inspect(window: &AXUIElement, root: &Path, images: &BTreeSet<PathBuf>) -> Finding {
+    if !images.contains(root) || folder_url(window).as_deref() != Some(root) {
+        return Finding::Other;
+    }
+    match shown_by(window) {
+        Shown::Icons(icons) => evidence::judge(Some(root), &icons, images, &running_bundles()),
+        Shown::Unclear => Finding::Incomplete,
+        Shown::SomethingElse => Finding::Other,
+    }
+}
+
 fn is_installer(check: Check) -> bool {
-    let Some(images) = images().filter(|images| !images.is_empty()) else {
+    let Some(window) = folder_window(check) else {
         return false;
     };
-    let Some(window) = folder_window(check) else {
+    let Some(root) = folder_url(&window) else { return false };
+    let Some(images) = images().filter(|images| images.contains(&root)) else {
         return false;
     };
     for wait in LOOKS {
         std::thread::sleep(wait);
-        let Ok(title) = window.title() else {
-            return false;
-        };
-        let finding = match shown_by(&window) {
-            Shown::Icons(icons) => evidence::judge(&title, &icons, &images),
-            Shown::Unclear => Finding::Incomplete,
-            Shown::SomethingElse => Finding::Other,
-        };
-        match finding {
+        match inspect(&window, &root, &images) {
             Finding::Other => return false,
             Finding::Incomplete => {}
-            // Ask again what is mounted and shown, for both may have changed since.
-            Finding::Installer => return confirm(&window),
+            Finding::Installer => {
+                let Some(current) = list_images() else { return false };
+                return folder_window(check).is_some_and(|now| {
+                    inspect(&now, &root, &current) == Finding::Installer
+                        && folder_url(&now).as_ref() == Some(&root)
+                });
+            }
         }
     }
     false
-}
-
-fn confirm(window: &AXUIElement) -> bool {
-    let Some(images) = list_images() else {
-        return false;
-    };
-    let Ok(title) = window.title() else {
-        return false;
-    };
-    matches!(shown_by(window), Shown::Icons(icons)
-        if evidence::judge(&title, &icons, &images) == Finding::Installer)
 }
 
 fn folder_window(check: Check) -> Option<AXUIElement> {
@@ -150,11 +182,11 @@ fn shown_by(window: &AXUIElement) -> Shown {
         if in_icons && role == "AXImage" {
             let url = match node.attribute("AXURL") {
                 // A picture that is no item.
-                Err(Error::Ax(AXError::AttributeUnsupported)) => None,
+                Err(Error::Ax(AXError::AttributeUnsupported)) => return Ok(()),
                 url => url.map_err(|_| Shown::Unclear)?,
             };
             let url = url.and_then(|url| url.downcast::<CFURL>().ok());
-            found.extend(url.and_then(|url| url.to_file_path()));
+            found.push(url.and_then(|url| local_path(&url)).ok_or(Shown::Unclear)?);
             return Ok(());
         }
         let view = if in_icons {
@@ -262,7 +294,7 @@ mod tests {
 
     use super::*;
 
-    fn check(id: u32, question: u32) -> Check {
+    fn check(id: u32, question: u64) -> Check {
         Check {
             window: WindowId::new(1, id),
             server: WindowServerId::new(id),

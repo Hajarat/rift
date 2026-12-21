@@ -79,24 +79,31 @@ impl RuleFacts {
         scope: RuleScope,
         floating: bool,
     ) -> Result<RuleOffer, NoOffer> {
-        let winner = self.winner(rules);
-        let (wanted, same, replaces) = match scope {
-            // The app's own rule stays where it is, with what else it does, for a new one
-            // after it would lose to it.
-            RuleScope::Application => (self.app_only(), self.app_rule(rules), None),
+        let (wanted, replaces) = match scope {
+            RuleScope::Application => {
+                let base = self.app_rule(rules);
+                let mut wanted = self.app_only();
+                // A name can also match another bundle. Narrow that rule to this ID
+                // without changing what happens to other apps or other localized names.
+                if let Some((index, _)) = base {
+                    wanted.app_name = conditions(&rules[index]).app_name;
+                }
+                (wanted, base)
+            }
             RuleScope::Similar => {
+                let winner = self.winner(rules);
                 let wanted = self.similar(rules, winner).ok_or(NoOffer::NothingSetsApart)?;
-                let same = rules.iter().position(|rule| conditions(rule) == wanted);
-                (wanted, same, winner)
+                (wanted, winner)
             }
         };
+        let same = rules.iter().position(|rule| conditions(rule) == wanted);
         // Ties go to the earlier rule, so a rule only as narrow as the one it narrows goes
         // right before it.
-        let strength = self.covered_by(&wanted).unwrap_or_default();
+        let strength = self.covered_by(&wanted).ok_or(NoOffer::OverridesAnother)?;
         let at = replaces
             .filter(|&(_, specificity)| specificity >= strength)
             .map_or(rules.len(), |(index, _)| index);
-        if same.is_none() && self.overrides(rules, &wanted, strength, at) {
+        if same.is_none() && self.overrides(rules, &wanted, strength, at, replaces) {
             return Err(NoOffer::OverridesAnother);
         }
         let mut rules = rules.to_vec();
@@ -107,20 +114,33 @@ impl RuleFacts {
             rules.insert(at, with_conditions(actions, &wanted));
             at
         });
+        if rules[index].manage == Some(false) {
+            return Err(NoOffer::OverridesAnother);
+        }
         rules[index].floating = Some(floating);
         if !floating {
             // A position is for floating windows only.
             rules[index].position = None;
         }
-        let mut covers = self.describe(&conditions(&rules[index]));
-        if self.winner(&rules).is_none_or(|(winner, _)| winner != index) {
+        if !AppWorkspaceRule::validate_list(&rules, None).is_empty() {
+            return Err(NoOffer::OverridesAnother);
+        }
+        let (winner, winning_strength) = self.winner(&rules).ok_or(NoOffer::OverridesAnother)?;
+        let mut covers = self.describe(&wanted);
+        if winner != index {
+            if scope != RuleScope::Application
+                || winning_strength <= strength
+                || !self.sets_apart(&conditions(&rules[winner]))
+            {
+                return Err(NoOffer::OverridesAnother);
+            }
             covers.push_str(" without a narrower rule, unlike this one");
         }
         Ok(RuleOffer { covers, rules })
     }
 
     /// Of the rules that name only an app and cover this window, the one that decides.
-    fn app_rule(&self, rules: &[AppWorkspaceRule]) -> Option<usize> {
+    fn app_rule(&self, rules: &[AppWorkspaceRule]) -> Option<(usize, usize)> {
         let names_app_only = |rule: &AppWorkspaceRule| {
             let named = conditions(rule);
             named
@@ -136,7 +156,7 @@ impl RuleFacts {
             .filter(|(_, rule)| names_app_only(rule))
             .filter_map(|(index, rule)| Some((self.covered_by(rule)?, index)))
             .max_by_key(|&(specificity, index)| (specificity, std::cmp::Reverse(index)))
-            .map(|(_, index)| index)
+            .map(|(strength, index)| (index, strength))
     }
 
     /// How specific `rule` is, if it covers this window.
@@ -145,19 +165,23 @@ impl RuleFacts {
     }
 
     /// A new rule of `wanted`, as specific as `strength` and saved at `at`, would decide for
-    /// windows that another rule decides now. A rule that covers this window already lost to
-    /// the one `wanted` narrows.
+    /// windows that another rule decides now. Only rules ahead of the inherited rule
+    /// can lose a window, since every new match also meets the inherited conditions.
     fn overrides(
         &self,
         rules: &[AppWorkspaceRule],
         wanted: &AppWorkspaceRule,
         strength: usize,
         at: usize,
+        inherited: Option<(usize, usize)>,
     ) -> bool {
         rules.iter().map(conditions).enumerate().any(|(index, other)| {
             let other_strength = specificity(&other);
             let weaker = other_strength < strength || (other_strength == strength && index >= at);
-            self.covered_by(&other).is_none() && weaker && !self.apart(wanted, &other)
+            let could_win = inherited.is_none_or(|(old, rank)| {
+                other_strength > rank || (other_strength == rank && index < old)
+            });
+            weaker && could_win && !self.apart(wanted, &other)
         })
     }
 
@@ -166,11 +190,11 @@ impl RuleFacts {
     /// does not hold for this window.
     fn apart(&self, wanted: &AppWorkspaceRule, other: &AppWorkspaceRule) -> bool {
         let pins_title = wanted.title_regex.as_deref() == Some(exactly(&self.title).as_str());
-        let pins_size = wanted.size == Some(self.opened_at());
+        let pins_size = wanted.size == Some(self.opened_at())
+            && self.opened_at().comparisons().iter().all(Option::is_some);
         let parts = [
             (true, AppWorkspaceRule {
                 app_id: other.app_id.clone(),
-                app_name: other.app_name.clone(),
                 ..Default::default()
             }),
             (pins_title, AppWorkspaceRule {
@@ -226,7 +250,16 @@ impl RuleFacts {
         if self.is_named_settings() {
             own.title_regex = Some(exactly(&self.title));
         } else if self.has_fixed_size {
-            own.size = Some(self.opened_at());
+            let size = self.opened_at();
+            if size.w.is_none()
+                || size.h.is_none()
+                || winner.is_some_and(|(i, _)| {
+                    rules[i].size.and_then(AppRuleDimensions::resize).is_some()
+                })
+            {
+                return None;
+            }
+            own.size = Some(size);
         } else if self.ax_subrole.as_deref().is_some_and(is_special_subrole) {
             own.ax_subrole = self.ax_subrole.clone();
         }
@@ -247,7 +280,21 @@ impl RuleFacts {
                 ..Default::default()
             };
         }
-        sets_apart(&own).then_some(own)
+        self.sets_apart(&own).then_some(own)
+    }
+
+    /// A pattern alone (for example .*) need not distinguish any windows.
+    fn sets_apart(&self, rule: &AppWorkspaceRule) -> bool {
+        rule.title_regex.as_deref() == Some(exactly(&self.title).as_str())
+            || rule.title_substring.is_some()
+            || rule.ax_role.as_deref().is_some_and(|role| role != AX_WINDOW_ROLE)
+            || rule.ax_subrole.as_deref().is_some_and(is_special_subrole)
+            || rule.size.is_some_and(|size| {
+                size.comparisons()
+                    .iter()
+                    .flatten()
+                    .any(|c| c.operator == DimensionOperator::Equal)
+            })
     }
 
     fn is_named_settings(&self) -> bool {
@@ -265,6 +312,11 @@ impl RuleFacts {
         };
         let kind = |value: &str| value.trim_start_matches("AX").to_owned();
         let mut parts = Vec::new();
+        if let Some(name) = &rule.app_name
+            && rule.app_id.is_some()
+        {
+            parts.push(format!("matching the app name “{name}”"));
+        }
         if let Some(pattern) = &rule.title_regex {
             parts.push(if *pattern == exactly(&self.title) {
                 format!("titled “{}”", self.title)
@@ -304,20 +356,12 @@ impl RuleFacts {
     }
 }
 
-fn is_special_subrole(subrole: &str) -> bool { subrole != AX_STANDARD_WINDOW_SUBROLE }
+fn is_special_subrole(subrole: &str) -> bool {
+    !subrole.is_empty() && subrole != AX_STANDARD_WINDOW_SUBROLE
+}
 
 /// A title pattern that matches only `title`.
-fn exactly(title: &str) -> String { format!("^{}$", regex::escape(title)) }
-
-/// The conditions tell some windows of an app from others.
-fn sets_apart(rule: &AppWorkspaceRule) -> bool {
-    rule.title_regex.is_some()
-        || rule.title_substring.is_some()
-        || rule.ax_role.as_deref().is_some_and(|role| role != AX_WINDOW_ROLE)
-        || rule.ax_subrole.as_deref().is_some_and(is_special_subrole)
-        || rule.window_tags.is_some()
-        || rule.size.is_some()
-}
+fn exactly(title: &str) -> String { format!("(?-i:^{}$)", regex::escape(title)) }
 
 /// The conditions of a rule without what it does, spelled one way.
 fn conditions(rule: &AppWorkspaceRule) -> AppWorkspaceRule {
@@ -506,7 +550,7 @@ mod tests {
             assert_eq!(offer.rules[0], broad);
             assert_eq!(offer.rules[1], AppWorkspaceRule {
                 floating: Some(floating),
-                title_regex: Some("^Settings$".into()),
+                title_regex: Some("(?-i:^Settings$)".into()),
                 app_id: Some("com.example.editor".into()),
                 position: broad.position.filter(|_| floating),
                 ..broad.clone()
@@ -708,7 +752,7 @@ mod tests {
     }
 
     #[test]
-    fn an_app_rule_by_name_is_the_one_that_changes() {
+    fn an_app_rule_by_name_is_narrowed_to_one_bundle() {
         let named = AppWorkspaceRule {
             app_name: Some("Editor".into()),
             workspace: Some(WorkspaceSelector::Index(1)),
@@ -718,14 +762,124 @@ mod tests {
             let offer =
                 facts().offer(std::slice::from_ref(&named), RuleScope::Application, floating);
             let offer = offer.unwrap();
-            assert_eq!(offer.covers, "Editor: all windows");
-            assert_eq!(offer.rules.len(), 1);
+            assert!(offer.covers.contains("matching the app name “Editor”"));
+            assert_eq!(offer.rules.len(), 2);
+            assert_eq!(offer.rules[0], named);
+            let peer = RuleFacts {
+                app_id: "com.example.Pro".into(),
+                app_name: "Editor Pro".into(),
+                ..facts()
+            };
+            assert_eq!(
+                decision(&offer.rules, &peer),
+                decision(std::slice::from_ref(&named), &peer)
+            );
             let rules = saved(&offer.rules);
             let own = decision(&rules, &facts());
             assert_eq!(
                 (own.floating, own.workspace),
                 (Some(floating), Some(WorkspaceSelector::Index(1)))
             );
+        }
+    }
+
+    #[test]
+    fn exact_title_saves_survive_case_collisions_and_repeated_edits() {
+        let upper = RuleFacts {
+            title: "SETTINGS".into(),
+            ..settings()
+        };
+        for floating in [true, false] {
+            for scoped in [false, true] {
+                let excluded = AppWorkspaceRule {
+                    app_id: scoped.then(|| facts().app_id),
+                    title_regex: Some("(?-i:^SETTINGS$)".into()),
+                    manage: Some(false),
+                    ..Default::default()
+                };
+                let base = AppWorkspaceRule {
+                    workspace: Some(WorkspaceSelector::Index(1)),
+                    focus: true,
+                    ax_role: scoped.then(|| AX_WINDOW_ROLE.into()),
+                    ..app_rule(None)
+                };
+                let before = [excluded, base];
+                let rules =
+                    saved(&settings().offer(&before, RuleScope::Similar, floating).unwrap().rules);
+                assert_eq!(decision(&rules, &upper), decision(&before, &upper));
+                assert_eq!(decision(&rules, &upper).manage, Some(false));
+                assert_eq!(decision(&rules, &settings()).floating, Some(floating));
+            }
+        }
+        let mut rules = vec![AppWorkspaceRule {
+            title_regex: Some("(?-i:^Settings$)".into()),
+            focus: true,
+            workspace: Some(WorkspaceSelector::Index(1)),
+            ..app_rule(None)
+        }];
+        for (window, float) in [
+            (settings(), true),
+            (upper.clone(), false),
+            (settings(), true),
+        ] {
+            rules = saved(&window.offer(&rules, RuleScope::Similar, float).unwrap().rules);
+            assert_eq!(floats(&rules, &window), Some(float));
+            let other = decision(&rules, &upper);
+            assert_eq!((other.workspace, other.focus), (None, false));
+        }
+        assert_eq!(rules.len(), 2);
+        assert_eq!(floats(&rules, &upper), Some(false));
+    }
+
+    #[test]
+    fn ambiguous_or_invalid_offers_cannot_be_saved() {
+        let localized = AppWorkspaceRule {
+            app_name: Some("Éditeur".into()),
+            manage: Some(false),
+            ..Default::default()
+        };
+        let ignored = AppWorkspaceRule {
+            manage: Some(false),
+            ..app_rule(None)
+        };
+        let allowed = AppWorkspaceRule {
+            manage: Some(true),
+            title_substring: Some("notes".into()),
+            ..app_rule(None)
+        };
+        for float in [true, false] {
+            assert_eq!(
+                settings().offer(std::slice::from_ref(&localized), RuleScope::Similar, float),
+                Err(NoOffer::OverridesAnother)
+            );
+            assert_eq!(
+                facts().offer(
+                    &[ignored.clone(), allowed.clone()],
+                    RuleScope::Application,
+                    float
+                ),
+                Err(NoOffer::OverridesAnother)
+            );
+            for pattern in [".*", "(?s:.*)", "^.*$"] {
+                let catch_all = AppWorkspaceRule {
+                    title_regex: Some(pattern.into()),
+                    ..app_rule(None)
+                };
+                assert_eq!(
+                    facts().offer(&[catch_all], RuleScope::Similar, float),
+                    Err(NoOffer::NothingSetsApart)
+                );
+            }
+            let partial = RuleFacts {
+                opened_size: CGSize::new(1., 0.),
+                ..palette()
+            };
+            assert!(partial.offer(&[], RuleScope::Similar, float).is_err());
+            let invalid = RuleFacts {
+                app_id: "invalid".into(),
+                ..facts()
+            };
+            assert!(invalid.offer(&[], RuleScope::Application, float).is_err());
         }
     }
 }

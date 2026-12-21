@@ -426,14 +426,13 @@ fn patch(
             if matches!(key.as_str(), "workspace_names" | "app_rules" | "workspace_rules")
                 && !array.is_empty()
             {
-                // An app rule list keeps what closes it, such as a comment, when that ends the
-                // line; without a trailing comma the line break sits on the last rule instead.
-                if let Some(old) = old_array.filter(|old| {
-                    !old.is_empty()
-                        && (key == "workspace_rules"
-                            || key == "app_rules"
-                                && old.trailing().as_str().is_some_and(|text| text.contains('\n')))
-                }) {
+                if key == "app_rules"
+                    && let (Some(old), Some(edits)) = (old_array, edits)
+                {
+                    keep_rule_comments(array, old, edits.iter().map(|(index, _)| index.is_none()));
+                } else if let Some(old) =
+                    old_array.filter(|old| !old.is_empty() && key == "workspace_rules")
+                {
                     array.set_trailing(old.trailing().clone());
                     array.set_trailing_comma(old.trailing_comma());
                 } else {
@@ -501,6 +500,59 @@ fn edit_value(
     Ok(edited)
 }
 
+/// toml_edit stores a comment after a comma on the *next* element (or closing bracket).
+/// Split that first line from the following rule's leading comments at each insertion.
+fn keep_rule_comments(
+    array: &mut toml_edit::Array,
+    old: &toml_edit::Array,
+    added: impl Iterator<Item = bool>,
+) {
+    array.set_trailing_comma(old.trailing_comma());
+    array.set_trailing(old.trailing().clone());
+    let mut first = None;
+    for (index, inserted) in added.chain([false]).enumerate() {
+        if inserted {
+            first.get_or_insert(index);
+            continue;
+        }
+        let Some(start) = first.take() else { continue };
+        let prefix = |v: &toml_edit::Value| {
+            v.decor().prefix().and_then(|p| p.as_str()).unwrap_or("").to_string()
+        };
+        let text = if let Some(next) = array.get(index) {
+            prefix(next)
+        } else if !old.trailing_comma()
+            && let Some(last) = start.checked_sub(1).and_then(|i| array.get_mut(i))
+        {
+            // With no final comma the same comment belongs to the old last value.
+            let decor = last.decor_mut();
+            let suffix = decor.suffix().and_then(|s| s.as_str()).unwrap_or("").to_string();
+            let (line, rest) = suffix.split_once('\n').unwrap_or((&suffix, ""));
+            if line.contains('#') {
+                decor.set_suffix(format!("{line}\n"));
+            } else {
+                decor.set_suffix("");
+            }
+            format!("\n{rest}")
+        } else {
+            old.trailing().as_str().unwrap_or("").to_string()
+        };
+        let (line, rest) = text.split_once('\n').unwrap_or((&text, ""));
+        if line.contains('#')
+            && let Some(new) = array.get_mut(start)
+        {
+            new.decor_mut().set_prefix(format!("{line}\n\t"));
+        }
+        if let Some(next) = array.get_mut(index) {
+            if line.contains('#') {
+                next.decor_mut().set_prefix(format!("\n{rest}"));
+            }
+        } else {
+            array.set_trailing(format!("\n{rest}"));
+        }
+    }
+}
+
 /// `news` as `olds` edited in place, with rules added among them: for each new rule, the old one
 /// in its place, if any. The old rules keep their order, as many as can stay unchanged do, and an
 /// edited rule pairs with the new rule that shares most of its parts. None where a rule went, or
@@ -562,6 +614,10 @@ fn edit_table(
     after: &toml::map::Map<String, toml::Value>,
 ) -> anyhow::Result<()> {
     for key in before.keys().filter(|key| !after.contains_key(*key)) {
+        if key == "position" && after.contains_key("floating") {
+            keep_position_notes(table);
+            continue;
+        }
         remove_value(table, key);
     }
     for (key, new) in after {
@@ -576,6 +632,47 @@ fn edit_table(
         insert_value(table, key, value);
     }
     Ok(())
+}
+
+/// A tile cannot keep its floating position. Keep the notes on that action with
+/// the rule's floating key, including those on a separate position table.
+fn keep_position_notes(table: &mut dyn TableLike) {
+    fn collect(notes: &mut String, decor: &toml_edit::Decor) {
+        for text in [decor.prefix(), decor.suffix()].into_iter().flatten() {
+            for line in text.as_str().unwrap_or("").lines() {
+                if line.trim_start().starts_with('#') {
+                    notes.push_str(line);
+                    notes.push('\n');
+                }
+            }
+        }
+    }
+    let mut notes = String::new();
+    if let Some(key) = table.key("position") {
+        collect(&mut notes, key.leaf_decor());
+    }
+    match table.remove("position") {
+        Some(Item::Value(value)) => collect(&mut notes, value.decor()),
+        Some(Item::Table(position)) => {
+            collect(&mut notes, position.decor());
+            for (name, value) in &position {
+                if let Some(key) = position.key(name) {
+                    collect(&mut notes, key.leaf_decor());
+                }
+                if let Some(value) = value.as_value() {
+                    collect(&mut notes, value.decor());
+                }
+            }
+        }
+        _ => {}
+    }
+    if !notes.is_empty()
+        && let Some(mut key) = table.key_mut("floating")
+    {
+        let decor = key.leaf_decor_mut();
+        let prefix = decor.prefix().and_then(|p| p.as_str()).unwrap_or("");
+        decor.set_prefix(format!("{notes}{prefix}"));
+    }
 }
 
 /// A value with every keymap a command switches to left out, so a keymap's bindings compare the

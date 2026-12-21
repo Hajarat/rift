@@ -2,7 +2,6 @@
 //! listing a volume or opening a file on it can make macOS ask for permission.
 
 use std::collections::BTreeSet;
-use std::ffi::OsStr;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 
@@ -14,31 +13,31 @@ pub(super) enum Finding {
     Incomplete,
 }
 
-/// `title` is the window's title, `icons` the items it displays and `images` the mount points
-/// of disk images.
-pub(super) fn judge(title: &str, icons: &[PathBuf], images: &BTreeSet<PathBuf>) -> Finding {
-    judge_for(Path::new("/Applications"), title, icons, images)
+/// The window URL identifies the directory independently of search results. The application
+/// paths come from macOS, never from guessing the executable's name.
+pub(super) fn judge(
+    folder: Option<&Path>,
+    icons: &[PathBuf],
+    images: &BTreeSet<PathBuf>,
+    apps: &[(PathBuf, PathBuf)],
+) -> Finding {
+    judge_for(Path::new("/Applications"), folder, icons, images, apps)
 }
 
 fn judge_for(
     applications: &Path,
-    title: &str,
+    folder: Option<&Path>,
     icons: &[PathBuf],
     images: &BTreeSet<PathBuf>,
+    apps: &[(PathBuf, PathBuf)],
 ) -> Finding {
-    let mut folders = icons.iter().filter_map(|icon| icon.parent());
-    let Some(folder) = folders.next() else {
-        return Finding::Incomplete;
+    let Some(folder) = folder.filter(|root| images.contains(*root)) else {
+        return Finding::Other;
     };
-    if !images.contains(folder) || folders.any(|other| other != folder) {
+    if icons.iter().any(|icon| icon.parent() != Some(folder)) {
         return Finding::Other;
     }
-    // The window is named after the folder it shows. A search that lists the same items is
-    // named after the search.
-    if folder.file_name() != Some(OsStr::new(title)) {
-        return Finding::Other;
-    }
-    if icons.iter().any(|icon| is_app(icon))
+    if apps.iter().any(|(bundle, code)| icons.contains(bundle) && is_app(bundle, code))
         && icons.iter().any(|icon| leads_to(applications, folder, icon))
     {
         Finding::Installer
@@ -47,21 +46,22 @@ fn judge_for(
     }
 }
 
-/// A bundle with a filled-in Info.plist and an executable named after it, as most apps have.
-/// Only the file system's own records are read, never a file, so an app whose executable has
-/// another name is not recognized.
-fn is_app(path: &Path) -> bool {
+fn is_app(path: &Path, code: &Path) -> bool {
     let contents = path.join("Contents");
-    let is_executable = |code: std::fs::Metadata| code.is_file() && code.mode() & 0o111 != 0;
+    let binaries = contents.join("MacOS");
+    let directory = |p: &Path| p.symlink_metadata().is_ok_and(|entry| entry.is_dir());
     path.extension().is_some_and(|extension| extension.eq_ignore_ascii_case("app"))
-        && path.symlink_metadata().is_ok_and(|bundle| bundle.is_dir())
+        && code.parent() == Some(binaries.as_path())
+        && directory(path)
+        && directory(&contents)
+        && directory(&binaries)
         && contents
             .join("Info.plist")
             .symlink_metadata()
             .is_ok_and(|info| info.is_file() && info.len() > 0)
-        && path.file_stem().is_some_and(|name| {
-            contents.join("MacOS").join(name).symlink_metadata().is_ok_and(is_executable)
-        })
+        && code
+            .symlink_metadata()
+            .is_ok_and(|file| file.is_file() && file.len() > 0 && file.mode() & 0o111 != 0)
 }
 
 /// The name of the link means nothing; it must lead to `applications`.
@@ -137,8 +137,15 @@ mod tests {
         let code = bundle.join("Contents/MacOS").join(bundle.file_stem().unwrap());
         std::fs::create_dir_all(code.parent().unwrap()).unwrap();
         std::fs::write(bundle.join("Contents/Info.plist"), "<plist/>").unwrap();
-        std::fs::write(&code, "").unwrap();
+        std::fs::write(&code, "stub").unwrap();
         std::fs::set_permissions(&code, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    fn registered(bundle: &Path) -> [(PathBuf, PathBuf); 1] {
+        [(
+            bundle.to_owned(),
+            bundle.join("Contents/MacOS").join(bundle.file_stem().unwrap()),
+        )]
     }
 
     /// A folder with an app, a link to `applications` and a read-me, and its displayed items.
@@ -166,10 +173,24 @@ mod tests {
         let root = volumes.join("Tool # 100%");
         let icons = folder(&root, &applications);
         let images = BTreeSet::from([root.clone()]);
-        let judge = |icons: &[PathBuf]| judge_for(&applications, "Tool # 100%", icons, &images);
+        let apps = registered(&root.join("Tool.app"));
+        let judge =
+            |icons: &[PathBuf]| judge_for(&applications, Some(&root), icons, &images, &apps);
         assert_eq!(judge(&icons), Finding::Installer);
-        // A search or a saved search that lists the same items has a name of its own.
-        assert_eq!(judge_for(&applications, "Apps", &icons, &images), Finding::Other);
+        // A same-name search with exactly these icons but no matching window URL.
+        for folder in [None, Some(volumes.as_path())] {
+            assert_eq!(
+                judge_for(&applications, folder, &icons, &images, &apps),
+                Finding::Other
+            );
+        }
+        assert_eq!(
+            judge_for(&applications, Some(&root), &icons, &images, &[]),
+            Finding::Incomplete
+        );
+        let mut mixed = icons.clone();
+        mixed.push(PathBuf::from("/"));
+        assert_eq!(judge(&mixed), Finding::Other);
         // The link may have any name and spelling; where it leads is what counts.
         let spelled = format!("{}/", applications.display());
         for (name, target) in [
@@ -191,7 +212,15 @@ mod tests {
         let image = volumes.join("Tool");
         let shown = folder(&image, &applications);
         let images = BTreeSet::from([image.clone()]);
-        let judge = |icons: &[PathBuf], images| judge_for(&applications, "Tool", icons, images);
+        let judge = |icons: &[PathBuf], images| {
+            judge_for(
+                &applications,
+                Some(&image),
+                icons,
+                images,
+                &registered(&image.join("Tool.app")),
+            )
+        };
         // An external drive.
         let none = BTreeSet::new();
         assert_eq!(judge(&shown, &none), Finding::Other);
@@ -214,6 +243,9 @@ mod tests {
         std::fs::create_dir(root.join("Empty.app")).unwrap();
         // An empty Info.plist, no executable, one that cannot run or one of another name: none
         // of these is taken for an app.
+        app(&root.join("Fake.app"));
+        std::fs::write(root.join("Fake.app/Contents/Info.plist"), "not a plist").unwrap();
+        std::fs::write(root.join("Fake.app/Contents/MacOS/Fake"), "").unwrap();
         app(&root.join("Blank.app"));
         std::fs::write(root.join("Blank.app/Contents/Info.plist"), "").unwrap();
         app(&root.join("Codeless.app"));
@@ -234,15 +266,17 @@ mod tests {
         let shown = |names: [&str; 2]| {
             judge_for(
                 &applications,
-                "Data",
+                Some(&root),
                 &names.map(|name| root.join(name)),
                 &images,
+                &registered(&root.join(names[0])),
             )
         };
         assert_eq!(shown(["Real.app", "Good"]), Finding::Installer);
         for app in [
             "Empty.app",
             "Blank.app",
+            "Fake.app",
             "Codeless.app",
             "Plain.app",
             "Renamed.app",
@@ -255,6 +289,23 @@ mod tests {
         for link in ["Applications", "Utilities", "Inside", "Broken", "Missing"] {
             assert_eq!(shown(["Real.app", link]), Finding::Incomplete, "{link}");
         }
+    }
+
+    #[test]
+    fn a_different_executable_name_requires_independent_confirmation() {
+        let (_dir, applications, volumes) = machine();
+        let root = volumes.join("Tool 1");
+        let icons = folder(&root, &applications);
+        let bundle = root.join("Tool.app");
+        let code = bundle.join("Contents/MacOS/Other");
+        std::fs::rename(bundle.join("Contents/MacOS/Tool"), &code).unwrap();
+        let images = BTreeSet::from([root.clone()]);
+        let check = |apps: &[(PathBuf, PathBuf)]| {
+            judge_for(&applications, Some(&root), &icons, &images, apps)
+        };
+        assert_eq!(check(&[]), Finding::Incomplete);
+        assert_eq!(check(&registered(&bundle)), Finding::Incomplete);
+        assert_eq!(check(&[(bundle, code)]), Finding::Installer);
     }
 
     #[test]

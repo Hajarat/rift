@@ -240,12 +240,24 @@ impl Reactor {
             self.window_tx_store.get(&id).and_then(|record| record.target()).is_some()
         });
         let minimized = info.is_minimized;
-        let floated_itself = self
-            .windows
-            .window(wid)
-            .is_some_and(|window| window.automatic_float().is_some());
+        let before = self.windows.window(wid).and_then(|window| window.automatic_float());
+        let candidate = info.automatic_float == Some(AutomaticFloat::CheckingInstaller);
+        let mut recheck = candidate;
         let (new, restored, geometry_changed) = if let Some(window) = self.windows.window_mut(wid) {
             let restored = window.info.is_minimized && !minimized;
+            let replaced = previous.is_some() || window.info.sys_id != info.sys_id;
+            if replaced
+                || (!candidate && !minimized)
+                || !info.is_standard
+                || !info.is_root
+                || info.bundle_id.as_deref() != Some(finder_installer::FINDER)
+            {
+                window.installer_check = None;
+                window.shows_installer = None;
+            }
+            recheck = candidate
+                && window.installer_check.is_none()
+                && (window.shows_installer.is_none() || restored);
             let geometry_changed = update_ax_snapshot(window, info, had_target);
             (false, restored, geometry_changed)
         } else {
@@ -256,10 +268,12 @@ impl Reactor {
             self.windows.set_minimized_visibility(wid, minimized);
         }
         self.refresh_admission_facts(wid, true);
-        let floats_itself = self.windows.window(wid).and_then(|window| window.automatic_float());
-        if new && floats_itself == Some(AutomaticFloat::CheckingInstaller) {
+        if recheck && !minimized {
             self.check_installer(changes, wid);
-        } else if !new && floated_itself != floats_itself.is_some() {
+        }
+        let after = self.windows.window(wid).and_then(|window| window.automatic_float());
+        changes.overview_changed |= before != after;
+        if !new && before.is_some() != after.is_some() {
             self.reapply_automatic_float(changes, wid);
         }
         if restored {
@@ -293,9 +307,11 @@ impl Reactor {
         else {
             return;
         };
-        window.installer_questions += 1;
-        let question = window.installer_questions;
+        // The same pair of IDs can be reused after a close and reopen.
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let question = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let check = Check { window: wid, server, question };
+        window.installer_check = Some(check);
         let asked = self.channels.installer_tx.as_ref().is_some_and(|tx| tx.send(check).is_ok());
         if !asked {
             self.installer_checked(changes, check, false);
@@ -309,11 +325,12 @@ impl Reactor {
             .windows
             .window_mut(check.window)
             .filter(|window| window.info.sys_id == Some(check.server))
-            .filter(|window| window.installer_questions == check.question)
+            .filter(|window| window.installer_check == Some(check))
         else {
             return;
         };
         let before = window.automatic_float();
+        window.installer_check = None;
         window.shows_installer = Some(shown);
         let after = window.automatic_float();
         if after.is_some() != before.is_some() {
@@ -713,9 +730,6 @@ fn update_ax_snapshot(
         (None, Some(AutomaticFloat::FixedSize)) if window.info.is_resizable => None,
         (_, seen) => seen,
     };
-    if window.info.sys_id != info.sys_id {
-        window.shows_installer = None;
-    }
     window.info = info;
     geometry_changed
 }

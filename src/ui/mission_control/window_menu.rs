@@ -171,7 +171,7 @@ fn rows(window: &RuntimeWindowData, desktop: CGRect, rules: &[AppWorkspaceRule])
             (Some(Err(NoOffer::OverridesAnother)), Some(facts)) => row(
                 label,
                 &format!(
-                    "Such a rule would also take windows from another {} rule. Change the \
+                    "Cannot safely apply this choice with the current {} rules. Check the \
                      rules in Settings",
                     facts.app_name
                 ),
