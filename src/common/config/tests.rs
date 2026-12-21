@@ -2991,16 +2991,21 @@ fn tiling_preserves_multiline_and_dotted_position_notes_in_both_spellings() {
             rule.position = None;
         })
         .unwrap();
-        let saved = doc.to_string();
-        for comment in
-            input.lines().filter_map(|line| line.find('#').map(|at| line[at..].trim_end()))
-        {
-            assert_eq!(
-                saved.matches(comment).count(),
-                1,
-                "{name}: comment {comment:?} not preserved once:\n{saved}"
-            );
+        fn comments(text: &str) -> Vec<&str> {
+            let mut list: Vec<_> = text
+                .lines()
+                .filter_map(|line| line.find('#').map(|at| line[at..].trim_end()))
+                .collect();
+            list.sort_unstable();
+            list
         }
+        let expected_comments = comments(input);
+        let saved = doc.to_string();
+        assert_eq!(
+            comments(&saved),
+            expected_comments,
+            "{name}: comments changed:\n{saved}"
+        );
         let mut reloaded = ConfigDocument::parse(&saved).unwrap();
         let rules = reloaded.source().unwrap().virtual_workspaces.app_rules;
         assert_eq!(
@@ -3023,15 +3028,11 @@ fn tiling_preserves_multiline_and_dotted_position_notes_in_both_spellings() {
             })
             .unwrap();
         let refload = reloaded.to_string();
-        for comment in
-            input.lines().filter_map(|line| line.find('#').map(|at| line[at..].trim_end()))
-        {
-            assert_eq!(
-                refload.matches(comment).count(),
-                1,
-                "{name} after re-float: comment {comment:?} lost:\n{refload}"
-            );
-        }
+        assert_eq!(
+            comments(&refload),
+            expected_comments,
+            "{name} after re-float: comments changed:\n{refload}"
+        );
     }
 }
 
