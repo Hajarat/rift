@@ -9,6 +9,6 @@
 "clippy::undocumented_unsafe_blocks" = 427
 "clippy::unimplemented" = 0
 "clippy::unreachable" = 56
-"clippy::unwrap_used" = 137
+"clippy::unwrap_used" = 136
 "unsafe_code" = 270
 "unsafe_op_in_unsafe_fn" = 175

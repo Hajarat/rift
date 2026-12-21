@@ -603,6 +603,13 @@ impl<'a> RuleGap<'a> {
         };
         format!("{left}{right}")
     }
+
+    /// Whether a pre-comma suffix carries comments or text past its own line, so moving
+    /// its rule to the final slot requires a trailing comma to stay separate from `]`.
+    fn needs_comma(suffix: &'a str) -> bool {
+        let split = Self::split(suffix);
+        split.leading.contains('#') || (!split.same_line.is_empty() && split.same_line != suffix)
+    }
 }
 
 fn patch_app_rules_array(
@@ -676,9 +683,9 @@ fn patch_app_rules_array(
         };
         value.decor_mut().set_prefix(prefix);
         if index + 1 == news.len() {
-            // A comment written after a comma moves with that comma. Otherwise
-            // the final suffix and closing bracket share the same gap.
-            if old.trailing_comma() || !after.is_empty() {
+            // A comment written after a comma, or a pre-comma suffix that spans past
+            // its own line, needs that comma to stay distinct from the closing gap.
+            if old.trailing_comma() || !after.is_empty() || RuleGap::needs_comma(suffix) {
                 array.set_trailing_comma(true);
             } else {
                 after = suffix;
@@ -792,19 +799,25 @@ fn edit_table(
     before: &toml::map::Map<String, toml::Value>,
     after: &toml::map::Map<String, toml::Value>,
 ) -> anyhow::Result<()> {
+    let removed_keys: Vec<_> = table
+        .iter()
+        .filter(|(name, _)| before.contains_key(*name) && !after.contains_key(*name))
+        .map(|(name, _)| name.to_string())
+        .collect();
     let mut removed_notes: Vec<(Option<String>, String)> = Vec::new();
-    for key in before.keys().filter(|key| !after.contains_key(*key)) {
+    for key in removed_keys {
         let next = table
             .iter()
             .skip_while(|(name, _)| *name != key.as_str())
-            .nth(1)
+            .skip(1)
+            .find(|(name, _)| after.contains_key(*name))
             .map(|(name, _)| name.to_string());
         let mut notes = String::new();
-        if let Some(existing_key) = table.key(key) {
+        if let Some(existing_key) = table.key(&key) {
             collect_decor_comments(&mut notes, existing_key.dotted_decor());
             collect_decor_comments(&mut notes, existing_key.leaf_decor());
         }
-        if let Some(removed) = table.remove(key) {
+        if let Some(removed) = table.remove(&key) {
             collect_item_comments(&mut notes, &removed);
         }
         if !notes.is_empty() {
@@ -821,25 +834,68 @@ fn edit_table(
         if old == Some(new) {
             continue;
         }
+        if let (Some(toml::Value::Table(old_sub)), toml::Value::Table(new_sub)) = (old, new)
+            && let Some(sub) = table.get_mut(key).and_then(Item::as_table_like_mut)
+        {
+            edit_table(sub, old_sub, new_sub)?;
+            continue;
+        }
         let value = match (old, table.get(key).and_then(Item::as_value)) {
             (Some(old), Some(text)) => edit_value(text, old, new)?,
             _ => new.serialize(toml_edit::ser::ValueSerializer::new())?,
         };
         insert_value(table, key, value);
     }
-    for (anchor, notes) in removed_notes {
-        let target = anchor
-            .filter(|name| table.contains_key(name))
-            .or_else(|| table.iter().next().map(|(name, _)| name.to_string()));
-        if let Some(name) = target
-            && let Some(mut key) = table.key_mut(&name)
+    for (anchor, notes) in removed_notes.into_iter().rev() {
+        if let Some(name) = anchor.as_deref()
+            && prepend_entry_prefix(table, name, &notes)
         {
-            let decor = key.leaf_decor_mut();
-            let prefix = decor.prefix().and_then(|p| p.as_str()).unwrap_or("");
-            decor.set_prefix(format!("{notes}{prefix}"));
+            continue;
+        }
+        let names: Vec<_> = table.iter().map(|(name, _)| name.to_string()).collect();
+        for name in names {
+            if prepend_entry_prefix(table, &name, &notes) {
+                break;
+            }
         }
     }
     Ok(())
+}
+
+/// Prepends `prefix` to the rendered leading decor of `table[name]`, dispatching on the item
+/// kind so explicit subtables, implicit/dotted tables, dotted inline tables, arrays of tables
+/// and plain values keep valid TOML and retain comments.
+fn prepend_entry_prefix(table: &mut dyn TableLike, name: &str, prefix: &str) -> bool {
+    if prefix.is_empty() {
+        return true;
+    }
+    let prepend = |decor: &mut toml_edit::Decor| {
+        let existing = decor.prefix().and_then(toml_edit::RawString::as_str).unwrap_or("");
+        decor.set_prefix(format!("{prefix}{existing}"));
+    };
+    match table.get_mut(name) {
+        Some(Item::Table(sub)) if !sub.is_dotted() && !sub.is_implicit() => {
+            prepend(sub.decor_mut());
+            true
+        }
+        Some(Item::Table(sub)) => {
+            let children: Vec<_> = sub.iter().map(|(child, _)| child.to_string()).collect();
+            children.into_iter().any(|child| prepend_entry_prefix(sub, &child, prefix))
+        }
+        Some(Item::ArrayOfTables(tables)) => tables.get_mut(0).is_some_and(|first| {
+            prepend(first.decor_mut());
+            true
+        }),
+        Some(Item::Value(toml_edit::Value::InlineTable(sub))) if sub.is_dotted() => {
+            let children: Vec<_> = sub.iter().map(|(child, _)| child.to_string()).collect();
+            children.into_iter().any(|child| prepend_entry_prefix(sub, &child, prefix))
+        }
+        Some(Item::Value(_)) => table.key_mut(name).is_some_and(|mut key| {
+            prepend(key.leaf_decor_mut());
+            true
+        }),
+        _ => false,
+    }
 }
 
 fn collect_raw_comments(notes: &mut String, text: &str) {
@@ -1095,9 +1151,6 @@ fn remove_value(table: &mut dyn TableLike, key: &str) {
     if let Some(next) = next
         && !prefix.is_empty()
     {
-        let mut key = table.key_mut(&next).unwrap();
-        let suffix = key.leaf_decor().prefix().and_then(|prefix| prefix.as_str()).unwrap_or("");
-        let combined = format!("{prefix}{suffix}");
-        key.leaf_decor_mut().set_prefix(combined);
+        prepend_entry_prefix(table, &next, &prefix);
     }
 }

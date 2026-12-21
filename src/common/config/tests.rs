@@ -3288,6 +3288,107 @@ fn app_rules_removal_reorder_and_transitions_preserve_comments_in_both_spellings
 }
 
 #[test]
+fn resetting_commented_settings_before_subtables_and_rule_tables_preserves_notes() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+
+    // Sibling `remove_value` before explicit `[settings.layout]` and implicit `[settings.layout.gaps.outer]`.
+    for (name, section) in [
+        (
+            "explicit_subtable",
+            "[settings.layout]\nmode = \"bsp\" # layout note\n",
+        ),
+        (
+            "implicit_subtable",
+            "[settings.layout.gaps.outer]\nleft = 8 # gap note\n",
+        ),
+    ] {
+        let input =
+            format!("[settings]\n# disable note\ndefault_disable = false\n{section}[keys]\n");
+        let mut doc = ConfigDocument::parse(&input).unwrap();
+        doc.save(&path).unwrap();
+
+        // Invalid edit leaves document and disk intact before valid retry.
+        assert!(doc.update(|s| s.settings.animation_duration = -1.0).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), input);
+
+        doc.update(|s| s.settings.default_disable = true).unwrap();
+        let saved = doc.to_string();
+        assert!(saved.contains("# disable note\n"), "{name}:\n{saved}");
+        assert!(!saved.contains("[# disable note"), "{name}:\n{saved}");
+        doc.save(&path).unwrap();
+        let mut reloaded = ConfigDocument::read(&path).unwrap();
+        assert!(reloaded.source().unwrap().settings.default_disable);
+        reloaded.update(|_| {}).unwrap();
+        assert_eq!(reloaded.to_string(), saved);
+    }
+
+    // Sibling `remove_value` before `[[virtual_workspaces.app_rules]]` array of tables.
+    let ws_input = "[settings]\nanimate = false # keep\n[keys]\n[virtual_workspaces]\n\
+                    # ws default note\ndefault_workspace = 1\n\
+                    [[virtual_workspaces.app_rules]]\napp_id = \"org.example.Editor\"\n\
+                    floating = true\n";
+    let mut doc = ConfigDocument::parse(ws_input).unwrap();
+    doc.update(|s| s.virtual_workspaces.default_workspace = 0).unwrap();
+    let saved = doc.to_string();
+    assert!(
+        saved.contains("# ws default note\n[[virtual_workspaces.app_rules]]"),
+        "{saved}"
+    );
+    assert!(saved.contains("# keep"), "{saved}");
+    doc.save(&path).unwrap();
+    let reloaded = ConfigDocument::read(&path).unwrap();
+    assert_eq!(
+        reloaded.source().unwrap().virtual_workspaces.default_workspace,
+        0
+    );
+    assert_eq!(reloaded.source().unwrap().virtual_workspaces.app_rules.len(), 1);
+
+    // Invalid rule edits (regex, out-of-range position, non-positive size) roll back cleanly
+    // before a valid retry succeeds on disk.
+    let rule_input = "[settings]\n[keys]\n[virtual_workspaces]\n\
+                      [[virtual_workspaces.app_rules]]\n\
+                      app_id = \"org.example.Editor\"\n\
+                      floating = true\n\
+                      # title note\n\
+                      title_substring = \"Notes\"\n\
+                      [virtual_workspaces.app_rules.position] # pos hdr\n\
+                      x = 0.5 # horiz\n\
+                      y = 0.4 # vert\n";
+    let mut doc = ConfigDocument::parse(rule_input).unwrap();
+    doc.save(&path).unwrap();
+    assert!(
+        doc.update(|s| s.virtual_workspaces.app_rules[0].title_regex = Some("[".into()))
+            .is_err()
+    );
+    assert!(
+        doc.update(|s| s.virtual_workspaces.app_rules[0].position.as_mut().unwrap().x = 1.5)
+            .is_err()
+    );
+    assert_eq!(doc.to_string(), rule_input);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), rule_input);
+    doc.update(|s| {
+        s.virtual_workspaces.app_rules[0].title_substring = None;
+        s.virtual_workspaces.app_rules[0].position.as_mut().unwrap().x = 0.25;
+    })
+    .unwrap();
+    doc.save(&path).unwrap();
+    let reloaded = ConfigDocument::read(&path).unwrap();
+    let saved = reloaded.to_string();
+    for note in ["# title note", "# pos hdr", "# horiz", "# vert"] {
+        assert_eq!(saved.matches(note).count(), 1, "missing {note}:\n{saved}");
+    }
+    assert_eq!(
+        reloaded.source().unwrap().virtual_workspaces.app_rules[0].title_substring,
+        None
+    );
+    assert_eq!(
+        reloaded.source().unwrap().virtual_workspaces.app_rules[0].position,
+        Some(AppRulePosition { x: 0.25, y: 0.4 })
+    );
+}
+
+#[test]
 fn removing_the_only_app_rule_keeps_the_opening_comment_terminated_on_disk() {
     let dir = tempfile::tempdir().unwrap();
     let target = dir.path().join("config.toml");
@@ -3419,5 +3520,531 @@ fn app_rule_edits_round_trip_across_changing_neighbors() {
              [[virtual_workspaces.app_rules]]\napp_id='com.test.Mail' # first\n{second}"
         );
         trace(input, &mut 120426, second.is_empty());
+    }
+}
+
+#[test]
+fn clearing_commented_fields_before_subtables_and_dotted_keys_saves_and_keeps_notes() {
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("config.toml");
+    let link = dir.path().join("link.toml");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+
+    // 1. Clearing commented title_substring (leading or inline) before [position] subtable.
+    for (title_line, expected_note) in [
+        ("title_substring = 'Notes'", None),
+        ("# title note\ntitle_substring = 'Notes'", Some("# title note")),
+        ("title_substring = 'Notes' # title note", Some("# title note")),
+    ] {
+        let input = format!(
+            "[settings]\n[keys]\n[virtual_workspaces]\ndefault_workspace = 1 # anchor\n\
+             [[virtual_workspaces.app_rules]]\napp_id = 'org.example.Editor'\n\
+             floating = true\n{title_line}\n\
+             [virtual_workspaces.app_rules.position] # pos hdr\nx = 0.2 # horiz\ny = 0.4 # vert\n"
+        );
+        std::fs::write(&target, &input).unwrap();
+        let mut doc = ConfigDocument::read(&link).unwrap();
+        let mut expected = doc.source().unwrap();
+        expected.virtual_workspaces.app_rules[0].title_substring = None;
+        assert!(
+            AppWorkspaceRule::validate_list(&expected.virtual_workspaces.app_rules, Some(3))
+                .is_empty()
+        );
+        doc.update(|s| s.virtual_workspaces.app_rules[0].title_substring = None)
+            .unwrap();
+
+        // Failed write leaves symlink target unchanged; retry succeeds.
+        assert!(doc.save(&target.join("child")).is_err());
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), input);
+        doc.save(&link).unwrap();
+        assert!(link.is_symlink());
+        let saved = std::fs::read_to_string(&target).unwrap();
+        let mut reloaded = ConfigDocument::read(&link).unwrap();
+        assert!(reloaded.source().unwrap() == expected, "{saved}");
+        for note in ["# anchor", "# pos hdr", "# horiz", "# vert"] {
+            assert_eq!(saved.matches(note).count(), 1, "missing {note}:\n{saved}");
+        }
+        if let Some(note) = expected_note {
+            assert_eq!(saved.matches(note).count(), 1, "missing {note}:\n{saved}");
+            assert!(
+                saved.find(note).unwrap()
+                    < saved.find("[virtual_workspaces.app_rules.position]").unwrap(),
+                "{saved}"
+            );
+        }
+        reloaded.update(|_| {}).unwrap();
+        assert_eq!(reloaded.to_string(), saved);
+    }
+
+    // 2. Clearing commented workspace before [size] subtable, and commented size before [position].
+    for (label, input, edit, expected_notes, header) in [
+        (
+            "workspace_before_size",
+            "[settings]\n[keys]\n[virtual_workspaces]\ndefault_workspace = 1 # anchor\n\
+             [[virtual_workspaces.app_rules]]\napp_id = 'org.example.Editor'\n\
+             # workspace note\nworkspace = 1\n\
+             [virtual_workspaces.app_rules.size] # size hdr\nw = 800\nh = 600\n",
+            (|r: &mut AppWorkspaceRule| r.workspace = None) as fn(&mut AppWorkspaceRule),
+            &["# anchor", "# workspace note", "# size hdr"][..],
+            "[virtual_workspaces.app_rules.size]",
+        ),
+        (
+            "size_before_position",
+            "[settings]\n[keys]\n[virtual_workspaces]\ndefault_workspace = 1 # anchor\n\
+             [[virtual_workspaces.app_rules]]\napp_id = 'org.example.Editor'\nfloating = true\n\
+             # size note\nsize = { w = 800, h = 600 }\n\
+             [virtual_workspaces.app_rules.position] # pos hdr\nx = 0.2\ny = 0.4\n",
+            (|r: &mut AppWorkspaceRule| r.size = None) as fn(&mut AppWorkspaceRule),
+            &["# anchor", "# size note", "# pos hdr"][..],
+            "[virtual_workspaces.app_rules.position]",
+        ),
+        (
+            "two_fields_before_position_keep_order",
+            "[settings]\n[keys]\n[virtual_workspaces]\ndefault_workspace = 1 # anchor\n\
+             [[virtual_workspaces.app_rules]]\napp_id = 'org.example.Editor'\nfloating = true\n\
+             # title note\ntitle_substring = 'Notes'\n# workspace note\nworkspace = 1\n\
+             [virtual_workspaces.app_rules.position] # pos hdr\nx = 0.2\ny = 0.4\n",
+            (|r: &mut AppWorkspaceRule| {
+                r.title_substring = None;
+                r.workspace = None;
+            }) as fn(&mut AppWorkspaceRule),
+            &["# anchor", "# title note", "# workspace note", "# pos hdr"][..],
+            "[virtual_workspaces.app_rules.position]",
+        ),
+    ] {
+        let mut doc = ConfigDocument::parse(input).unwrap();
+        let mut expected = doc.source().unwrap();
+        edit(&mut expected.virtual_workspaces.app_rules[0]);
+        assert!(
+            AppWorkspaceRule::validate_list(&expected.virtual_workspaces.app_rules, Some(3))
+                .is_empty()
+        );
+        doc.update(|s| edit(&mut s.virtual_workspaces.app_rules[0])).unwrap();
+        doc.save(&target).unwrap();
+        let mut reloaded = ConfigDocument::read(&target).unwrap();
+        let saved = reloaded.to_string();
+        assert!(reloaded.source().unwrap() == expected, "{label}:\n{saved}");
+        assert!(saved.contains(header), "{label}:\n{saved}");
+        for note in expected_notes {
+            assert_eq!(
+                saved.matches(note).count(),
+                1,
+                "{label} missing {note}:\n{saved}"
+            );
+        }
+        if label == "two_fields_before_position_keep_order" {
+            assert!(
+                saved.find("# title note").unwrap() < saved.find("# workspace note").unwrap()
+                    && saved.find("# workspace note").unwrap() < saved.find(header).unwrap(),
+                "{saved}"
+            );
+        }
+        reloaded.update(|_| {}).unwrap();
+        assert_eq!(reloaded.to_string(), saved);
+    }
+
+    // 3. Clearing or replacing a commented field before dotted position.x/y in both spellings.
+    for (label, input) in [
+        (
+            "table_dotted_position",
+            "[settings]\n[keys]\n[virtual_workspaces]\ndefault_workspace = 1 # anchor\n\
+             [[virtual_workspaces.app_rules]]\nfloating = true\n\
+             # app note\napp_id = 'org.example.Editor'\n\
+             position.x = 0.2 # horiz\nposition.y = 0.4 # vert\n",
+        ),
+        (
+            "inline_dotted_position",
+            "[settings]\n[keys]\n[virtual_workspaces]\ndefault_workspace = 1 # anchor\n\
+             app_rules = [\n  {\n    floating = true,\n    # app note\n    \
+             app_id = 'org.example.Editor',\n    position.x = 0.2, # horiz\n    \
+             position.y = 0.4, # vert\n  }\n]\n",
+        ),
+    ] {
+        let mut doc = ConfigDocument::parse(input).unwrap();
+        let mut expected = doc.source().unwrap();
+        expected.virtual_workspaces.app_rules[0].app_id = None;
+        expected.virtual_workspaces.app_rules[0].app_name = Some("Editor".into());
+        assert!(
+            AppWorkspaceRule::validate_list(&expected.virtual_workspaces.app_rules, Some(3))
+                .is_empty()
+        );
+        doc.update(|s| {
+            s.virtual_workspaces.app_rules[0].app_id = None;
+            s.virtual_workspaces.app_rules[0].app_name = Some("Editor".into());
+        })
+        .unwrap();
+        doc.save(&target).unwrap();
+        let mut reloaded = ConfigDocument::read(&target).unwrap();
+        let saved = reloaded.to_string();
+        assert!(reloaded.source().unwrap() == expected, "{label}:\n{saved}");
+        for note in ["# anchor", "# app note", "# horiz", "# vert"] {
+            assert_eq!(
+                saved.matches(note).count(),
+                1,
+                "{label} missing {note}:\n{saved}"
+            );
+        }
+        assert!(saved.contains("position.x = 0.2"), "{label}:\n{saved}");
+        reloaded.update(|_| {}).unwrap();
+        assert_eq!(reloaded.to_string(), saved);
+    }
+}
+
+#[test]
+fn nested_and_dotted_position_and_size_edits_keep_untouched_notes_and_syntax() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+
+    // Position edits across subtable, dotted keys, inline table and inline-array dotted table.
+    for (label, input, must_keep) in [
+        (
+            "position_subtable",
+            "[settings]\n[keys]\n[virtual_workspaces]\ndefault_workspace = 1 # anchor\n\
+             [[virtual_workspaces.app_rules]] # rule\napp_id = 'org.example.Editor'\n\
+             floating = true\n# pos section\n[virtual_workspaces.app_rules.position] # pos hdr\n\
+             # x lead\nx = 0.5 # horizontal\n# y lead\ny = 0.4 # vertical\n",
+            &[
+                "[virtual_workspaces.app_rules.position] # pos hdr",
+                "# pos section",
+                "# x lead",
+                "# horizontal",
+                "# y lead",
+                "# vertical",
+                "# anchor",
+            ][..],
+        ),
+        (
+            "position_dotted",
+            "[settings]\n[keys]\n[virtual_workspaces]\ndefault_workspace = 1 # anchor\n\
+             [[virtual_workspaces.app_rules]] # rule\napp_id = 'org.example.Editor'\n\
+             floating = true\n# x lead\nposition.x = 0.5 # horizontal\n\
+             # y lead\nposition.y = 0.4 # vertical\n",
+            &[
+                "position.x = 0.25 # horizontal",
+                "position.y = 0.4 # vertical",
+                "# x lead",
+                "# y lead",
+                "# anchor",
+            ][..],
+        ),
+        (
+            "position_inline_in_table",
+            "[settings]\n[keys]\n[virtual_workspaces]\ndefault_workspace = 1 # anchor\n\
+             [[virtual_workspaces.app_rules]] # rule\napp_id = 'org.example.Editor'\n\
+             floating = true\nposition = {\n  x = 0.5, # horizontal\n  y = 0.4 # vertical\n}\n",
+            &["# horizontal", "# vertical", "# anchor"][..],
+        ),
+        (
+            "position_dotted_in_inline_array",
+            "[settings]\n[keys]\n[virtual_workspaces]\ndefault_workspace = 1 # anchor\n\
+             app_rules = [\n  {\n    app_id = 'org.example.Editor',\n    floating = true,\n    \
+             # x lead\n    position.x = 0.5, # horizontal\n    \
+             # y lead\n    position.y = 0.4,\n  } # rule\n]\n",
+            &[
+                "position.x = 0.25",
+                "position.y = 0.4",
+                "# x lead",
+                "# horizontal",
+                "# y lead",
+                "# rule",
+                "# anchor",
+            ][..],
+        ),
+    ] {
+        let mut doc = ConfigDocument::parse(input).unwrap();
+        let mut expected = doc.source().unwrap();
+        expected.virtual_workspaces.app_rules[0].position.as_mut().unwrap().x = 0.25;
+        assert!(
+            AppWorkspaceRule::validate_list(&expected.virtual_workspaces.app_rules, Some(3))
+                .is_empty()
+        );
+        doc.update(|s| s.virtual_workspaces.app_rules[0].position.as_mut().unwrap().x = 0.25)
+            .unwrap();
+        doc.save(&path).unwrap();
+        let mut reloaded = ConfigDocument::read(&path).unwrap();
+        let saved = reloaded.to_string();
+        assert!(reloaded.source().unwrap() == expected, "{label}:\n{saved}");
+        for token in must_keep {
+            assert!(saved.contains(token), "{label} missing {token:?}:\n{saved}");
+        }
+        // Repeat edit on the reloaded document keeps every note.
+        reloaded
+            .update(|s| s.virtual_workspaces.app_rules[0].position.as_mut().unwrap().y = 0.75)
+            .unwrap();
+        reloaded.save(&path).unwrap();
+        let second = ConfigDocument::read(&path).unwrap();
+        assert_eq!(
+            second.source().unwrap().virtual_workspaces.app_rules[0].position.unwrap().y,
+            0.75
+        );
+        for note in ["# anchor", "# horizontal", "# vertical"] {
+            if input.contains(note) {
+                assert_eq!(second.to_string().matches(note).count(), 1, "{label}:\n{second}");
+            }
+        }
+    }
+
+    // Size edits (modify w, clear w keeping h) across explicit subtable and dotted keys.
+    let edited_size =
+        toml::from_str::<AppWorkspaceRule>("size = { w = 900, h = 600 }").unwrap().size;
+    let height_only = toml::from_str::<AppWorkspaceRule>("size = { h = 600 }").unwrap().size;
+    for (label, input, header_token) in [
+        (
+            "size_subtable",
+            "[settings]\n[keys]\n[virtual_workspaces]\ndefault_workspace = 1 # anchor\n\
+             [[virtual_workspaces.app_rules]]\napp_id = 'org.example.Editor'\nfloating = true\n\
+             # size section\n[virtual_workspaces.app_rules.size] # size hdr\n\
+             # w note\nw = 800 # wide\n# h note\nh = 600 # high\n",
+            "[virtual_workspaces.app_rules.size] # size hdr",
+        ),
+        (
+            "size_dotted",
+            "[settings]\n[keys]\n[virtual_workspaces]\ndefault_workspace = 1 # anchor\n\
+             [[virtual_workspaces.app_rules]]\napp_id = 'org.example.Editor'\nfloating = true\n\
+             # w note\nsize.w = 800 # wide\n# h note\nsize.h = 600 # high\n",
+            "size.h = 600 # high",
+        ),
+    ] {
+        let mut doc = ConfigDocument::parse(input).unwrap();
+        doc.update(|s| s.virtual_workspaces.app_rules[0].size = edited_size).unwrap();
+        doc.save(&path).unwrap();
+        let mut reloaded = ConfigDocument::read(&path).unwrap();
+        let saved = reloaded.to_string();
+        assert_eq!(
+            reloaded.source().unwrap().virtual_workspaces.app_rules[0].size,
+            edited_size
+        );
+        assert!(saved.contains(header_token), "{label}:\n{saved}");
+        for note in ["# anchor", "# w note", "# wide", "# h note", "# high"] {
+            assert_eq!(
+                saved.matches(note).count(),
+                1,
+                "{label} missing {note}:\n{saved}"
+            );
+        }
+        // Clearing w retains its notes and untouched h.
+        reloaded
+            .update(|s| s.virtual_workspaces.app_rules[0].size = height_only)
+            .unwrap();
+        reloaded.save(&path).unwrap();
+        let after_clear = ConfigDocument::read(&path).unwrap();
+        let cleared = after_clear.to_string();
+        assert_eq!(
+            after_clear.source().unwrap().virtual_workspaces.app_rules[0].size,
+            height_only
+        );
+        for note in ["# anchor", "# w note", "# wide", "# h note", "# high"] {
+            assert_eq!(
+                cleared.matches(note).count(),
+                1,
+                "{label} after clear missing {note}:\n{cleared}"
+            );
+        }
+    }
+}
+
+#[test]
+fn moving_rules_with_continued_pre_comma_notes_preserves_ownership_and_seeded_combinations() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("owner.toml");
+
+    // Repeated move to last, back to first, then delete Mail across comma, reload, newline,
+    // continuation and closing-comment variants.
+    for nl in ["\n", "\r\n"] {
+        for comma in ["", ","] {
+            for reload in [false, true] {
+                for (mail_suffix, has_same_line, has_after) in [
+                    (" # mail\n  # mail continued\n  ,", true, false),
+                    ("\n  # mail continued\n  ,", false, false),
+                    (" # mail\n  # mail continued\n  , # after mail\n ", true, true),
+                ] {
+                    for closing in ["\n  # end\n]", "]"] {
+                        let input = format!(
+                            "[settings]\n[keys]\n[virtual_workspaces]\n\
+                             default_workspace = 1 # anchor\n\
+                             app_rules = [ # open\n  \
+                             {{app_id='com.example.Mail'}}{mail_suffix} \
+                             {{app_id='com.example.Editor'}}{comma}{closing} # outer\n"
+                        )
+                        .replace('\n', nl);
+                        let mut doc = ConfigDocument::parse(&input).unwrap();
+                        let original = doc.source().unwrap();
+                        for step in 0..3 {
+                            doc.update(|s| {
+                                let rules = &mut s.virtual_workspaces.app_rules;
+                                let moved = rules.remove(0);
+                                if step < 2 {
+                                    rules.insert(1, moved);
+                                }
+                            })
+                            .unwrap();
+                            doc.save(&path).unwrap();
+                            let disk = ConfigDocument::read(&path).unwrap();
+                            assert!(disk.source().unwrap() == doc.source().unwrap());
+                            if reload {
+                                doc = disk;
+                            }
+                            let text = doc.to_string();
+                            let mut noop = ConfigDocument::parse(&text).unwrap();
+                            noop.update(|_| {}).unwrap();
+                            assert_eq!(noop.to_string(), text);
+
+                            assert_eq!(text.matches("# open").count(), 1, "{text}");
+                            assert_eq!(text.matches("# outer").count(), 1, "{text}");
+                            assert_eq!(text.matches("# anchor").count(), 1, "{text}");
+                            if closing.contains("# end") {
+                                assert_eq!(text.matches("# end").count(), 1, "{text}");
+                                let end_at = text.find("# end").unwrap();
+                                assert!(!text[end_at..].contains("app_id"), "{text}");
+                            }
+                            if step == 1 {
+                                assert!(doc.source().unwrap() == original);
+                                let editor_at = text.find("com.example.Editor").unwrap();
+                                let mail_at = text.find("com.example.Mail").unwrap();
+                                assert!(mail_at < editor_at, "{text}");
+                                let cont_at = text.find("# mail continued").unwrap();
+                                assert!(mail_at < cont_at && cont_at < editor_at, "{text}");
+                                if has_same_line {
+                                    let same_at = text
+                                        .find("# mail\n")
+                                        .or_else(|| text.find("# mail\r\n"))
+                                        .unwrap();
+                                    assert!(mail_at < same_at && same_at < cont_at, "{text}");
+                                }
+                                if has_after {
+                                    let after_at = text.find("# after mail").unwrap();
+                                    assert!(cont_at < after_at && after_at < editor_at, "{text}");
+                                }
+                            }
+                            if step == 2 {
+                                assert!(!text.contains("# mail continued"), "{text}");
+                                assert!(!text.contains("# after mail"), "{text}");
+                                assert!(!text.contains("# mail"), "{text}");
+                                assert!(text.contains("com.example.Editor"), "{text}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Seeded randomized combinations across inline continued-pre-comma lists and table arrays
+    // with explicit subtables and dotted position/size fields.
+    let pos_a = toml::from_str::<AppWorkspaceRule>("position = { x = 0.25, y = 0.4 }")
+        .unwrap()
+        .position;
+    let pos_b = toml::from_str::<AppWorkspaceRule>("position = { x = 0.75, y = 0.6 }")
+        .unwrap()
+        .position;
+    let size_a = toml::from_str::<AppWorkspaceRule>("size = { w = 800, h = 600 }").unwrap().size;
+    let size_b = toml::from_str::<AppWorkspaceRule>("size = { w = 960, h = 600 }").unwrap().size;
+    let mut seed = 20261221u64;
+    for (label, input, keep_end) in [
+        (
+            "seeded_inline_continued_and_nested",
+            "[settings]\n[keys]\n[virtual_workspaces]\ndefault_workspace = 1 # anchor\n\
+             app_rules = [ # open\n  \
+             { app_id = 'com.ex.Mail', floating = true, title_substring = 'Inbox', \
+             position.x = 0.2, position.y = 0.4 } # mail\n  # mail continued\n  , \
+             { app_id = 'com.ex.Editor', manage = false }\n  # end\n] # outer\n",
+            true,
+        ),
+        (
+            "seeded_table_subtable_and_dotted",
+            "[settings]\n[virtual_workspaces]\ndefault_workspace = 1 # anchor\n\
+             [[virtual_workspaces.app_rules]]\napp_id = 'com.ex.Mail'\nfloating = true\n\
+             # title note\ntitle_substring = 'Inbox'\n\
+             [virtual_workspaces.app_rules.position] # pos hdr\nx = 0.2 # horiz\ny = 0.4 # vert\n\n\
+             [keys]\n\"Alt + H\" = \"close_window\" # keys note\n\n\
+             [[virtual_workspaces.app_rules]]\napp_id = 'com.ex.Editor'\nfloating = true\n\
+             # w note\nsize.w = 800 # wide\n# h note\nsize.h = 600 # high\n",
+            false,
+        ),
+    ] {
+        let mut doc = ConfigDocument::parse(input).unwrap();
+        let mut expected = doc.source().unwrap();
+        for step in 0..48usize {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let rules = &mut expected.virtual_workspaces.app_rules;
+            let idx = step % rules.len().max(1);
+            let act = (seed >> 32) % 7;
+            match act {
+                _ if rules.is_empty() || act == 0 => rules.insert(idx, AppWorkspaceRule {
+                    app_id: Some(format!("com.gen.App{step}")),
+                    floating: Some(step % 2 == 0),
+                    position: (step % 2 == 0).then_some(pos_a.unwrap()),
+                    size: (step % 3 == 0).then_some(size_a.unwrap()),
+                    ..Default::default()
+                }),
+                1 => {
+                    rules.remove(idx);
+                }
+                2 => rules.rotate_left(idx),
+                3 => {
+                    rules[idx].title_substring = if rules[idx].title_substring.is_some() {
+                        None
+                    } else {
+                        Some(format!("Title{step}"))
+                    };
+                }
+                4 => {
+                    if rules[idx].manage != Some(false) && rules[idx].floating == Some(true) {
+                        rules[idx].position = if step % 2 == 0 { pos_a } else { pos_b };
+                    }
+                }
+                5 => {
+                    if rules[idx].manage != Some(false) {
+                        rules[idx].size = if step % 2 == 0 { size_b } else { size_a };
+                    }
+                }
+                _ => {
+                    if rules[idx].manage != Some(false) {
+                        let next = !rules[idx].floating.unwrap_or(false);
+                        rules[idx].floating = Some(next);
+                        if !next {
+                            rules[idx].position = None;
+                        }
+                    }
+                }
+            }
+            assert!(
+                AppWorkspaceRule::validate_list(rules, Some(3)).is_empty(),
+                "{label} step {step} generated invalid rules"
+            );
+            doc.update(|s| s.virtual_workspaces.app_rules.clone_from(rules))
+                .unwrap_or_else(|e| panic!("{label} step {step} update failed: {e}"));
+            doc.save(&path).unwrap();
+            let disk = ConfigDocument::read(&path).unwrap();
+            let text = disk.to_string();
+            assert!(
+                disk.source().unwrap() == expected,
+                "{label} step {step}:\n{text}"
+            );
+            assert!(
+                text.contains("default_workspace = 1 # anchor"),
+                "{label} step {step}:\n{text}"
+            );
+            if keep_end {
+                assert_eq!(text.matches("# open").count(), 1, "{text}");
+                assert_eq!(text.matches("# end").count(), 1, "{text}");
+                assert_eq!(text.matches("# outer").count(), 1, "{text}");
+                let has_mail = expected
+                    .virtual_workspaces
+                    .app_rules
+                    .iter()
+                    .any(|r| r.app_id.as_deref() == Some("com.ex.Mail"));
+                assert_eq!(
+                    text.matches("# mail continued").count(),
+                    usize::from(has_mail),
+                    "{label} step {step}:\n{text}"
+                );
+            } else {
+                assert_eq!(text.matches("# keys note").count(), 1, "{text}");
+            }
+            if step % 2 == 1 {
+                doc = disk;
+            }
+        }
     }
 }
