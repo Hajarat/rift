@@ -1137,7 +1137,10 @@ impl DisplayOverview {
                 .zip(&frames)
                 .map(|(window, frame)| self.picture_size(window, *frame))
                 .collect();
-            let places = preview_grid::previews(band, display, &sizes);
+            let mut places = preview_grid::previews(band, display, &sizes);
+            if ws.floating {
+                preview_grid::align_floating_pair(&mut places);
+            }
             for ((data, desktop), world) in shown.into_iter().zip(frames).zip(places) {
                 if let Some(i) = old.iter().position(|w| w.data.id == data.id) {
                     let mut w = old.remove(i);

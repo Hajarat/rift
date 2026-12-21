@@ -66,6 +66,19 @@ pub(super) fn previews(band: CGRect, display: CGSize, windows: &[CGSize]) -> Vec
         .collect()
 }
 
+/// Two floating pictures share a central gutter. Align each to its own side of it, so
+/// resizing either picture leaves the other exactly where it was.
+pub(super) fn align_floating_pair(frames: &mut [CGRect]) {
+    let [left, right] = frames else { return };
+    let width = right.mid().x - left.mid().x;
+    if width <= 0. || (left.mid().y - right.mid().y).abs() > 1e-6 {
+        return;
+    }
+    let middle = (left.mid().x + right.mid().x) / 2.;
+    left.origin.x = middle - width * CELL_PADDING - left.size.width;
+    right.origin.x = middle + width * CELL_PADDING;
+}
+
 /// What an empty workspace shows: the outline of one whole display.
 pub(super) fn placeholder(band: CGRect, display: CGSize) -> CGRect {
     previews(band, display, &[display]).pop().unwrap_or(band)
@@ -207,6 +220,47 @@ mod tests {
                         assert!(frames[..i].iter().all(|other| !overlaps(*other, *frame)));
                     }
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn floating_pairs_keep_a_fixed_gap_and_an_independent_place_on_each_side() {
+        let wide = CGSize::new(1920., 1080.);
+        for display in [wide, LAPTOP, PORTRAIT] {
+            let band = bands(3, display, display).frames[2];
+            let pair = |a, b| {
+                let mut frames = previews(band, display, &[a, b]);
+                let sizes = [frames[0].size, frames[1].size];
+                align_floating_pair(&mut frames);
+                assert_eq!([frames[0].size, frames[1].size], sizes);
+                assert!(frames.iter().all(|&f| inside(band, f)));
+                assert!(frames[0].max().x < frames[1].min().x);
+                frames
+            };
+            let a = CGSize::new(900., 600.);
+            let b = CGSize::new(668., 588.);
+            let frames = pair(a, b);
+            let full = pair(display, display);
+            let gap = |p: &[CGRect]| p[1].min().x - p[0].max().x;
+            assert!((gap(&frames) - gap(&full)).abs() < 1e-6);
+            if display == wide {
+                let fit = (wide.height - END_MARGINS - 3. * HEADER) / (3. * wide.height);
+                assert!((gap(&frames) * fit - 37.36).abs() < 0.01);
+            }
+            assert!((frames[0].max().x + frames[1].min().x - 2. * band.mid().x).abs() < 1e-6);
+            assert_eq!(pair(a, PORTRAIT)[0], frames[0]);
+            assert_eq!(pair(wide, b)[1], frames[1]);
+            let mut stacked = [frames[0], frames[0]];
+            stacked[1].origin.y += band.size.height;
+            let before = stacked;
+            align_floating_pair(&mut stacked);
+            assert_eq!(stacked, before);
+            for count in [0, 1, 3, 6, 12] {
+                let mut others = previews(band, display, &vec![b; count]);
+                let before = others.clone();
+                align_floating_pair(&mut others);
+                assert_eq!(others, before);
             }
         }
     }
