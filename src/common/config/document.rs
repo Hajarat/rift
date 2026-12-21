@@ -282,32 +282,31 @@ fn patch(
                 continue;
             }
         }
-        // App rules written as an array of tables stay so when rules are only edited in place or
-        // added, each table keeping its comments.
+        // App rules keep their comments, formatting and spelling across edits, insertions,
+        // removals and reorders in both inline arrays and arrays of tables.
         if key == "app_rules"
-            && let Some(tables) = table.get_mut(actual).and_then(Item::as_array_of_tables_mut)
-            && let (Some(olds), Some(news)) =
-                (before.get(key).and_then(toml::Value::as_array), new.as_array())
-            && let Some(sources) = edited_or_added(olds, news)
-            && tables.len() == olds.len()
+            && let Some(news) = new.as_array()
         {
-            let mut texts: Vec<_> = std::mem::take(tables).into_iter().map(Some).collect();
-            for (source, new) in sources {
-                match source.and_then(|old| Some((olds[old].as_table()?, texts[old].take()?))) {
-                    Some((old, mut text)) => {
-                        edit_table(&mut text, old, new)?;
-                        tables.push(text);
-                    }
-                    None => {
-                        let rule = toml::Value::Table(new.clone());
-                        let value = rule.serialize(toml_edit::ser::ValueSerializer::new())?;
-                        let toml_edit::Value::InlineTable(rule) = value else {
-                            anyhow::bail!("An app rule is not a table");
-                        };
-                        tables.push(rule.into_table());
-                    }
-                }
+            if let Some(tables) = table.get_mut(actual).and_then(Item::as_array_of_tables_mut)
+                && let Some(olds) = before.get(key).and_then(toml::Value::as_array)
+                && tables.len() == olds.len()
+            {
+                patch_app_rules_tables(tables, olds, news)?;
+                continue;
             }
+            let olds = before
+                .get(key)
+                .and_then(toml::Value::as_array)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let old_array = table.get(actual).and_then(Item::as_array);
+            let mut value = toml_edit::Value::Array(patch_app_rules_array(old_array, olds, news)?);
+            if let Some(old) = table.get(actual).and_then(Item::as_value) {
+                *value.decor_mut() = old.decor().clone();
+            } else {
+                value.decor_mut().set_prefix(" ");
+            }
+            insert_value(table, actual, value);
             continue;
         }
         let mut value = new.serialize(toml_edit::ser::ValueSerializer::new())?;
@@ -347,11 +346,6 @@ fn patch(
                 _ => Vec::new(),
             };
             let mut used = vec![false; old_values.map_or(0, Vec::len)];
-            // An app rule edited in its place keeps its text, comments included, unless it
-            // still stands unchanged elsewhere.
-            let edits = (key == "app_rules")
-                .then(|| old_values.and_then(|olds| edited_or_added(olds, new_values)))
-                .flatten();
             for (index, element) in array.iter_mut().enumerate() {
                 let source = if key == "workspace_rules" {
                     matched.get(index).copied().flatten()
@@ -410,27 +404,12 @@ fn patch(
                         written,
                     )?;
                     *element = toml_edit::Value::InlineTable(updated);
-                } else if let Some(&(Some(old_index), _)) =
-                    edits.as_ref().and_then(|e| e.get(index))
-                    && let Some(text) = old_array.and_then(|array| array.get(old_index))
-                    && let Some(old) = old_values.and_then(|values| values.get(old_index))
-                {
-                    *element = edit_value(text, old, &new_values[index])?;
-                } else if matches!(
-                    key.as_str(),
-                    "workspace_names" | "app_rules" | "workspace_rules"
-                ) {
+                } else if matches!(key.as_str(), "workspace_names" | "workspace_rules") {
                     element.decor_mut().set_prefix("\n\t");
                 }
             }
-            if matches!(key.as_str(), "workspace_names" | "app_rules" | "workspace_rules")
-                && !array.is_empty()
-            {
-                if key == "app_rules"
-                    && let (Some(old), Some(edits)) = (old_array, edits)
-                {
-                    keep_rule_comments(array, old, edits.iter().map(|(index, _)| index.is_none()));
-                } else if let Some(old) =
+            if matches!(key.as_str(), "workspace_names" | "workspace_rules") && !array.is_empty() {
+                if let Some(old) =
                     old_array.filter(|old| !old.is_empty() && key == "workspace_rules")
                 {
                     array.set_trailing(old.trailing().clone());
@@ -500,111 +479,463 @@ fn edit_value(
     Ok(edited)
 }
 
-/// toml_edit stores a comment after a comma on the *next* element (or closing bracket).
-/// Split that first line from the following rule's leading comments at each insertion.
-fn keep_rule_comments(
-    array: &mut toml_edit::Array,
-    old: &toml_edit::Array,
-    added: impl Iterator<Item = bool>,
-) {
-    array.set_trailing_comma(old.trailing_comma());
-    array.set_trailing(old.trailing().clone());
-    let mut first = None;
-    for (index, inserted) in added.chain([false]).enumerate() {
-        if inserted {
-            first.get_or_insert(index);
-            continue;
+/// Patches `[[virtual_workspaces.app_rules]]` in place across edits, insertions, removals and
+/// reorders, keeping each surviving table's comments and preserving monotonic section positions.
+fn patch_app_rules_tables(
+    tables: &mut toml_edit::ArrayOfTables,
+    olds: &[toml::Value],
+    news: &[toml::Value],
+) -> anyhow::Result<()> {
+    if news.is_empty() {
+        tables.clear();
+        return Ok(());
+    }
+    let Some(new_tables): Option<Vec<_>> = news.iter().map(toml::Value::as_table).collect() else {
+        anyhow::bail!("An app rule is not a table");
+    };
+    let sources = pair_app_rules(olds, news);
+    let orig_positions: Vec<_> = tables.iter().map(Table::position).collect();
+    let mut texts: Vec<_> = std::mem::take(tables).into_iter().map(Some).collect();
+    let mut prev_old = None;
+    let mut reordered = false;
+    for old_idx in sources.iter().flatten().copied() {
+        if prev_old.is_some_and(|prev| old_idx < prev) {
+            reordered = true;
+            break;
         }
-        let Some(start) = first.take() else { continue };
-        let prefix = |v: &toml_edit::Value| {
-            v.decor().prefix().and_then(|p| p.as_str()).unwrap_or("").to_string()
-        };
-        let text = if let Some(next) = array.get(index) {
-            prefix(next)
-        } else if !old.trailing_comma()
-            && let Some(last) = start.checked_sub(1).and_then(|i| array.get_mut(i))
-        {
-            // With no final comma the same comment belongs to the old last value.
-            let decor = last.decor_mut();
-            let suffix = decor.suffix().and_then(|s| s.as_str()).unwrap_or("").to_string();
-            let (line, rest) = suffix.split_once('\n').unwrap_or((&suffix, ""));
-            if line.contains('#') {
-                decor.set_suffix(format!("{line}\n"));
-            } else {
-                decor.set_suffix("");
+        prev_old = Some(old_idx);
+    }
+    let mut built: Vec<(Option<usize>, Table)> = Vec::with_capacity(news.len());
+    for (source, new_rule) in sources.into_iter().zip(new_tables) {
+        match source.and_then(|old| Some((olds[old].as_table()?, texts[old].take()?))) {
+            Some((old, mut text)) => {
+                edit_table(&mut text, old, new_rule)?;
+                built.push((source, text));
             }
-            format!("\n{rest}")
-        } else {
-            old.trailing().as_str().unwrap_or("").to_string()
-        };
-        let (line, rest) = text.split_once('\n').unwrap_or((&text, ""));
-        if line.contains('#')
-            && let Some(new) = array.get_mut(start)
-        {
-            new.decor_mut().set_prefix(format!("{line}\n\t"));
+            None => {
+                let rule = toml::Value::Table(new_rule.clone());
+                let value = rule.serialize(toml_edit::ser::ValueSerializer::new())?;
+                let toml_edit::Value::InlineTable(rule) = value else {
+                    anyhow::bail!("An app rule is not a table");
+                };
+                built.push((None, rule.into_table()));
+            }
         }
-        if let Some(next) = array.get_mut(index) {
-            if line.contains('#') {
-                next.decor_mut().set_prefix(format!("\n{rest}"));
+    }
+    if reordered {
+        let last_pos = orig_positions.iter().rev().flatten().copied().next();
+        for (idx, (_, tbl)) in built.iter_mut().enumerate() {
+            if let Some(pos) = orig_positions.get(idx).copied().flatten().or(last_pos) {
+                set_table_tree_position(tbl, pos);
             }
-        } else {
-            array.set_trailing(format!("\n{rest}"));
+        }
+    } else {
+        let mut next_pos: Option<isize> = None;
+        for (source, tbl) in built.iter_mut().rev() {
+            if source.is_some() {
+                next_pos = tbl.position();
+                if let Some(pos) = next_pos {
+                    set_table_tree_position(tbl, pos);
+                }
+            } else if let Some(pos) = next_pos {
+                set_table_tree_position(tbl, pos);
+            }
+        }
+        let mut prev_pos: Option<isize> = None;
+        for (_, tbl) in &mut built {
+            if let Some(pos) = tbl.position() {
+                prev_pos = Some(pos);
+            } else if let Some(pos) = prev_pos {
+                set_table_tree_position(tbl, pos);
+            }
+        }
+    }
+    for (_, tbl) in built {
+        tables.push(tbl);
+    }
+    Ok(())
+}
+
+/// Keeps nested subtables (e.g. `[virtual_workspaces.app_rules.position]`) attached to their
+/// owning table when tables are reordered or shifted across interleaved sections.
+fn set_table_tree_position(table: &mut Table, pos: isize) {
+    table.set_position(pos);
+    for (_, item) in table.iter_mut() {
+        match item {
+            Item::Table(sub) => set_table_tree_position(sub, pos),
+            Item::ArrayOfTables(subs) => {
+                for sub in subs.iter_mut() {
+                    set_table_tree_position(sub, pos);
+                }
+            }
+            _ => {}
         }
     }
 }
 
-/// `news` as `olds` edited in place, with rules added among them: for each new rule, the old one
-/// in its place, if any. The old rules keep their order, as many as can stay unchanged do, and an
-/// edited rule pairs with the new rule that shares most of its parts. None where a rule went, or
-/// where one changed but still stands elsewhere (it moved).
-fn edited_or_added<'a>(
+/// Patches an inline `app_rules = [ ... ]` array by decomposing `toml_edit`'s boundary trivia into
+/// opening, per-element (leading / pre-comma / post-comma), and closing slots before reassembly.
+fn patch_app_rules_array(
+    old_array: Option<&toml_edit::Array>,
     olds: &[toml::Value],
-    news: &'a [toml::Value],
-) -> Option<Vec<(Option<usize>, &'a toml::map::Map<String, toml::Value>)>> {
-    let tables: Vec<_> = news.iter().map(toml::Value::as_table).collect::<Option<_>>()?;
-    if news.len() < olds.len() {
-        return None;
-    }
-    let likeness = |old: &toml::Value, new: &toml::Value| {
-        let shared = old.as_table().map_or(0, |old| {
-            old.iter().filter(|(key, value)| new.get(key.as_str()) == Some(value)).count()
-        });
-        (usize::from(old == new), shared)
+    news: &[toml::Value],
+) -> anyhow::Result<toml_edit::Array> {
+    let mut trivia = match old_array {
+        Some(old) => InlineArrayTrivia::from_array(old),
+        None => InlineArrayTrivia::empty(),
     };
-    let sum = |(a, b): (usize, usize), (c, d): (usize, usize)| (a + c, b + d);
-    // best[i][j]: the old rules from i on paired with the new ones from j on, as (rules left
-    // unchanged, parts shared), most first.
-    let mut best = vec![vec![(0, 0); news.len() + 1]; olds.len() + 1];
+    let sources = if trivia.elements.len() == olds.len() {
+        pair_app_rules(olds, news)
+    } else {
+        vec![None; news.len()]
+    };
+    let mut old_slots: Vec<_> =
+        std::mem::take(&mut trivia.elements).into_iter().map(Some).collect();
+    let mut new_slots = Vec::with_capacity(news.len());
+    for (source, new_val) in sources.into_iter().zip(news) {
+        if let Some(old_idx) = source
+            && let Some(mut slot) = old_slots.get_mut(old_idx).and_then(Option::take)
+        {
+            slot.value = edit_value(&slot.value, &olds[old_idx], new_val)?;
+            new_slots.push(slot);
+        } else {
+            let value = new_val.serialize(toml_edit::ser::ValueSerializer::new())?;
+            let (on_new_line, leading) = if trivia.multiline {
+                (true, "\t".to_string())
+            } else {
+                (false, " ".to_string())
+            };
+            new_slots.push(ElementSlot {
+                on_new_line,
+                leading,
+                value,
+                pre_comma_suffix: String::new(),
+                after_comma: String::new(),
+            });
+        }
+    }
+    Ok(trivia.into_array(new_slots))
+}
+
+struct ElementSlot {
+    on_new_line: bool,
+    leading: String,
+    value: toml_edit::Value,
+    pre_comma_suffix: String,
+    after_comma: String,
+}
+
+struct InlineArrayTrivia {
+    nl: &'static str,
+    multiline: bool,
+    trailing_comma: bool,
+    opening: String,
+    closing: String,
+    closing_on_new_line: bool,
+    elements: Vec<ElementSlot>,
+}
+
+fn split_first_line(s: &str) -> (&str, Option<&str>) {
+    match s.split_once('\n') {
+        Some((line, rest)) => (line.strip_suffix('\r').unwrap_or(line), Some(rest)),
+        None => (s, None),
+    }
+}
+
+impl InlineArrayTrivia {
+    fn empty() -> Self {
+        Self {
+            nl: "\n",
+            multiline: true,
+            trailing_comma: false,
+            opening: String::new(),
+            closing: String::new(),
+            closing_on_new_line: false,
+            elements: Vec::new(),
+        }
+    }
+
+    fn from_array(old: &toml_edit::Array) -> Self {
+        let trailing = old.trailing().as_str().unwrap_or("");
+        let any_trivia = |needle: &str| {
+            trailing.contains(needle)
+                || old.iter().any(|v| {
+                    [v.decor().prefix(), v.decor().suffix()]
+                        .into_iter()
+                        .flatten()
+                        .any(|s| s.as_str().is_some_and(|s| s.contains(needle)))
+                })
+        };
+        let nl = if any_trivia("\r\n") { "\r\n" } else { "\n" };
+        let trailing_comma = old.trailing_comma();
+        let multiline = old.is_empty() || any_trivia("\n");
+
+        if old.is_empty() {
+            let (opening, closing, closing_on_new_line) = match split_first_line(trailing) {
+                (line, Some(rest)) => (line.to_string(), rest.to_string(), true),
+                (line, None) => (String::new(), line.to_string(), false),
+            };
+            return Self {
+                nl,
+                multiline,
+                trailing_comma: false,
+                opening,
+                closing,
+                closing_on_new_line,
+                elements: Vec::new(),
+            };
+        }
+
+        let raw: Vec<_> = old
+            .iter()
+            .map(|v| {
+                let prefix = v.decor().prefix().and_then(|s| s.as_str()).unwrap_or("").to_string();
+                let suffix = v.decor().suffix().and_then(|s| s.as_str()).unwrap_or("").to_string();
+                let mut clean = v.clone();
+                clean.decor_mut().clear();
+                (prefix, suffix, clean)
+            })
+            .collect();
+        let n = raw.len();
+        let mut elements = Vec::with_capacity(n);
+        let (opening, first_on_new_line, first_leading) = match split_first_line(&raw[0].0) {
+            (line, Some(rest)) => (line.to_string(), true, rest.to_string()),
+            (line, None) => (String::new(), false, line.to_string()),
+        };
+
+        let mut next_on_new_line = first_on_new_line;
+        let mut next_leading = first_leading;
+        let mut closing = String::new();
+        let mut closing_on_new_line = false;
+
+        for (i, (_, suffix, value)) in raw.iter().enumerate() {
+            let on_new_line = next_on_new_line;
+            let leading = std::mem::take(&mut next_leading);
+            let (pre_comma_suffix, after_comma) = if i + 1 < n {
+                let (after, next_nl, next_lead) = match split_first_line(&raw[i + 1].0) {
+                    (line, Some(rest)) => (line.to_string(), true, rest.to_string()),
+                    (line, None) => (String::new(), false, line.to_string()),
+                };
+                next_on_new_line = next_nl;
+                next_leading = next_lead;
+                (suffix.clone(), after)
+            } else if trailing_comma {
+                let after = match split_first_line(trailing) {
+                    (line, Some(rest)) => {
+                        closing = rest.to_string();
+                        closing_on_new_line = true;
+                        line.to_string()
+                    }
+                    (line, None) => {
+                        closing = line.to_string();
+                        closing_on_new_line = false;
+                        String::new()
+                    }
+                };
+                (suffix.clone(), after)
+            } else {
+                let tail = format!("{suffix}{trailing}");
+                let pre = match split_first_line(&tail) {
+                    (line, Some(rest)) => {
+                        closing = rest.to_string();
+                        closing_on_new_line = true;
+                        if line.contains('#') {
+                            format!("{line}{nl}")
+                        } else {
+                            String::new()
+                        }
+                    }
+                    (line, None) => {
+                        closing = String::new();
+                        closing_on_new_line = false;
+                        line.to_string()
+                    }
+                };
+                (pre, String::new())
+            };
+            elements.push(ElementSlot {
+                on_new_line,
+                leading,
+                value: value.clone(),
+                pre_comma_suffix,
+                after_comma,
+            });
+        }
+
+        Self {
+            nl,
+            multiline,
+            trailing_comma,
+            opening,
+            closing,
+            closing_on_new_line,
+            elements,
+        }
+    }
+
+    fn into_array(self, new_slots: Vec<ElementSlot>) -> toml_edit::Array {
+        let mut array = toml_edit::Array::new();
+        let nl = self.nl;
+        if new_slots.is_empty() {
+            array.set_trailing_comma(false);
+            if self.opening.contains('#') || self.closing.contains('#') {
+                if self.closing_on_new_line {
+                    array.set_trailing(format!("{}{nl}{}", self.opening, self.closing));
+                } else {
+                    array.set_trailing(format!("{}{}", self.opening, self.closing));
+                }
+            }
+            return array;
+        }
+
+        let last = new_slots.len() - 1;
+        let trailing_comma = self.trailing_comma || new_slots[last].after_comma.contains('#');
+        array.set_trailing_comma(trailing_comma);
+
+        let mut prev_after_comma = self.opening;
+        let mut final_suffix_ends_nl = false;
+        let mut final_after_comma = String::new();
+
+        for (index, mut slot) in new_slots.into_iter().enumerate() {
+            let prefix = if slot.on_new_line || !prev_after_comma.is_empty() {
+                format!("{prev_after_comma}{nl}{}", slot.leading)
+            } else if index > 0 && slot.leading.is_empty() {
+                " ".to_string()
+            } else {
+                slot.leading
+            };
+            slot.value.decor_mut().set_prefix(prefix);
+
+            let suffix = if index == last && !trailing_comma {
+                if slot.pre_comma_suffix.contains('\n')
+                    && slot.pre_comma_suffix.chars().all(char::is_whitespace)
+                {
+                    String::new()
+                } else if slot.pre_comma_suffix.contains('\n') {
+                    slot.pre_comma_suffix.trim_end_matches([' ', '\t']).to_string()
+                } else {
+                    slot.pre_comma_suffix
+                }
+            } else {
+                slot.pre_comma_suffix
+            };
+            if index == last {
+                final_suffix_ends_nl = suffix.ends_with('\n');
+                final_after_comma = slot.after_comma;
+            } else {
+                prev_after_comma = slot.after_comma;
+            }
+            slot.value.decor_mut().set_suffix(suffix);
+            array.push_formatted(slot.value);
+        }
+
+        let trailing = if trailing_comma {
+            if self.closing_on_new_line || !final_after_comma.is_empty() || self.multiline {
+                format!("{final_after_comma}{nl}{}", self.closing)
+            } else {
+                self.closing
+            }
+        } else if self.closing_on_new_line {
+            if final_suffix_ends_nl {
+                self.closing
+            } else {
+                format!("{nl}{}", self.closing)
+            }
+        } else if self.multiline && !final_suffix_ends_nl && self.closing.is_empty() {
+            nl.to_string()
+        } else {
+            self.closing
+        };
+        array.set_trailing(trailing);
+        array
+    }
+}
+
+/// Pairs each new app rule with at most one old rule across edits, insertions, removals and
+/// reorders: longest order-preserving exact matches first, then reordered exact matches, then
+/// order-preserving best-likeness edits (ignoring serde's implicit `focus = false` default).
+fn pair_app_rules(olds: &[toml::Value], news: &[toml::Value]) -> Vec<Option<usize>> {
+    let mut best = vec![vec![0usize; news.len() + 1]; olds.len() + 1];
     for i in (0..olds.len()).rev() {
         for j in (0..news.len()).rev() {
-            let paired = sum(likeness(&olds[i], &news[j]), best[i + 1][j + 1]);
-            let added = if news.len() - j > olds.len() - i {
-                best[i][j + 1]
+            best[i][j] = if olds[i] == news[j] {
+                best[i + 1][j + 1] + 1
             } else {
-                (0, 0)
+                best[i + 1][j].max(best[i][j + 1])
             };
-            best[i][j] = paired.max(added);
         }
     }
-    let mut sources = Vec::with_capacity(news.len());
-    let mut i = 0;
-    for j in 0..news.len() {
-        // An old rule takes this place unless leaving it for a later one pairs better.
-        let room = news.len() - j > olds.len() - i;
-        let paired = i < olds.len()
-            && (!room || sum(likeness(&olds[i], &news[j]), best[i + 1][j + 1]) >= best[i][j + 1]);
-        if paired {
-            // A rule that changed but still stands elsewhere has moved.
-            if olds[i] != news[j] && news.contains(&olds[i]) {
-                return None;
-            }
-            sources.push((Some(i), tables[j]));
+    let mut matched = vec![None; news.len()];
+    let mut used = vec![false; olds.len()];
+    let (mut i, mut j) = (0, 0);
+    while i < olds.len() && j < news.len() {
+        if olds[i] == news[j] && best[i][j] == best[i + 1][j + 1] + 1 {
+            matched[j] = Some(i);
+            used[i] = true;
+            i += 1;
+            j += 1;
+        } else if best[i + 1][j] >= best[i][j + 1] {
             i += 1;
         } else {
-            sources.push((None, tables[j]));
+            j += 1;
         }
     }
-    Some(sources)
+    for (j, slot) in matched.iter_mut().enumerate() {
+        if slot.is_none()
+            && let Some(old_i) = (0..olds.len()).find(|&i| !used[i] && olds[i] == news[j])
+        {
+            *slot = Some(old_i);
+            used[old_i] = true;
+        }
+    }
+    let rem_old: Vec<usize> = (0..olds.len()).filter(|&i| !used[i]).collect();
+    let rem_new: Vec<usize> = (0..news.len()).filter(|&j| matched[j].is_none()).collect();
+    if !rem_old.is_empty() && !rem_new.is_empty() {
+        type EditScore = (usize, usize, isize, usize);
+        let add = |(a, b, c, d): EditScore, (w, x, y, z): EditScore| (a + w, b + x, c + y, d + z);
+        let same_len = olds.len() == news.len();
+        let is_default_focus =
+            |k: &str, v: &toml::Value| k == "focus" && v.as_bool() == Some(false);
+        let score = |oi: usize, nj: usize| -> Option<EditScore> {
+            let (old, new) = (olds[oi].as_table()?, news[nj].as_table()?);
+            let shared = old
+                .iter()
+                .filter(|(k, v)| !is_default_focus(k, v) && new.get(k.as_str()) == Some(*v))
+                .count();
+            if shared == 0 && !(same_len && oi == nj) {
+                return None;
+            }
+            let changed = old
+                .keys()
+                .chain(new.keys().filter(|k| !old.contains_key(*k)))
+                .filter(|k| old.get(*k) != new.get(*k))
+                .count();
+            Some((shared, 1, -(changed as isize), usize::from(oi == nj)))
+        };
+        let mut dp = vec![vec![(0, 0, 0, 0); rem_new.len() + 1]; rem_old.len() + 1];
+        for i in (0..rem_old.len()).rev() {
+            for j in (0..rem_new.len()).rev() {
+                let skip = dp[i + 1][j].max(dp[i][j + 1]);
+                dp[i][j] = match score(rem_old[i], rem_new[j]) {
+                    Some(s) => skip.max(add(dp[i + 1][j + 1], s)),
+                    None => skip,
+                };
+            }
+        }
+        let (mut i, mut j) = (0, 0);
+        while i < rem_old.len() && j < rem_new.len() {
+            if score(rem_old[i], rem_new[j]).is_some_and(|s| dp[i][j] == add(dp[i + 1][j + 1], s)) {
+                matched[rem_new[j]] = Some(rem_old[i]);
+                i += 1;
+                j += 1;
+            } else if dp[i][j] == dp[i + 1][j] {
+                i += 1;
+            } else {
+                j += 1;
+            }
+        }
+    }
+    matched
 }
 
 /// `table`, which read as `before`, edited to read as `after`, part by part (`edit_value`).
@@ -613,12 +944,29 @@ fn edit_table(
     before: &toml::map::Map<String, toml::Value>,
     after: &toml::map::Map<String, toml::Value>,
 ) -> anyhow::Result<()> {
+    let mut removed_notes: Vec<(Option<String>, String)> = Vec::new();
     for key in before.keys().filter(|key| !after.contains_key(*key)) {
-        if key == "position" && after.contains_key("floating") {
-            keep_position_notes(table);
-            continue;
+        let next = table
+            .iter()
+            .skip_while(|(name, _)| *name != key.as_str())
+            .nth(1)
+            .map(|(name, _)| name.to_string());
+        let mut notes = String::new();
+        if let Some(existing_key) = table.key(key) {
+            collect_decor_comments(&mut notes, existing_key.dotted_decor());
+            collect_decor_comments(&mut notes, existing_key.leaf_decor());
         }
-        remove_value(table, key);
+        if let Some(removed) = table.remove(key) {
+            collect_item_comments(&mut notes, &removed);
+        }
+        if !notes.is_empty() {
+            let anchor = if key == "position" && after.contains_key("floating") {
+                Some("floating".to_string())
+            } else {
+                next
+            };
+            removed_notes.push((anchor, notes));
+        }
     }
     for (key, new) in after {
         let old = before.get(key);
@@ -631,47 +979,93 @@ fn edit_table(
         };
         insert_value(table, key, value);
     }
+    for (anchor, notes) in removed_notes {
+        let target = anchor
+            .filter(|name| table.contains_key(name))
+            .or_else(|| table.iter().next().map(|(name, _)| name.to_string()));
+        if let Some(name) = target
+            && let Some(mut key) = table.key_mut(&name)
+        {
+            let decor = key.leaf_decor_mut();
+            let prefix = decor.prefix().and_then(|p| p.as_str()).unwrap_or("");
+            decor.set_prefix(format!("{notes}{prefix}"));
+        }
+    }
     Ok(())
 }
 
-/// A tile cannot keep its floating position. Keep the notes on that action with
-/// the rule's floating key, including those on a separate position table.
-fn keep_position_notes(table: &mut dyn TableLike) {
-    fn collect(notes: &mut String, decor: &toml_edit::Decor) {
-        for text in [decor.prefix(), decor.suffix()].into_iter().flatten() {
-            for line in text.as_str().unwrap_or("").lines() {
-                if line.trim_start().starts_with('#') {
-                    notes.push_str(line);
-                    notes.push('\n');
-                }
-            }
+fn collect_raw_comments(notes: &mut String, text: &str) {
+    for line in text.lines() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with('#') {
+            notes.push_str(trimmed.trim_end());
+            notes.push('\n');
         }
     }
-    let mut notes = String::new();
-    if let Some(key) = table.key("position") {
-        collect(&mut notes, key.leaf_decor());
+}
+
+fn collect_decor_comments(notes: &mut String, decor: &toml_edit::Decor) {
+    if let Some(prefix) = decor.prefix().and_then(toml_edit::RawString::as_str) {
+        collect_raw_comments(notes, prefix);
     }
-    match table.remove("position") {
-        Some(Item::Value(value)) => collect(&mut notes, value.decor()),
-        Some(Item::Table(position)) => {
-            collect(&mut notes, position.decor());
-            for (name, value) in &position {
-                if let Some(key) = position.key(name) {
-                    collect(&mut notes, key.leaf_decor());
+    if let Some(suffix) = decor.suffix().and_then(toml_edit::RawString::as_str) {
+        collect_raw_comments(notes, suffix);
+    }
+}
+
+fn collect_value_comments(notes: &mut String, value: &toml_edit::Value) {
+    if let Some(prefix) = value.decor().prefix().and_then(toml_edit::RawString::as_str) {
+        collect_raw_comments(notes, prefix);
+    }
+    match value {
+        toml_edit::Value::InlineTable(inline) => {
+            for (name, child) in inline.iter() {
+                if let Some(key) = inline.key(name) {
+                    collect_decor_comments(notes, key.dotted_decor());
+                    collect_decor_comments(notes, key.leaf_decor());
                 }
-                if let Some(value) = value.as_value() {
-                    collect(&mut notes, value.decor());
-                }
+                collect_value_comments(notes, child);
+            }
+            if let Some(preamble) = inline.preamble().as_str() {
+                collect_raw_comments(notes, preamble);
+            }
+        }
+        toml_edit::Value::Array(array) => {
+            for child in array.iter() {
+                collect_value_comments(notes, child);
+            }
+            if let Some(trailing) = array.trailing().as_str() {
+                collect_raw_comments(notes, trailing);
             }
         }
         _ => {}
     }
-    if !notes.is_empty()
-        && let Some(mut key) = table.key_mut("floating")
-    {
-        let decor = key.leaf_decor_mut();
-        let prefix = decor.prefix().and_then(|p| p.as_str()).unwrap_or("");
-        decor.set_prefix(format!("{notes}{prefix}"));
+    if let Some(suffix) = value.decor().suffix().and_then(toml_edit::RawString::as_str) {
+        collect_raw_comments(notes, suffix);
+    }
+}
+
+fn collect_table_comments(notes: &mut String, sub: &Table) {
+    collect_decor_comments(notes, sub.decor());
+    for (name, child) in sub.iter() {
+        if let Some(key) = sub.key(name) {
+            collect_decor_comments(notes, key.dotted_decor());
+            collect_decor_comments(notes, key.leaf_decor());
+        }
+        collect_item_comments(notes, child);
+    }
+}
+
+fn collect_item_comments(notes: &mut String, item: &Item) {
+    match item {
+        Item::Value(value) => collect_value_comments(notes, value),
+        Item::Table(sub) => collect_table_comments(notes, sub),
+        Item::ArrayOfTables(tables) => {
+            for sub in tables.iter() {
+                collect_table_comments(notes, sub);
+            }
+        }
+        Item::None => {}
     }
 }
 

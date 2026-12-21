@@ -2874,3 +2874,411 @@ fn tiling_preserves_the_removed_positions_notes() {
         assert_eq!((rules[0].floating, rules[0].position), (Some(false), None));
     }
 }
+
+#[test]
+fn tiling_preserves_multiline_and_dotted_position_notes_in_both_spellings() {
+    for (name, input, expected_floating) in [
+        (
+            "table_multiline_inline_position",
+            "[settings]\n[keys]\n[virtual_workspaces]\n\
+             [[virtual_workspaces.app_rules]]\n\
+             app_id = \"com.example.Mail\" # mail id\n\
+             workspace = 1\n\n\
+             # editor floats in the middle\n\
+             [[virtual_workspaces.app_rules]]\n\
+             app_id = \"org.example.Editor\" # editor id\n\
+             title_regex = \"(?-i:^Settings$)\"\n\
+             floating = true # editor floats\n\
+             # where it goes\n\
+             position = {\n\
+               x = 0.5, # horizontal\n\
+               y = 0.5  # vertical\n\
+             } # editor position\n\
+             # which workspace\n\
+             workspace = 1 # editor workspace\n\
+             focus = true # editor focus\n",
+            Some(false),
+        ),
+        (
+            "table_multiline_trailing_comma_position",
+            "[settings]\n[keys]\n[virtual_workspaces]\n\
+             [[virtual_workspaces.app_rules]]\n\
+             app_id = \"org.example.Editor\"\n\
+             floating = true # floats\n\
+             # where\n\
+             position = { # pos open\n\
+               # before x\n\
+               x = 0.5, # horizontal\n\
+               # before y\n\
+               y = 0.5, # vertical\n\
+               # pos close\n\
+             } # pos end\n",
+            Some(false),
+        ),
+        (
+            "table_dotted_position",
+            "[settings]\n[keys]\n[virtual_workspaces]\n\
+             [[virtual_workspaces.app_rules]]\n\
+             app_id = \"org.example.Editor\"\n\
+             floating = true # floats\n\
+             # pos x\n\
+             position.x = 0.5 # horizontal\n\
+             # pos y\n\
+             position.y = 0.5 # vertical\n",
+            Some(false),
+        ),
+        (
+            "table_position_without_prior_floating",
+            "[settings]\n[keys]\n[virtual_workspaces]\n\
+             [[virtual_workspaces.app_rules]]\n\
+             app_id = \"org.example.Editor\"\n\
+             # where\n\
+             position = {\n\
+               x = 0.5, # horizontal\n\
+               y = 0.5  # vertical\n\
+             } # pos end\n",
+            Some(false),
+        ),
+        (
+            "table_cleared_floating_and_position",
+            "[settings]\n[keys]\n[virtual_workspaces]\n\
+             [[virtual_workspaces.app_rules]]\n\
+             app_id = \"org.example.Editor\"\n\
+             floating = true # floats\n\
+             # where\n\
+             position = {\n\
+               x = 0.5, # horizontal\n\
+               y = 0.5  # vertical\n\
+             }\n",
+            None,
+        ),
+        (
+            "inline_rule_multiline_position",
+            "[settings]\n[keys]\n[virtual_workspaces]\n\
+             app_rules = [\n\
+               { app_id = \"org.example.Editor\", floating = true, position = {\n\
+                 x = 0.5, # horizontal\n\
+                 y = 0.5  # vertical\n\
+               } }, # editor trailing\n\
+             ]\n",
+            Some(false),
+        ),
+        (
+            "inline_rule_position_without_prior_floating",
+            "[settings]\n[keys]\n[virtual_workspaces]\n\
+             app_rules = [\n\
+               { app_id = \"org.example.Editor\", position = { # pos open\n\
+                 x = 0.5, # horizontal\n\
+                 y = 0.5, # vertical\n\
+                 # pos close\n\
+               } },\n\
+             ]\n",
+            Some(false),
+        ),
+    ] {
+        let mut doc = ConfigDocument::parse(input).unwrap();
+        let target_idx = doc
+            .source()
+            .unwrap()
+            .virtual_workspaces
+            .app_rules
+            .iter()
+            .position(|rule| rule.app_id.as_deref() == Some("org.example.Editor"))
+            .unwrap();
+        doc.update(|source| {
+            let rule = &mut source.virtual_workspaces.app_rules[target_idx];
+            rule.floating = expected_floating;
+            rule.position = None;
+        })
+        .unwrap();
+        let saved = doc.to_string();
+        for comment in
+            input.lines().filter_map(|line| line.find('#').map(|at| line[at..].trim_end()))
+        {
+            assert_eq!(
+                saved.matches(comment).count(),
+                1,
+                "{name}: comment {comment:?} not preserved once:\n{saved}"
+            );
+        }
+        let mut reloaded = ConfigDocument::parse(&saved).unwrap();
+        let rules = reloaded.source().unwrap().virtual_workspaces.app_rules;
+        assert_eq!(
+            (rules[target_idx].floating, rules[target_idx].position),
+            (expected_floating, None),
+            "{name}:\n{saved}"
+        );
+        // Repeat no-op save is identical, and toggling floating back keeps every comment.
+        reloaded
+            .update(|source| {
+                let rule = &mut source.virtual_workspaces.app_rules[target_idx];
+                rule.floating = expected_floating;
+                rule.position = None;
+            })
+            .unwrap();
+        assert_eq!(reloaded.to_string(), saved, "{name}: repeat save changed text");
+        reloaded
+            .update(|source| {
+                source.virtual_workspaces.app_rules[target_idx].floating = Some(true);
+            })
+            .unwrap();
+        let refload = reloaded.to_string();
+        for comment in
+            input.lines().filter_map(|line| line.find('#').map(|at| line[at..].trim_end()))
+        {
+            assert_eq!(
+                refload.matches(comment).count(),
+                1,
+                "{name} after re-float: comment {comment:?} lost:\n{refload}"
+            );
+        }
+    }
+}
+
+#[test]
+fn app_rules_removal_reorder_and_transitions_preserve_comments_in_both_spellings() {
+    let apply = |text: &str, edit: &dyn Fn(&mut Vec<AppWorkspaceRule>)| -> String {
+        let mut doc = ConfigDocument::parse(text).unwrap();
+        let mut expected = doc.source().unwrap().virtual_workspaces.app_rules;
+        edit(&mut expected);
+        doc.update(|source| edit(&mut source.virtual_workspaces.app_rules)).unwrap();
+        let saved = doc.to_string();
+        let mut reloaded = ConfigDocument::parse(&saved).unwrap();
+        assert_eq!(
+            reloaded.source().unwrap().virtual_workspaces.app_rules,
+            expected,
+            "typed round-trip mismatch:\n{saved}"
+        );
+        reloaded.update(|_| {}).unwrap();
+        assert_eq!(reloaded.to_string(), saved, "no-op repeat save changed text");
+        saved
+    };
+    let rule = |app_id: &str| AppWorkspaceRule {
+        app_id: Some(app_id.into()),
+        ..Default::default()
+    };
+
+    // Settings remove and reorder keep untouched rules verbatim (no injected focus = false)
+    // and retain both inline and closing comments.
+    let settings_input = "[settings]\n[keys]\n[virtual_workspaces]\n\
+                          app_rules = [\n\
+                            {app_id=\"com.example.Mail\"},\n\
+                            {app_id=\"org.example.Editor\"}, # editor note\n\
+                            # end of list\n\
+                          ]\n";
+    let removed = apply(settings_input, &|rules| {
+        rules.remove(0);
+    });
+    assert!(
+        removed.contains("{app_id=\"org.example.Editor\"}, # editor note")
+            && removed.contains("# end of list")
+            && !removed.contains("focus = false"),
+        "{removed}"
+    );
+    let moved = apply(settings_input, &|rules| {
+        rules.swap(0, 1);
+    });
+    assert!(
+        moved.contains("{app_id=\"org.example.Editor\"}, # editor note")
+            && moved.contains("{app_id=\"com.example.Mail\"},")
+            && moved.contains("# end of list")
+            && !moved.contains("focus = false")
+            && moved.find("# editor note").unwrap() < moved.find("com.example.Mail").unwrap(),
+        "{moved}"
+    );
+
+    // Full inline transition lifecycle: insert -> reorder -> edit -> deletes -> empty -> re-insert.
+    let mut cur = "[settings]\n[keys]\n[virtual_workspaces]\n\
+                   app_rules = [ # opening\n\
+                     # mail lead\n\
+                     { app_id = \"com.example.Mail\" }, # mail trail\n\
+                     # editor lead\n\
+                     { app_id = \"org.example.Editor\" }, # editor trail\n\
+                     # end of list\n\
+                   ] # outer\n"
+        .to_string();
+    cur = apply(&cur, &|rules| rules.insert(0, rule("org.example.Notes")));
+    cur = apply(&cur, &|rules| {
+        let editor = rules.remove(2);
+        rules.insert(0, editor);
+    });
+    assert!(
+        cur.find("# editor lead").unwrap() < cur.find("# mail lead").unwrap()
+            && cur.find("# editor trail").unwrap() < cur.find("# mail lead").unwrap(),
+        "{cur}"
+    );
+    cur = apply(&cur, &|rules| rules[0].floating = Some(true));
+    cur = apply(&cur, &|rules| {
+        rules.remove(1);
+    });
+    cur = apply(&cur, &|rules| {
+        rules.remove(1);
+    });
+    for note in [
+        "# opening",
+        "# editor lead",
+        "# editor trail",
+        "# end of list",
+        "] # outer",
+    ] {
+        assert!(cur.contains(note), "missing {note}:\n{cur}");
+    }
+    cur = apply(&cur, &|rules| rules.clear());
+    for note in ["# opening", "# end of list", "] # outer"] {
+        assert!(cur.contains(note), "empty array lost {note}:\n{cur}");
+    }
+    cur = apply(&cur, &|rules| rules.push(rule("com.example.Mail")));
+    assert!(
+        cur.find("# opening").unwrap() < cur.find("com.example.Mail").unwrap()
+            && cur.find("com.example.Mail").unwrap() < cur.find("# end of list").unwrap()
+            && cur.contains("] # outer"),
+        "{cur}"
+    );
+
+    // No-trailing-comma inline delete last, delete first and swap.
+    let no_tc = "[settings]\n[keys]\n[virtual_workspaces]\n\
+                 app_rules = [\n\
+                   # mail lead\n\
+                   { app_id = \"com.example.Mail\" }, # mail trail\n\
+                   # editor lead\n\
+                   { app_id = \"org.example.Editor\" } # editor trail\n\
+                   # end of list\n\
+                 ]\n";
+    let del_last = apply(no_tc, &|rules| {
+        rules.remove(1);
+    });
+    for note in ["# mail lead", "# mail trail", "# end of list"] {
+        assert!(del_last.contains(note), "{del_last}");
+    }
+    let del_first = apply(no_tc, &|rules| {
+        rules.remove(0);
+    });
+    for note in ["# editor lead", "# editor trail", "# end of list"] {
+        assert!(del_first.contains(note), "{del_first}");
+    }
+    let swapped = apply(no_tc, &|rules| rules.swap(0, 1));
+    for note in [
+        "# mail lead",
+        "# mail trail",
+        "# editor lead",
+        "# editor trail",
+        "# end of list",
+    ] {
+        assert!(swapped.contains(note), "{swapped}");
+    }
+
+    // One-line and CRLF inline arrays preserve formatting and comments across swap/delete.
+    let one_line = "[settings]\n[keys]\n[virtual_workspaces]\n\
+                    app_rules = [{ app_id = \"com.example.Mail\" }, \
+                    { app_id = \"org.example.Editor\" }] # one line\n";
+    let ol_swap = apply(one_line, &|rules| rules.swap(0, 1));
+    assert!(
+        ol_swap.contains("# one line") && !ol_swap.contains("focus = false"),
+        "{ol_swap}"
+    );
+    let crlf = "[settings]\r\n[keys]\r\n[virtual_workspaces]\r\napp_rules = [\r\n\
+                \x20 # mail\r\n  { app_id = \"com.example.Mail\" }, # mail trail\r\n\
+                \x20 # editor\r\n  { app_id = \"org.example.Editor\" }, # editor trail\r\n\
+                \x20 # end\r\n]\r\n";
+    let crlf_swap = apply(crlf, &|rules| rules.swap(0, 1));
+    for note in [
+        "# mail",
+        "# mail trail",
+        "# editor",
+        "# editor trail",
+        "# end",
+    ] {
+        assert!(crlf_swap.contains(note), "{crlf_swap}");
+    }
+
+    // Array of tables with subtables and interleaved sections keeps table spelling, subtable
+    // ownership and comments across reorder and removal.
+    let tables_sub = "[settings]\nanimate = true # keep\n[virtual_workspaces]\n\
+                      # editor lead\n\
+                      [[virtual_workspaces.app_rules]] # editor hdr\n\
+                      app_id = \"org.example.Editor\" # editor id\n\
+                      floating = true\n\
+                      [virtual_workspaces.app_rules.position] # pos hdr\n\
+                      x = 0.5 # across\n\
+                      y = 0.5 # down\n\n\
+                      # mail lead\n\
+                      [[virtual_workspaces.app_rules]] # mail hdr\n\
+                      app_id = \"com.example.Mail\" # mail id\n\
+                      workspace = 1\n\
+                      [virtual_workspaces.app_rules.size] # size hdr\n\
+                      w = 640 # wide\n\
+                      h = 480 # high\n\n\
+                      [keys]\n\"alt + h\" = \"focus_left\" # key\n";
+    let swapped_sub = apply(tables_sub, &|rules| rules.swap(0, 1));
+    assert_eq!(
+        swapped_sub.matches("[[virtual_workspaces.app_rules]]").count(),
+        2,
+        "{swapped_sub}"
+    );
+    for note in [
+        "# editor lead",
+        "# editor hdr",
+        "# editor id",
+        "# pos hdr",
+        "# across",
+        "# down",
+        "# mail lead",
+        "# mail hdr",
+        "# mail id",
+        "# size hdr",
+        "# wide",
+        "# high",
+        "# keep",
+        "# key",
+    ] {
+        assert!(swapped_sub.contains(note), "missing {note}:\n{swapped_sub}");
+    }
+    let del_sub = apply(tables_sub, &|rules| {
+        rules.remove(0);
+    });
+    assert_eq!(
+        del_sub.matches("[[virtual_workspaces.app_rules]]").count(),
+        1,
+        "{del_sub}"
+    );
+    for note in [
+        "# mail lead",
+        "# mail hdr",
+        "# mail id",
+        "# size hdr",
+        "# wide",
+        "# high",
+        "# keep",
+        "# key",
+    ] {
+        assert!(del_sub.contains(note), "missing {note}:\n{del_sub}");
+    }
+    let del_all = apply(tables_sub, &|rules| rules.clear());
+    assert!(
+        del_all.contains("# keep") && del_all.contains("# key"),
+        "{del_all}"
+    );
+
+    let interleaved = "# mail lead\n[[virtual_workspaces.app_rules]]\n\
+                       app_id = \"com.example.Mail\" # mail id\nworkspace = 1\n\n\
+                       [settings]\nanimate = true # keep\n\n\
+                       # editor lead\n[[virtual_workspaces.app_rules]]\n\
+                       app_id = \"org.example.Editor\" # editor id\nworkspace = 2\n\n\
+                       [keys]\n\"alt + h\" = \"focus_left\" # key\n";
+    let inter_swap = apply(interleaved, &|rules| rules.swap(0, 1));
+    assert_eq!(
+        inter_swap.matches("[[virtual_workspaces.app_rules]]").count(),
+        2,
+        "{inter_swap}"
+    );
+    for note in [
+        "# mail lead",
+        "# mail id",
+        "# keep",
+        "# editor lead",
+        "# editor id",
+        "# key",
+    ] {
+        assert!(inter_swap.contains(note), "missing {note}:\n{inter_swap}");
+    }
+}
