@@ -3208,7 +3208,7 @@ fn app_rules_removal_reorder_and_transitions_preserve_comments_in_both_spellings
                       [virtual_workspaces.app_rules.size] # size hdr\n\
                       w = 640 # wide\n\
                       h = 480 # high\n\n\
-                      [keys]\n\"alt + h\" = \"focus_left\" # key\n";
+                      [keys]\n\"Alt + H\" = \"close_window\" # key\n";
     let swapped_sub = apply(tables_sub, &|rules| rules.swap(0, 1));
     assert_eq!(
         swapped_sub.matches("[[virtual_workspaces.app_rules]]").count(),
@@ -3264,7 +3264,7 @@ fn app_rules_removal_reorder_and_transitions_preserve_comments_in_both_spellings
                        [settings]\nanimate = true # keep\n\n\
                        # editor lead\n[[virtual_workspaces.app_rules]]\n\
                        app_id = \"org.example.Editor\" # editor id\nworkspace = 2\n\n\
-                       [keys]\n\"alt + h\" = \"focus_left\" # key\n";
+                       [keys]\n\"Alt + H\" = \"close_window\" # key\n";
     let inter_swap = apply(interleaved, &|rules| rules.swap(0, 1));
     assert_eq!(
         inter_swap.matches("[[virtual_workspaces.app_rules]]").count(),
