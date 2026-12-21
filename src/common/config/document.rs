@@ -8,7 +8,9 @@ use toml_edit::{DocumentMut, Item, Table, TableLike};
 use super::parse::parse_config_file;
 use super::{Config, ConfigSource};
 
-/// Editable source. Runtime normalization never changes this document.
+/// Editable source. Runtime normalization never changes this document. It is always what its own
+/// text reads as, so an edit starts from the same tree whether or not the file was reread since
+/// the last one.
 #[derive(Clone)]
 pub struct ConfigDocument {
     document: DocumentMut,
@@ -80,55 +82,60 @@ impl ConfigDocument {
         let before = toml::Value::try_from(&source)?;
         edit(&mut source)?;
         let after = toml::Value::try_from(&source)?;
-        let mut document = self.clone();
+        let mut document = self.document.clone();
         let written = super::parse::written(&self.to_string());
-        patch(
-            document.document.as_table_mut(),
+        let rest = patch(
+            document.as_table_mut(),
             (before.as_table().unwrap(), after.as_table().unwrap()),
             "",
             None,
             &written,
         )?;
-        // Omitted defaults and legacy aliases are resolved from the patched document.
-        let config = document.runtime()?;
+        keep_at_end(&mut document, &rest);
+        // Omitted defaults and legacy aliases are resolved from the patched text, which is also
+        // the document kept: what an edit left behind without printing it (an emptied array of
+        // tables) cannot steer the next edit.
+        let (document, config) = Self::load(&document.to_string())?;
         Ok(Edited { document, config, source })
     }
 
     /// Adapter for the existing CLI's dotted setting keys. UI callers use `update`.
     pub(crate) fn set(&mut self, key: &str, value: &serde_json::Value) -> anyhow::Result<Config> {
-        let mut candidate = self.clone();
-        let mut parts = key.split('.').peekable();
-        let mut table: &mut dyn TableLike = candidate.document.as_table_mut();
-        while let Some(part) = parts.next() {
-            anyhow::ensure!(!part.is_empty(), "Empty config path component");
-            if parts.peek().is_none() {
-                if value.is_null() {
-                    remove_value(table, part);
-                } else {
-                    let mut new = value.serialize(toml_edit::ser::ValueSerializer::new())?;
-                    if let Some(old) = table.get(part).and_then(Item::as_value) {
-                        *new.decor_mut() = old.decor().clone();
-                    }
-                    insert_value(table, part, new);
-                }
-                break;
-            }
+        let mut candidate = self.document.clone();
+        let parts: Vec<_> = key.split('.').collect();
+        anyhow::ensure!(!parts.contains(&""), "Empty config path component");
+        let invalid = || anyhow::anyhow!("Invalid config path: {key}");
+        let (last, path) = parts.split_last().ok_or_else(invalid)?;
+        let mut item = candidate.as_item_mut();
+        for part in path {
+            let table = item.as_table_like_mut().ok_or_else(invalid)?;
             if !table.contains_key(part) {
                 table.insert(part, Item::Table(Table::new()));
             }
-            table = table
-                .get_mut(part)
-                .and_then(Item::as_table_like_mut)
-                .ok_or_else(|| anyhow::anyhow!("Invalid config path: {key}"))?;
+            item = table.get_mut(part).ok_or_else(invalid)?;
         }
-        if let Some(refusal) = super::parse::removed_layout_set_at(
-            &self.document.to_string(),
-            &candidate.document.to_string(),
-            key,
-        ) {
+        let table = item.as_table_like_mut().ok_or_else(invalid)?;
+        if value.is_null() {
+            let mut orphans = Orphans::new(table);
+            orphans.take(table, last, true, None);
+            let rest = orphans.place(table);
+            if path.is_empty() || !place_at_end(item, &rest) {
+                keep_at_end(&mut candidate, &rest);
+            }
+        } else {
+            let mut new = value.serialize(toml_edit::ser::ValueSerializer::new())?;
+            if let Some(old) = table.get(last).and_then(Item::as_value) {
+                *new.decor_mut() = old.decor().clone();
+            }
+            insert_value(table, last, new);
+        }
+        let candidate = candidate.to_string();
+        if let Some(refusal) =
+            super::parse::removed_layout_set_at(&self.document.to_string(), &candidate, key)
+        {
             anyhow::bail!(refusal);
         }
-        let runtime = candidate.runtime()?;
+        let (candidate, runtime) = Self::load(&candidate)?;
         *self = candidate;
         Ok(runtime)
     }
@@ -152,7 +159,8 @@ impl ConfigDocument {
 }
 
 /// Writes the edit from `before` to `after` into `table`; `written` is what reading the config
-/// met, for parts an edit leaves alone.
+/// met, for parts an edit leaves alone. Returns the notes of removed entries that nothing in
+/// `table` carries, for its parent to keep after it (`Orphans`).
 fn patch(
     table: &mut dyn TableLike,
     (before, after): (
@@ -162,7 +170,8 @@ fn patch(
     path: &str,
     position: Option<isize>,
     written: &super::legacy::Written,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<String> {
+    let mut orphans = Orphans::new(table);
     // A renamed keymap keeps its text, inline or not, and is edited like any other: commands read
     // as another name (stack as bsp) stay as written. It is the one removed keymap whose bindings
     // read as the added one's, its references to renamed keymaps aside; with two such, which went
@@ -203,7 +212,7 @@ fn patch(
             key
         };
         let Some(new) = after.get(key) else {
-            remove_value(table, actual);
+            orphans.take(table, actual, true, None);
             continue;
         };
         if (path == "settings" && key == "default_disable" && new.as_bool() == Some(true))
@@ -211,7 +220,7 @@ fn patch(
                 && key == "default_workspace"
                 && new.as_integer() == Some(0))
         {
-            remove_value(table, actual);
+            orphans.take(table, actual, true, None);
             continue;
         }
         if let toml::Value::Table(new_table) = new
@@ -238,7 +247,7 @@ fn patch(
                 .or(position);
             if let Some(child) = table.get_mut(actual).and_then(Item::as_table_like_mut) {
                 let empty = toml::map::Map::new();
-                patch(
+                let rest = patch(
                     child,
                     (
                         prior.and_then(toml::Value::as_table).unwrap_or(&empty),
@@ -252,6 +261,7 @@ fn patch(
                     child_position,
                     written,
                 )?;
+                orphans.follow(table, actual, rest);
                 continue;
             }
         }
@@ -271,7 +281,8 @@ fn patch(
                     olds.iter().zip(news).map(|(o, n)| o.as_table().zip(n.as_table())).collect();
                 if let Some(pairs) = pairs {
                     for (text, (old, new)) in tables.iter_mut().zip(pairs) {
-                        edit_table(text, old, new)?;
+                        let rest = edit_table(text, old, new)?;
+                        anyhow::ensure!(end_of_table(text, &rest), "No place for notes of {key}");
                     }
                     continue;
                 }
@@ -396,13 +407,14 @@ fn patch(
                             before.remove("floating");
                         }
                     }
-                    patch(
+                    let rest = patch(
                         &mut updated,
                         (&before, new_rule),
                         "workspace_rules",
                         None,
                         written,
                     )?;
+                    anyhow::ensure!(start_of_inline(&mut updated, &rest), "No place for notes");
                     *element = toml_edit::Value::InlineTable(updated);
                 } else if matches!(key.as_str(), "workspace_names" | "workspace_rules") {
                     element.decor_mut().set_prefix("\n\t");
@@ -436,14 +448,21 @@ fn patch(
                 }
             }
         }
+        // Rules written inline lose their headers: the lines above and beside each header (a
+        // section's closing notes among them) stay above the array.
+        let mut headers = String::new();
+        for rule in table.get(actual).and_then(Item::as_array_of_tables).into_iter().flatten() {
+            collect_decor_comments(&mut headers, rule.decor());
+        }
         if let Some(old) = table.get(actual).and_then(Item::as_value) {
             *value.decor_mut() = old.decor().clone();
         } else {
             value.decor_mut().set_prefix(" ");
         }
         insert_value(table, actual, value);
+        prepend_entry_prefix(table, actual, &headers);
     }
-    Ok(())
+    Ok(orphans.place(table))
 }
 
 /// `text`, which read as `before`, edited to read as `after`: the parts the edit leaves alone keep
@@ -470,7 +489,13 @@ fn edit_value(
             toml_edit::Value::InlineTable(items),
             toml::Value::Table(old),
             toml::Value::Table(new),
-        ) => edit_table(items, old, new)?,
+        ) => {
+            let rest = edit_table(items, old, new)?;
+            anyhow::ensure!(
+                start_of_inline(items, &rest),
+                "No place for notes of a removed field"
+            );
+        }
         _ => {
             edited = after.serialize(toml_edit::ser::ValueSerializer::new())?;
             *edited.decor_mut() = text.decor().clone();
@@ -509,7 +534,11 @@ fn patch_app_rules_tables(
     for (source, new_rule) in sources.into_iter().zip(new_tables) {
         match source.and_then(|old| Some((olds[old].as_table()?, texts[old].take()?))) {
             Some((old, mut text)) => {
-                edit_table(&mut text, old, new_rule)?;
+                let rest = edit_table(&mut text, old, new_rule)?;
+                anyhow::ensure!(
+                    end_of_table(&mut text, &rest),
+                    "No place for an app rule's notes"
+                );
                 built.push((source, text));
             }
             None => {
@@ -794,40 +823,22 @@ fn pair_app_rules(olds: &[toml::Value], news: &[toml::Value]) -> Vec<Option<usiz
 }
 
 /// `table`, which read as `before`, edited to read as `after`, part by part (`edit_value`).
+/// Returns the notes of removed fields that nothing in `table` carries (`Orphans`).
 fn edit_table(
     table: &mut dyn TableLike,
     before: &toml::map::Map<String, toml::Value>,
     after: &toml::map::Map<String, toml::Value>,
-) -> anyhow::Result<()> {
-    let removed_keys: Vec<_> = table
+) -> anyhow::Result<String> {
+    let removed: Vec<_> = table
         .iter()
         .filter(|(name, _)| before.contains_key(*name) && !after.contains_key(*name))
         .map(|(name, _)| name.to_string())
         .collect();
-    let mut removed_notes: Vec<(Option<String>, String)> = Vec::new();
-    for key in removed_keys {
-        let next = table
-            .iter()
-            .skip_while(|(name, _)| *name != key.as_str())
-            .skip(1)
-            .find(|(name, _)| after.contains_key(*name))
-            .map(|(name, _)| name.to_string());
-        let mut notes = String::new();
-        if let Some(existing_key) = table.key(&key) {
-            collect_decor_comments(&mut notes, existing_key.dotted_decor());
-            collect_decor_comments(&mut notes, existing_key.leaf_decor());
-        }
-        if let Some(removed) = table.remove(&key) {
-            collect_item_comments(&mut notes, &removed);
-        }
-        if !notes.is_empty() {
-            let anchor = if key == "position" && after.contains_key("floating") {
-                Some("floating".to_string())
-            } else {
-                next
-            };
-            removed_notes.push((anchor, notes));
-        }
+    let mut orphans = Orphans::new(table);
+    for key in removed {
+        // A removed position's notes stay with the floating it depended on.
+        let first = (key == "position" && after.contains_key("floating")).then_some("floating");
+        orphans.take(table, &key, false, first);
     }
     for (key, new) in after {
         let old = before.get(key);
@@ -837,7 +848,8 @@ fn edit_table(
         if let (Some(toml::Value::Table(old_sub)), toml::Value::Table(new_sub)) = (old, new)
             && let Some(sub) = table.get_mut(key).and_then(Item::as_table_like_mut)
         {
-            edit_table(sub, old_sub, new_sub)?;
+            let rest = edit_table(sub, old_sub, new_sub)?;
+            orphans.follow(table, key, rest);
             continue;
         }
         let value = match (old, table.get(key).and_then(Item::as_value)) {
@@ -846,20 +858,158 @@ fn edit_table(
         };
         insert_value(table, key, value);
     }
-    for (anchor, notes) in removed_notes.into_iter().rev() {
-        if let Some(name) = anchor.as_deref()
-            && prepend_entry_prefix(table, name, &notes)
-        {
-            continue;
-        }
-        let names: Vec<_> = table.iter().map(|(name, _)| name.to_string()).collect();
-        for name in names {
-            if prepend_entry_prefix(table, &name, &notes) {
-                break;
-            }
+    Ok(orphans.place(table))
+}
+
+/// Notes of entries an edit removed: the lines before an entry, the note on its line and any
+/// inside it. Each waits until the edit's other changes to its table are made, then goes before
+/// the first entry after it that still prints, so an entry the same edit removes or empties later
+/// cannot take it along. Notes nothing after them carries go to the end of the table's body, or
+/// of its parent's (`follow`), and from the top-level table to the end of the document. A rule
+/// with nothing left to carry them refuses the edit; a note is never dropped.
+struct Orphans {
+    /// The table's entries before the edit, in the order they print.
+    order: Vec<String>,
+    /// Each note with the place of its entry in `order` and an entry to try first.
+    notes: Vec<(usize, Option<&'static str>, String)>,
+}
+
+impl Orphans {
+    fn new(table: &dyn TableLike) -> Self {
+        // Values, dotted keys among them, print in the table's body; subtables after it.
+        let (body, sections): (Vec<_>, Vec<_>) = table
+            .iter()
+            .map(|(name, item)| (name.to_owned(), in_body(item)))
+            .partition(|(_, body)| *body);
+        Self {
+            order: body.into_iter().chain(sections).map(|(name, _)| name).collect(),
+            notes: Vec::new(),
         }
     }
-    Ok(())
+
+    /// Removes `key` from `table` with its notes, which go before `first` if that prints. `raw`
+    /// keeps the lines before it as written (a reset restores the text it replaced); otherwise
+    /// only their comments are kept.
+    fn take(
+        &mut self,
+        table: &mut dyn TableLike,
+        key: &str,
+        raw: bool,
+        first: Option<&'static str>,
+    ) {
+        let mut notes = String::new();
+        if let Some(name) = table.key(key) {
+            let leaf = name.leaf_decor();
+            match leaf.prefix().and_then(toml_edit::RawString::as_str) {
+                Some(prefix) if raw => notes.push_str(prefix),
+                Some(prefix) => collect_raw_comments(&mut notes, prefix),
+                None => {}
+            }
+            if let Some(suffix) = leaf.suffix().and_then(toml_edit::RawString::as_str) {
+                collect_raw_comments(&mut notes, suffix);
+            }
+            collect_decor_comments(&mut notes, name.dotted_decor());
+        }
+        if let Some(removed) = table.remove(key) {
+            collect_item_comments(&mut notes, &removed);
+            self.keep(key, first, notes);
+        }
+    }
+
+    /// Keeps `notes` that nothing in the edited table `table[key]` carried: at its end, else
+    /// after it in `table`.
+    fn follow(&mut self, table: &mut dyn TableLike, key: &str, notes: String) {
+        if !table.get_mut(key).is_some_and(|item| place_at_end(item, &notes)) {
+            self.keep(key, None, notes);
+        }
+    }
+
+    fn keep(&mut self, key: &str, first: Option<&'static str>, notes: String) {
+        // An entry the edit added has nothing after it from before.
+        let at = self.order.iter().position(|name| name == key).unwrap_or(self.order.len());
+        self.notes.push((at, first, notes));
+    }
+
+    /// Places each note before the first entry after it that still prints, returning in order
+    /// those that nothing in `table` carries.
+    fn place(mut self, table: &mut dyn TableLike) -> String {
+        self.notes.sort_by_key(|(at, ..)| *at);
+        let mut rest = Vec::new();
+        // In reverse, so notes meeting at one entry keep their order.
+        for (at, first, notes) in self.notes.into_iter().rev() {
+            let after = self.order.get(at + 1..).unwrap_or_default();
+            let placed = (first.into_iter().chain(after.iter().map(String::as_str)))
+                .any(|name| prepend_entry_prefix(table, name, &notes));
+            // Indentation alone is no note.
+            if !placed && notes.contains('#') {
+                rest.push(notes);
+            }
+        }
+        rest.into_iter().rev().collect()
+    }
+}
+
+/// Keeps `notes` at the end of the table `item` holds (`end_of_table`, `start_of_inline`).
+fn place_at_end(item: &mut Item, notes: &str) -> bool {
+    match item {
+        Item::Table(table) => end_of_table(table, notes),
+        Item::Value(toml_edit::Value::InlineTable(table)) => start_of_inline(table, notes),
+        _ => notes.is_empty(),
+    }
+}
+
+/// Keeps `notes` after the last value `table` prints, else after its header.
+fn end_of_table(table: &mut Table, notes: &str) -> bool {
+    if notes.is_empty() || end_of_body(table, notes) {
+        return true;
+    }
+    if table.is_implicit() || table.is_dotted() {
+        return false;
+    }
+    append_lines(table.decor_mut(), notes);
+    true
+}
+
+/// Keeps `notes` before the first entry of an inline table: past its last entry they would
+/// comment out the comma or brace after it.
+fn start_of_inline(table: &mut toml_edit::InlineTable, notes: &str) -> bool {
+    let names: Vec<_> = table.iter().map(|(name, _)| name.to_owned()).collect();
+    notes.is_empty() || names.iter().any(|name| prepend_entry_prefix(table, name, notes))
+}
+
+/// Keeps `notes` after the root table's last value, else at the end of the document.
+fn keep_at_end(document: &mut toml_edit::DocumentMut, notes: &str) {
+    if !notes.is_empty() && !end_of_body(document.as_table_mut(), notes) {
+        let trailing = document.trailing().as_str().unwrap_or("").to_owned();
+        document.set_trailing(format!("{notes}{trailing}"));
+    }
+}
+
+/// Keeps `notes` on the lines after the last value a table prints in its body (dotted keys
+/// included); subtables print later, under their own headers.
+fn end_of_body(table: &mut dyn TableLike, notes: &str) -> bool {
+    let last = (table.iter())
+        .filter(|(_, item)| in_body(item))
+        .map(|(name, _)| name.to_owned())
+        .last();
+    match last.and_then(|name| table.get_mut(&name)) {
+        Some(Item::Value(value)) => {
+            append_lines(value.decor_mut(), notes);
+            true
+        }
+        Some(Item::Table(dotted)) => end_of_body(dotted, notes),
+        _ => false,
+    }
+}
+
+fn in_body(item: &Item) -> bool { item.is_value() || item.as_table().is_some_and(Table::is_dotted) }
+
+/// Appends `notes` to the line `decor` ends; the writer ends the last line.
+fn append_lines(decor: &mut toml_edit::Decor, notes: &str) {
+    let suffix = decor.suffix().and_then(toml_edit::RawString::as_str).unwrap_or("");
+    let notes = notes.strip_suffix('\n').unwrap_or(notes);
+    let notes = notes.strip_suffix('\r').unwrap_or(notes);
+    decor.set_suffix(format!("{suffix}\n{notes}"));
 }
 
 /// Prepends `prefix` to the rendered leading decor of `table[name]`, dispatching on the item
@@ -1133,24 +1283,4 @@ fn insert_value(table: &mut dyn TableLike, key: &str, value: toml_edit::Value) {
         return;
     }
     table.insert(key, Item::Value(value));
-}
-
-fn remove_value(table: &mut dyn TableLike, key: &str) {
-    let prefix = table
-        .key(key)
-        .and_then(|key| key.leaf_decor().prefix())
-        .and_then(|prefix| prefix.as_str())
-        .unwrap_or("")
-        .to_string();
-    let next = table
-        .iter()
-        .skip_while(|(name, _)| *name != key)
-        .nth(1)
-        .map(|(name, _)| name.to_string());
-    table.remove(key);
-    if let Some(next) = next
-        && !prefix.is_empty()
-    {
-        prepend_entry_prefix(table, &next, &prefix);
-    }
 }

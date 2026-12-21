@@ -4048,3 +4048,299 @@ fn moving_rules_with_continued_pre_comma_notes_preserves_ownership_and_seeded_co
         }
     }
 }
+
+/// Saves `edit` from `doc` as Settings does (`ConfigActor::edit_source`) and returns what the
+/// file holds, checking it reads as `expected`; a save into a missing directory fails first
+/// without touching the file. The next edit starts from the kept document, or from the file.
+fn save_step(
+    doc: &mut ConfigDocument,
+    path: &std::path::Path,
+    expected: &ConfigSource,
+    reread: bool,
+) -> String {
+    let before = std::fs::read_to_string(path).unwrap();
+    let edited = doc
+        .edited_from(doc.source().unwrap(), |source| {
+            *source = expected.clone();
+            Ok(())
+        })
+        .unwrap();
+    assert!(edited.document.save(&path.join("child")).is_err());
+    assert_eq!(std::fs::read_to_string(path).unwrap(), before);
+    edited.document.save(path).unwrap();
+    let saved = std::fs::read_to_string(path).unwrap();
+    let disk = ConfigDocument::read(path).unwrap();
+    assert!(disk.source().unwrap() == *expected, "{saved}");
+    assert_eq!(edited.document.to_string(), saved);
+    *doc = if reread { disk } else { edited.document };
+    saved
+}
+
+#[test]
+fn consecutive_settings_saves_keep_notes_whether_or_not_the_file_is_reread() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    let note = "# default for windows with no rule";
+    // The rule written as a table or inline, an empty list, and no list at all.
+    for rules in [
+        "[[virtual_workspaces.app_rules]]\napp_id = 'org.example.Editor'\nfloating = true\n",
+        "app_rules = [{ app_id = 'org.example.Editor', floating = true }]\n",
+        "app_rules = []\n",
+        "",
+    ] {
+        for nl in ["\n", "\r\n"] {
+            let input = format!(
+                "[settings]\n[keys]\n[virtual_workspaces]\n{note}\ndefault_workspace = 1\n\
+                 {rules}[[virtual_workspaces.workspace_rules]]\nworkspace = 1\n\
+                 layout = 'bsp' # keep layout\n"
+            )
+            .replace('\n', nl);
+            let start = ConfigDocument::parse(&input).unwrap().source().unwrap();
+            let mut deleted = start.clone();
+            deleted.virtual_workspaces.app_rules.clear();
+            let mut reset = deleted.clone();
+            reset.virtual_workspaces.default_workspace = 0;
+            // Removing the rule and resetting the default in two saves, then in one.
+            for steps in [vec![deleted, reset.clone()], vec![reset.clone()]] {
+                let mut texts = Vec::new();
+                for reread in [false, true] {
+                    std::fs::write(&path, &input).unwrap();
+                    let mut doc = ConfigDocument::read(&path).unwrap();
+                    let saved: Vec<_> = (steps.iter())
+                        .map(|expected| save_step(&mut doc, &path, expected, reread))
+                        .collect();
+                    let last = saved.last().unwrap();
+                    for text in &saved {
+                        assert_eq!(text.matches(note).count(), 1, "{text}");
+                        assert_eq!(text.matches("# keep layout").count(), 1, "{text}");
+                        assert!(text.lines().any(|line| line == "layout = 'bsp' # keep layout"));
+                    }
+                    let (section, workspaces) = (
+                        last.find("[virtual_workspaces]").unwrap(),
+                        last.find("[[virtual_workspaces.workspace_rules]]").unwrap(),
+                    );
+                    let at = last.find(note).unwrap();
+                    assert!(section < at && at < workspaces, "{last}");
+                    assert!(!last.contains("org.example.Editor"), "{last}");
+                    // Saving again changes nothing.
+                    save_step(&mut doc, &path, &reset, reread);
+                    assert_eq!(std::fs::read_to_string(&path).unwrap(), *last);
+                    texts.push(saved);
+                }
+                assert_eq!(texts[0], texts[1], "kept and reread documents differ");
+            }
+        }
+    }
+}
+
+#[test]
+fn resetting_a_commented_key_keeps_its_line_note_and_a_final_keys_note_in_its_section() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    // (input, the edit, notes in order, the line they follow, the line they precede)
+    type Reset = fn(&mut ConfigSource);
+    let disable: Reset = |source| source.settings.default_disable = true;
+    let workspace: Reset = |source| source.virtual_workspaces.default_workspace = 0;
+    let cases: [(&str, Reset, &[&str], &str, &str); 6] = [
+        (
+            "[settings]\n# disable lead\ndefault_disable = false # disable inline\n\
+             [settings.layout]\nmode = 'bsp'\n[keys]\n[virtual_workspaces]\n",
+            disable,
+            &["# disable lead", "# disable inline"],
+            "[settings]",
+            "[settings.layout]",
+        ),
+        (
+            "[settings]\n[keys]\n[virtual_workspaces]\nenabled = true\n# dw last note\n\
+             default_workspace = 1\n",
+            workspace,
+            &["# dw last note"],
+            "enabled = true",
+            "",
+        ),
+        (
+            "[settings]\n[keys]\n[virtual_workspaces]\nenabled = true # on\n\n# dw lead\n\
+             default_workspace = 1 # dw inline\n[settings.layout]\nmode = 'bsp'\n",
+            workspace,
+            &["# dw lead", "# dw inline"],
+            "enabled = true # on",
+            "[settings.layout]",
+        ),
+        (
+            "[settings]\n[keys]\n[virtual_workspaces]\n# dw lead\ndefault_workspace = 2 # dw inline\n\
+             enabled = true # on\n",
+            workspace,
+            &["# dw lead", "# dw inline"],
+            "[virtual_workspaces]",
+            "enabled = true # on",
+        ),
+        (
+            "[settings]\n[virtual_workspaces]\n# sole lead\ndefault_workspace = 1 # sole inline\n\
+             [keys]\n",
+            workspace,
+            &["# sole lead", "# sole inline"],
+            "[virtual_workspaces]",
+            "[keys]",
+        ),
+        (
+            "[keys]\n[settings]\nanimate = false\n# disable lead\n\
+             default_disable = false # disable inline",
+            disable,
+            &["# disable lead", "# disable inline"],
+            "animate = false",
+            "",
+        ),
+    ];
+    for (input, reset, notes, after, before) in cases {
+        for nl in ["\n", "\r\n"] {
+            let input = input.replace('\n', nl);
+            let mut expected = ConfigDocument::parse(&input).unwrap().source().unwrap();
+            reset(&mut expected);
+            std::fs::write(&path, &input).unwrap();
+            let mut doc = ConfigDocument::read(&path).unwrap();
+            let saved = save_step(&mut doc, &path, &expected, false);
+            let mut at = saved.find(after).unwrap_or_else(|| panic!("{saved}"));
+            for note in notes {
+                assert_eq!(saved.matches(note).count(), 1, "{note}:\n{saved}");
+                let found = saved.find(note).unwrap();
+                assert!(at < found, "{note} out of place:\n{saved}");
+                at = found;
+            }
+            if !before.is_empty() {
+                assert!(at < saved.find(before).unwrap(), "{saved}");
+            }
+            // Saving again, kept or reread, changes nothing.
+            save_step(&mut doc, &path, &expected, false);
+            save_step(&mut doc, &path, &expected, true);
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), saved);
+        }
+    }
+
+    // The CLI's removal (`rift-cli config set <key> null`) keeps the same notes.
+    let mut doc = ConfigDocument::parse(
+        "[settings]\n[keys]\n[virtual_workspaces]\nenabled = true\n# dw last note\n\
+         default_workspace = 1 # dw inline\n",
+    )
+    .unwrap();
+    doc.set("virtual_workspaces.default_workspace", &serde_json::Value::Null)
+        .unwrap();
+    let text = doc.to_string();
+    assert!(
+        text.ends_with("enabled = true\n# dw last note\n# dw inline\n"),
+        "{text}"
+    );
+    assert_eq!(doc.source().unwrap().virtual_workspaces.default_workspace, 0);
+}
+
+/// The mechanical check for the kept document: across seeded Settings sequences, each save writes
+/// the same text whether the document was kept from the last save or read again from the file,
+/// every note outside a removed rule stays exactly once, and the file reads as the edit.
+#[test]
+fn seeded_settings_saves_write_the_same_text_kept_or_reread() {
+    let dir = tempfile::tempdir().unwrap();
+    let (kept_path, reread_path) = (dir.path().join("kept.toml"), dir.path().join("reread.toml"));
+    let notes = [
+        "# disable lead",
+        "# disable inline",
+        "# layout",
+        "# dw lead",
+        "# dw inline",
+        "# anchor",
+        "# before workspace rules",
+        "# keep layout",
+    ];
+    let mut seed = 2026_1221_u64;
+    for rules in [
+        "[[virtual_workspaces.app_rules]]\napp_id = 'com.example.Mail'\n\
+         [[virtual_workspaces.app_rules]]\napp_id = 'org.example.Editor'\nfloating = true\n",
+        "app_rules = [\n  { app_id = 'com.example.Mail' },\n  { app_id = 'org.example.Editor' },\n]\n",
+        "app_rules = []\n",
+        "",
+    ] {
+        for nl in ["\n", "\r\n"] {
+            let input = format!(
+                "[settings]\n# disable lead\ndefault_disable = false # disable inline\n\
+                 [settings.layout]\nmode = 'bsp' # layout\n[keys]\n[virtual_workspaces]\n\
+                 # dw lead\ndefault_workspace = 1 # dw inline\n\
+                 reapply_app_rules_on_title_change = true # anchor\n{rules}\
+                 # before workspace rules\n[[virtual_workspaces.workspace_rules]]\nworkspace = 1\n\
+                 layout = 'bsp' # keep layout\n"
+            )
+            .replace('\n', nl);
+            std::fs::write(&kept_path, &input).unwrap();
+            std::fs::write(&reread_path, &input).unwrap();
+            let mut kept = ConfigDocument::read(&kept_path).unwrap();
+            let mut reread = ConfigDocument::read(&reread_path).unwrap();
+            let mut expected = kept.source().unwrap();
+            for step in 0..48 {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                let pick = (seed >> 33) as usize;
+                let source = &mut expected.virtual_workspaces;
+                let rules = &mut source.app_rules;
+                match pick % 6 {
+                    0 => expected.settings.default_disable = !expected.settings.default_disable,
+                    1 => source.default_workspace = pick / 6 % 3,
+                    2 if !rules.is_empty() => {
+                        rules.remove(pick / 6 % rules.len());
+                    }
+                    3 if !rules.is_empty() => {
+                        let at = pick / 6 % rules.len();
+                        let rule = &mut rules[at];
+                        rule.floating = Some(!rule.floating.unwrap_or(false));
+                    }
+                    4 => {
+                        rules.clear();
+                        source.default_workspace = 0;
+                    }
+                    _ => {
+                        let at = pick / 6 % (rules.len() + 1);
+                        rules.insert(at, AppWorkspaceRule {
+                            app_id: Some(format!("test.app{step}")),
+                            ..Default::default()
+                        });
+                    }
+                }
+                let text = save_step(&mut kept, &kept_path, &expected, false);
+                let again = save_step(&mut reread, &reread_path, &expected, true);
+                assert_eq!(text, again, "step {step} of {input:?}");
+                for note in notes {
+                    assert_eq!(text.matches(note).count(), 1, "step {step}, {note}:\n{text}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn workspace_rules_written_inline_keep_the_notes_above_and_beside_their_headers() {
+    // After the R6 sequence the default's note sits above the first workspace rule's header;
+    // editing that rule writes the rules inline and must keep it.
+    let input = "[settings]\n[keys]\n[virtual_workspaces]\n# default for windows with no rule\n\
+                 default_workspace = 1\n[[virtual_workspaces.app_rules]]\n\
+                 app_id = 'org.example.Editor'\nfloating = true\n# rules end\n\
+                 [[virtual_workspaces.workspace_rules]] # first rule\nworkspace = 1\nlayout = 'bsp'\n";
+    let mut doc = ConfigDocument::parse(input).unwrap();
+    doc.update(|s| s.virtual_workspaces.app_rules.clear()).unwrap();
+    doc.update(|s| s.virtual_workspaces.default_workspace = 0).unwrap();
+    doc.update(|s| s.virtual_workspaces.workspace_rules[0].floating = Some(true))
+        .unwrap();
+    let text = doc.to_string();
+    for note in [
+        "# default for windows with no rule",
+        "# rules end",
+        "# first rule",
+    ] {
+        assert_eq!(text.matches(note).count(), 1, "{note}:\n{text}");
+        assert!(text.find("[virtual_workspaces]").unwrap() < text.find(note).unwrap());
+        assert!(
+            text.find(note).unwrap() < text.find("workspace_rules").unwrap(),
+            "{text}"
+        );
+    }
+    let source = ConfigDocument::parse(&text).unwrap().source().unwrap();
+    assert_eq!(source.virtual_workspaces.workspace_rules[0].floating, Some(true));
+    assert_eq!(source.virtual_workspaces.default_workspace, 0);
+    assert!(source.virtual_workspaces.app_rules.is_empty());
+    doc.update(|_| {}).unwrap();
+    assert_eq!(doc.to_string(), text);
+}
