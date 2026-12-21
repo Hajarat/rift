@@ -40,6 +40,7 @@ use crate::model::server::{
 use crate::sys::app::AutomaticFloat;
 use crate::sys::geometry::IsWithin;
 use crate::sys::screen::{NSScreenExt, ScreenInfo};
+use crate::sys::window_server::{WindowServerId, WindowServerInfo, get_windows};
 use crate::ui::mission_control::window_menu::WindowMenu;
 pub(crate) use crate::ui::mission_control::window_menu::{RuleChoice, WindowChoice};
 
@@ -847,6 +848,32 @@ impl WorkspaceRegion {
     }
 }
 
+type PictureSizes = std::collections::HashMap<(WindowServerId, i32), CGSize>;
+
+/// A floating window can be parked at a different size from its predicted desktop frame.
+/// Read its size once per display snapshot. Its parked origin never belongs in the scene.
+fn floating_picture_sizes<'a>(
+    workspaces: impl Iterator<Item = &'a RuntimeWorkspaceData>,
+    read: impl FnOnce(&[WindowServerId]) -> Vec<WindowServerInfo>,
+) -> PictureSizes {
+    let ids: Vec<_> = workspaces
+        .flat_map(|ws| ws.windows.iter().filter(move |w| ws.floating || w.is_floating))
+        .filter(|w| !w.info.is_minimized)
+        .filter_map(|w| w.info.sys_id)
+        .collect();
+    if ids.is_empty() {
+        return PictureSizes::default();
+    }
+    read(&ids)
+        .into_iter()
+        .filter_map(|w| {
+            let size = w.frame.size;
+            let valid = |n: f64| n.is_finite() && n > 0.;
+            (valid(size.width) && valid(size.height)).then_some(((w.id, w.pid), size))
+        })
+        .collect()
+}
+
 struct DisplayOverview {
     info: ScreenInfo,
     bounds: CGRect,
@@ -855,6 +882,7 @@ struct DisplayOverview {
     /// World height above each workspace that its label may use.
     header: f64,
     regions: Vec<WorkspaceRegion>,
+    picture_sizes: PictureSizes,
     workspaces: Vec<RuntimeWorkspaceData>,
     selection: Selection,
     windows: Vec<SceneWindow>,
@@ -1020,6 +1048,7 @@ impl DisplayOverview {
             scale,
             header: 0.,
             regions: Vec::new(),
+            picture_sizes: floating_picture_sizes(workspaces.iter(), get_windows),
             workspaces,
             selection,
             windows: Vec::new(),
@@ -1068,6 +1097,14 @@ impl DisplayOverview {
         self.regions.iter().find(|r| r.id == id)
     }
 
+    fn picture_size(&self, window: &RuntimeWindowData, desktop: CGRect) -> CGSize {
+        window
+            .info
+            .sys_id
+            .and_then(|id| self.picture_sizes.get(&(id, window.id.pid)).copied())
+            .unwrap_or(desktop.size)
+    }
+
     /// Lay the scene out again: workspaces in order, every window in its own grid cell.
     fn reconcile(&mut self) {
         self.regions.retain(|r| {
@@ -1095,7 +1132,11 @@ impl DisplayOverview {
             // picture and no place to fly to, and the lifecycle keeps those apart.
             let shown: Vec<_> = ws.windows.iter().filter(|w| !w.info.is_minimized).collect();
             let frames: Vec<_> = shown.iter().map(|w| desktop_frame(ws, w)).collect();
-            let sizes: Vec<_> = frames.iter().map(|frame| frame.size).collect();
+            let sizes: Vec<_> = shown
+                .iter()
+                .zip(&frames)
+                .map(|(window, frame)| self.picture_size(window, *frame))
+                .collect();
             let places = preview_grid::previews(band, display, &sizes);
             for ((data, desktop), world) in shown.into_iter().zip(frames).zip(places) {
                 if let Some(i) = old.iter().position(|w| w.data.id == data.id) {
@@ -1647,6 +1688,7 @@ impl DisplayOverview {
         let viewport = self.bounds.size;
         self.windows.iter().filter_map(move |w| {
             let (window_id, process_id) = w.source()?;
+            let size = self.picture_size(&w.data, w.desktop);
             let start = desktop.frame(if Some(w.workspace) == active {
                 self.on_desktop(desktop.position, w.desktop)
             } else {
@@ -1685,20 +1727,20 @@ impl DisplayOverview {
                 };
                 self.scale
                     * ((start.size.width + (end.size.width - start.size.width) * progress)
-                        / w.desktop.size.width.max(1.))
+                        / size.width.max(1.))
                     .min(1.)
             } else {
                 // Keep parked cards that stay offscreen at point resolution.
                 self.scale.min(1.)
                     * (w.world.size.width * self.home.zoom.min(OFFSCREEN_PREVIEW_ZOOM)
-                        / w.desktop.size.width.max(1.))
+                        / size.width.max(1.))
                     .min(1.)
             };
             Some(WarmPreviewSize {
                 window_id,
                 process_id,
-                width: (w.desktop.size.width * share).ceil().max(1.) as usize,
-                height: (w.desktop.size.height * share).ceil().max(1.) as usize,
+                width: (size.width * share).ceil().max(1.) as usize,
+                height: (size.height * share).ceil().max(1.) as usize,
             })
         })
     }
@@ -1749,7 +1791,8 @@ impl DisplayOverview {
                 .filter(|m| intersects(m.to.frame(w.world), viewport))
                 .map_or(camera.zoom, |m| m.to.zoom.max(camera.zoom));
             // An enlarged preview gains no detail past the window's own size.
-            let natural = w.desktop.size.width.max(1.) / w.world.size.width;
+            let size = self.picture_size(&w.data, w.desktop);
+            let natural = size.width.max(1.) / w.world.size.width;
             let zoom = zoom.min(if visible {
                 natural
             } else {
@@ -2517,7 +2560,17 @@ impl OverviewSession {
                     && (!self.shared || Some(&s.info.display_uuid) == active_uuid.as_ref())
             })
             .count();
-        if moved.is_none()
+        // A parked app can resize without changing the predicted workspace layout.
+        let mut resized = false;
+        for d in &mut self.displays {
+            let workspaces =
+                catalog.iter().filter(|ws| self.shared || Some(ws.space) == d.info.space);
+            let sizes = floating_picture_sizes(workspaces, get_windows);
+            resized |= sizes != d.picture_sizes;
+            d.picture_sizes = sizes;
+        }
+        if !resized
+            && moved.is_none()
             && contexts == self.displays.len()
             && self.displays.iter().all(|d| {
                 topology.iter().any(|s| {
@@ -4100,10 +4153,7 @@ impl OverviewSession {
         let native: std::collections::HashMap<_, _> = if ids.is_empty() {
             Default::default()
         } else {
-            crate::sys::window_server::get_windows(&ids)
-                .into_iter()
-                .map(|info| (info.id, info))
-                .collect()
+            get_windows(&ids).into_iter().map(|info| (info.id, info)).collect()
         };
         let mut ordered = std::collections::HashMap::new();
         let mut is_ordered = |id| {
@@ -4736,6 +4786,111 @@ pub(crate) mod tests {
                 assert!((aspect - desktop.width / desktop.height).abs() < 1e-6);
             }
         }
+    }
+
+    #[test]
+    fn floating_previews_fit_their_pictures_and_keep_their_desktop_destinations() {
+        let main = screen(0, MAIN);
+        let predicted = rect(8., 39., 1904., 1033.);
+        let sizes = [CGSize::new(900., 600.), CGSize::new(668., 588.), MAIN.size];
+        let rear = WindowId::new(900_002, 2);
+        for active in [false, true] {
+            let mut tiled = workspace(1, 0, &main, vec![window(900_001, 1, predicted, false)]);
+            tiled.is_active = !active;
+            let mut floating = workspace(2, 1, &main, vec![
+                window(900_002, 1, predicted, true),
+                window(900_002, 2, predicted, true),
+                window(900_003, 1, MAIN, true),
+            ]);
+            floating.is_active = active;
+            floating.floating = true;
+            let catalog = [tiled, floating];
+            for activate in [false, true] {
+                let mut session = opened(&catalog);
+                let d = &mut session.displays[0];
+                d.picture_sizes = floating_picture_sizes(catalog.iter(), |ids| {
+                    let mut native = get_windows(ids);
+                    assert_eq!(native.len(), sizes.len());
+                    for ((source, w), size) in native.iter_mut().zip(&catalog[1].windows).zip(sizes)
+                    {
+                        assert_eq!(Some(source.id), w.info.sys_id);
+                        source.pid = w.id.pid;
+                        source.frame = CGRect::new(CGPoint::new(-5000., 8000.), size);
+                    }
+                    native
+                });
+                d.reconcile();
+                d.show_fitted();
+                for (w, size) in catalog[1].windows.iter().zip(sizes) {
+                    let preview = d.windows.iter().find(|p| p.data.id == w.id).unwrap();
+                    let drawn = d.camera.frame(preview.world);
+                    let ratio = size.width / size.height;
+                    assert!((drawn.size.width / drawn.size.height - ratio).abs() < 1e-6);
+                    assert_eq!(preview.desktop, w.info.frame);
+                    assert_eq!(preview.shadow.frame(), preview.world);
+                    let warm = d
+                        .warm_preview_sizes()
+                        .find(|p| p.window_id == w.info.sys_id.unwrap().as_u32())
+                        .unwrap();
+                    assert!((warm.width as f64 - ratio * warm.height as f64).abs() < 2.);
+                }
+                let tile =
+                    d.windows.iter().find(|p| p.data.id == catalog[0].windows[0].id).unwrap();
+                let ratio = tile.world.size.width / tile.world.size.height;
+                assert!((ratio - predicted.size.width / predicted.size.height).abs() < 1e-6);
+                if activate {
+                    let point = preview_point(&session, rear);
+                    let Some(OverviewAction::Activate { selection, .. }) =
+                        click(&mut session, point)
+                    else {
+                        panic!("the rear preview must open")
+                    };
+                    assert_eq!(selection.window, Some(rear));
+                } else {
+                    assert!(matches!(
+                        session.input(Input::Dismiss),
+                        Some(OverviewAction::Dismiss)
+                    ));
+                }
+                assert!(session.take_drop().is_none());
+                assert!(session.displays[0].windows.iter().all(|w| w.desktop == w.data.info.frame));
+            }
+        }
+    }
+
+    #[test]
+    fn a_floating_picture_can_resize_without_a_catalog_change() {
+        // The test WindowServer returns 800 by 600 for pid 1234.
+        let main = screen(0, MAIN);
+        let frame = rect(10., 20., 900., 500.);
+        let catalog = [workspace(1, 0, &main, vec![window(1234, 1, frame, true)])];
+        let mut session = opened(&catalog);
+        let d = &mut session.displays[0];
+        let w = &catalog[0].windows[0];
+        let native = CGSize::new(800., 600.);
+        assert_eq!(d.picture_size(w, frame), native);
+        let mut other = w.clone();
+        other.id = WindowId::new(1235, 1);
+        assert_eq!(d.picture_size(&other, frame), frame.size);
+        other.info.sys_id = None;
+        assert_eq!(d.picture_size(&other, frame), frame.size);
+        for height in [0., -1., f64::NAN, f64::INFINITY] {
+            d.picture_sizes = floating_picture_sizes(catalog.iter(), |ids| {
+                let mut sources = get_windows(ids);
+                sources[0].frame.size.height = height;
+                sources
+            });
+            assert_eq!(d.picture_size(w, frame), frame.size);
+        }
+        d.reconcile();
+        let before = d.windows[0].world;
+        refreshed(&mut session, &catalog);
+        let d = &session.displays[0];
+        assert_ne!(d.windows[0].world, before);
+        assert_eq!(d.picture_size(w, frame), native);
+        assert_eq!(d.windows[0].desktop, frame);
+        let size = d.windows[0].world.size;
+        assert!((size.width / size.height - native.width / native.height).abs() < 1e-6);
     }
 
     #[test]
